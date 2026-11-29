@@ -21,7 +21,7 @@ import time
 import pytest
 
 import test_routing_engine
-from test_timesfm_http_batching import _case, _compare, _post, _wait_for_submission
+from test_timesfm_http_batching import _case, _compare, _post, _run_wave, _wait_for_submission
 
 
 gpu = test_routing_engine.gpu
@@ -351,16 +351,9 @@ def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp
         largest = _case('maximum-fallback', (8192,) * 16, .2, horizon=1024)
         fallback_requests = 4 if shape else 1
         if shape:
-            control.post(url + '/pause', params={'mode': 'keep'}, timeout=10).raise_for_status()
-            with ThreadPoolExecutor(max_workers=fallback_requests) as clients:
-                try:
-                    futures = [clients.submit(_post, url, model, f'maximum-fallback-{i}', largest)
-                               for i in range(fallback_requests)]
-                    _wait(lambda: _api_state(control, url)['api_unfinished'] == fallback_requests,
-                          'Four largest requests were not admitted together')
-                finally:
-                    control.post(url + '/resume', timeout=10).raise_for_status()
-                outputs = [future.result() for future in futures]
+            wave = _run_wave(url, control, model, log, 'maximum-fallback',
+                             ['largest'] * fallback_requests, {'largest': largest})
+            outputs = [output for _, _, output in wave]
         else:
             outputs = [_post(url, model, 'maximum-fallback', largest)]
         for output in outputs:
