@@ -122,6 +122,22 @@ class _StartupSession:
         return self.session.get(*args, **kwargs)
 
 
+class EngineProcesses(OwnedProcesses):
+    """Let the owned Ray driver stop its replica before signaling its process group."""
+
+    def __init__(self, directory, ray_runtime):
+        super().__init__(directory)
+        self.ray_runtime = ray_runtime
+
+    def stop(self, child):
+        if self.ray_runtime is not None and (self.ray_runtime / 'launch.json').is_file():
+            (self.ray_runtime / 'stop').touch()
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=60)
+        super().stop(child)
+
+
+
 def configurations(workloads, native=False, *, rates=RATES):
     for workload, names in workloads.items():
         group = workload.upper()
@@ -506,7 +522,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                   command=command, points=[])
     guarded = None
     try:
-        with OwnedProcesses(directory) as owner, requests.Session() as control:
+        with EngineProcesses(directory, ray_runtime) as owner, requests.Session() as control:
             control.trust_env = False
             started = time.perf_counter()
             child = owner.spawn(command, env, 'server')
@@ -591,6 +607,12 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                     if not trace_path.is_file():
                         raise RuntimeError('Nsight did not write the warmed server trace')
                     record['nsys_trace'] = str(trace_path)
+            if ray_runtime is not None:
+                control.close()
+                owner.stop(child)
+                shutdown = ray_runtime / 'shutdown.json'
+                if not shutdown.is_file() or not json.loads(shutdown.read_bytes()).get('closed_owned_cluster'):
+                    raise RuntimeError('Ray did not record successful shutdown of the owned cluster')
             record['status'] = 'passed' if all(p['status'] == 'passed' for p in parity.values()) and all(
                 p['status'] == 'passed' for p in record['points']) and len(parity) == len(cases) else 'partial'
     except Exception as error:

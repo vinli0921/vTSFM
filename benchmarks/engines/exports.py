@@ -74,7 +74,7 @@ def _parity(name, actual, expected):
     }
 
 
-def trace_and_validate(module, cases, directory, reference_metadata):
+def trace_and_validate(module, cases, directory, reference_metadata, *, optimize_graph=True):
     """Save a graph for this device build, then check the reloaded artifact on each case.
 
     cases is a sequence of (case name, fixed FP32 input tensor, native reference
@@ -106,7 +106,7 @@ def trace_and_validate(module, cases, directory, reference_metadata):
 
     started = time.perf_counter()
     reloaded = torch.jit.load(directory / MODEL_FILE, map_location=device).eval()
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.jit.optimized_execution(optimize_graph):
         saved = {name: _parity(name, reloaded(context), expected)
                  for name, context, expected in cases}
     synchronize()
@@ -115,6 +115,7 @@ def trace_and_validate(module, cases, directory, reference_metadata):
     artifact = directory / MODEL_FILE
     record = {
         'format': 'torchscript-trace',
+        'graph_executor': 'optimized' if optimize_graph else 'simple',
         'torch': str(torch.__version__),
         'cuda': torch.version.cuda,
         'device': str(device),
@@ -171,6 +172,10 @@ class ExportedForecaster:
                 raise ValueError(f'TorchScript artifact {field} is {manifest.get(field)!r}, expected {required!r}')
         if len(manifest.get('saved_reload_vs_native', ())) != 4:
             raise ValueError('TorchScript artifact is missing parity evidence')
+        executor = manifest.get('graph_executor', 'optimized')
+        if executor not in ('optimized', 'simple'):
+            raise ValueError('TorchScript artifact records an unsupported graph executor')
+        self.optimize_graph = executor == 'optimized'
         artifact = directory / MODEL_FILE
         if _sha256(artifact) != manifest.get('artifact_sha256'):
             raise ValueError('TorchScript artifact does not match its recorded SHA256')
@@ -205,7 +210,7 @@ class ExportedForecaster:
         inputs, horizon, _ = self.parse_request(data, self.settings)
         histories = [item['target'] for item in inputs]
         validate_geometry(len(histories), map(len, histories), horizon)
-        with self.torch.inference_mode():
+        with self.torch.inference_mode(), self.torch.jit.optimized_execution(self.optimize_graph):
             context = self.torch.tensor(histories, dtype=self.torch.float32, device=self.device)
             return self.model(context).cpu().numpy()
 
@@ -215,6 +220,8 @@ def main():
     parser.add_argument('--adapter', choices=ADAPTERS, required=True)
     parser.add_argument('--cases', type=Path, required=True, help='Issue #51 workload manifest')
     parser.add_argument('--output', type=Path, required=True, help='Fresh artifact output directory')
+    parser.add_argument('--graph-executor', choices=('optimized', 'simple'), default='optimized',
+                        help='Use the same executor for export parity and subsequent Triton serving')
     args = parser.parse_args()
     cases = _workload_cases(args.adapter, json.loads(args.cases.read_text()))
     if os.environ.get('NVIDIA_TF32_OVERRIDE') != '0':
@@ -245,7 +252,8 @@ def main():
         workload_sha256=_sha256(args.cases),
         precision='fp32',
     )
-    report = trace_and_validate(module, records, args.output, metadata)
+    report = trace_and_validate(module, records, args.output, metadata,
+                                optimize_graph=args.graph_executor == 'optimized')
     print(json.dumps(report, indent=2))
 
 
