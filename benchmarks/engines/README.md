@@ -1,0 +1,91 @@
+# Cross-engine TSFM benchmark
+
+The Linux A100 comparison covers TimesFM 2.5, Toto 2 and Moirai 2. It runs
+one backend at a time and uses pinned independent upstream forecasts as the
+numerical reference. Timings use warmed FP32 inference with TF32 off, then
+compare every completed nine-quantile response to the reference at
+`atol=rtol=1e-4`. The independent in-process arm records model-call time.
+Its W3 arm uses a single FIFO worker and records the scheduled-offer latency
+separately. HTTP comparisons use the same prepared cases and offer schedules.
+
+| Workload | Traffic |
+| --- | --- |
+| W1 | Four Chiller 6 B1/C2048/H96 windows, one outstanding request |
+| W2 | Chiller 6 C2048/H96 at each model's highest common admitted request size (TimesFM and Toto B16, Moirai B8) |
+| W3 | W1 windows with fixed-count, seeded Poisson offers at 5, 10, 20, 40, 80 and 160 requests/s. Every repeat must complete all requests at p99 ≤500 ms to pass the SLO |
+| W4 | MetroPT B2/C512/H1024 offered 1 ms apart for TimesFM and Moirai. The in-process reference uses sequential calls |
+| W5 | MetroPT context 512, 2048 and 7168 at the W2 row limit, H96, for TimesFM and Moirai. The largest context repeats the prepared timeline |
+
+Tuned HTTP controls use one GPU replica. Triton 2.59 and Ray Serve 2.60
+batch up to four requests with a 2 ms wait and each adapter's numerical row
+limit. vTSFM schedules four requests, with whole and forecast-block modes
+for TimesFM. Native FastAPI uses one upstream call at a time. Triton V2
+puts the same numerical payload into a JSON BYTES tensor, so its wire
+boundary includes the V2 envelope. The fixed B1/C2048/H96 TorchScript arm
+runs through Triton's Python backend and applies to W1/W3 on TimesFM and Toto.
+The pinned Moirai implementation fails the unmodified static export and stays
+in the eager matrix. Chronos is a separate historical comparison under its
+own package pins. See the [Chronos baseline](../../docs/baselines/2026-10-20/README.md).
+
+## Reproduce on an idle GPU
+
+Use the [Linux model setup](../../docs/model-integration.md) and the same
+adapter environment for the driver and official native reference. Prepare the
+[pinned AssetOpsBench fixture](../prepare_data.py) in an ignored output
+directory. To build W1–W3, point to the pinned Chiller 6 JSON named in
+`workloads.py`. Include `--data-dir` with the prepared MetroPT fixture to add
+W4/W5 for TimesFM and Moirai.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/tests:$PWD"
+adapter=moirai2
+python=".venv-$adapter/bin/python"
+"$python" -m benchmarks.engines.workloads --adapter "$adapter" \
+  --chiller-file "$chiller_file" --data-dir "$metropt_fixture" \
+  --out "results/engine-cases/$adapter.json"
+```
+
+Install `ray[serve]==2.60.0` into a separate directory for each adapter with
+its Torch and NumPy versions constrained to the driver environment. For the
+Triton server and its separate CPython 3.12 runtime, see
+[the Triton setup](triton-setup.md). Set the paths below for the selected
+adapter. Use repeatable, clean checkouts. Use a fresh output directory for
+every run.
+
+```bash
+"$python" -m benchmarks.engines.run --adapter "$adapter" \
+  --cases "results/engine-cases/$adapter.json" --output "results/engine-runs/$adapter" \
+  --ray-overlay "$ray_overlay" --triton-binary "$triton_binary" \
+  --triton-python "$triton_python" --rounds 3 --requests 100
+```
+
+For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
+same GPU first. Add `triton-compiled` to the explicit `--engines` list and
+pass the resulting directory as `--export-directory`. Use the same workload
+manifest for build and serving.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0 VTSFM_TEST_PRECISION=fp32
+"$python" -m benchmarks.engines.exports --adapter "$adapter" \
+  --cases "results/engine-cases/$adapter.json" --output "results/engine-exports/$adapter"
+```
+
+The run directory contains the cases, native reference, per-request plans
+and raw samples, server configuration and versions, process ownership and
+cleanup records. The report requires at least three repeats of 100 qualified
+requests for a complete primary cell. It preserves missing, unsupported
+and failed cells. NVML residency is sampled device memory. PyTorch
+allocator peaks are separate and are unavailable from some servers.
+
+```bash
+revision="$(git rev-parse HEAD)"
+"$python" -m benchmarks.engines.report results/engine-runs/{timesfm25,toto2,moirai2} \
+  --revision "$revision" --json results/engine-report.json --markdown results/engine-report.md
+```
+
+For attribution, use a separate matched run with `--diagnostic` and
+`--nsys PATH`, one workload and the two affected engines. Choose a single
+rate for a W3 trace. Nsight attaches to the serving process and its children,
+starts after readiness/parity, and writes the server trace next to that
+repeat's evidence. Traced samples cannot qualify for primary timings. Keep
+reports, traces and archives outside Git.
