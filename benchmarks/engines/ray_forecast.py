@@ -323,15 +323,20 @@ def main():
         serve.start(http_options={'host': '127.0.0.1', 'port': args.port})
         serve_started = True
         serve.run(deployment(serve, args, provenance), name='issue51-forecast', route_prefix='/')
+        # ray.init may install its own SIGTERM handler.
+        signal.signal(signal.SIGTERM, terminate)
         print(json.dumps({'status': 'ready', 'url': f'http://127.0.0.1:{args.port}',
                           'runtime_dir': str(args.runtime_dir), 'adapter': args.adapter}), flush=True)
-        while not done.wait(.5):
+        stop_request = args.runtime_dir / 'stop'
+        while not done.wait(.25) and not stop_request.exists():
             pass
     finally:
-        if serve_started:
-            serve.shutdown()
-        if cluster_started:
-            ray.shutdown()
+        try:
+            if serve_started:
+                serve.shutdown()
+        finally:
+            if cluster_started:
+                ray.shutdown()
         log_directory = session_root / 'session_latest/logs'
         if log_directory.is_dir():
             shutil.copytree(log_directory, args.runtime_dir / 'ray-logs', symlinks=True)

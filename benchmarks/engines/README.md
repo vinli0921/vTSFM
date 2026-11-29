@@ -62,7 +62,10 @@ every run.
 For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
 same GPU first. Add `triton-compiled` to the explicit `--engines` list and
 pass the resulting directory as `--export-directory`. Use the same workload
-manifest for build and serving.
+manifest for build and serving. The default uses TorchScript's optimized
+executor. `--graph-executor simple` runs the serialized graph without the
+optional graph optimization pass. The artifact records the choice and the
+Triton backend uses it for every request.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0 VTSFM_TEST_PRECISION=fp32
