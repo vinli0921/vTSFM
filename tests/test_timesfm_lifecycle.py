@@ -349,18 +349,33 @@ def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp
 
         control.post(url + '/collective_rpc', json={'method': 'bench_memory_reset'}, timeout=20).raise_for_status()
         largest = _case('maximum-fallback', (8192,) * 16, .2, horizon=1024)
-        output = _post(url, model, 'maximum-fallback', largest)
-        assert len(output) == 16
-        assert all(len(entry['0.5']) == 1024 for entry in output)
+        fallback_requests = 4 if shape else 1
+        if shape:
+            control.post(url + '/pause', params={'mode': 'keep'}, timeout=10).raise_for_status()
+            with ThreadPoolExecutor(max_workers=fallback_requests) as clients:
+                try:
+                    futures = [clients.submit(_post, url, model, f'maximum-fallback-{i}', largest)
+                               for i in range(fallback_requests)]
+                    _wait(lambda: _api_state(control, url)['api_unfinished'] == fallback_requests,
+                          'Four largest requests were not admitted together')
+                finally:
+                    control.post(url + '/resume', timeout=10).raise_for_status()
+                outputs = [future.result() for future in futures]
+        else:
+            outputs = [_post(url, model, 'maximum-fallback', largest)]
+        for output in outputs:
+            assert len(output) == 16
+            assert all(len(entry['0.5']) == 1024 for entry in output)
         memory = _rpc(control, url, 'bench_memory_stats')
         _compare(_post(url, model, 'after-maximum-fallback', data), baseline, data)
         _quiescent(control, url)
         final = _rpc(control, url, 'bench_timesfm_forecast')
-        assert final['capture_attempts'] == 1 and final['fallbacks'] == 1
+        assert final['capture_attempts'] == 1 and final['fallbacks'] == fallback_requests
         assert final['graph_replays'] == final['calls'] == 5
         assert child.poll() is None
         (tmp_path / f'{mode}-evidence.json').write_text(json.dumps({
             'initial': initial, 'final': final, 'fallback_memory': memory,
+            'concurrent_maximum_fallbacks': fallback_requests,
             'queued_disconnect': 'passed', 'inflight_disconnect': 'passed',
         }, indent=2))
 
