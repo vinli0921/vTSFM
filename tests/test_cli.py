@@ -329,6 +329,7 @@ def test_timesfm_chiller_graph_selects_the_new_fixed_dense_geometry(monkeypatch)
 @pytest.mark.parametrize('mode,shape,reason', [
     (None, (5, 512, 96), 'requires --timesfm-forecast-mode'),
     ('paged-graph', (5, 512, 96), 'requires dense mode'),
+    ('paged-graph', (4, 2048, 96), 'requires dense mode'),
     ('dense-graph', (5, 512, 97), 'Supported TimesFM forecast shapes'),
 ])
 def test_timesfm_chiller_graph_rejects_other_modes_or_geometry(mode, shape, reason):
@@ -336,3 +337,18 @@ def test_timesfm_chiller_graph_rejects_other_modes_or_geometry(mode, shape, reas
 
     with pytest.raises(ValueError, match=reason):
         build_vllm_command(adapter='timesfm25', timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
+
+
+@pytest.mark.parametrize('mode', ['dense-graph', 'dense-eager'])
+def test_timesfm_w3_graph_preserves_four_slot_whole_forecast_batching(mode):
+    from vtsfm.cli import build_vllm_command
+
+    options = dict(adapter='timesfm25', timesfm_forecast_mode=mode,
+                   timesfm_forecast_shape=(4, 2048, 96), forecast_batch_rows=16)
+    command, environment = build_vllm_command(max_num_seqs=4, **options)
+    assert environment['VTSFM_TIMESFM_FORECAST_SHAPE'] == '4,2048,96'
+    assert environment['VTSFM_FORECAST_BATCH_ROWS'] == '16'
+    assert command[command.index('--max-num-seqs') + 1] == '4'
+    assert '--no-async-scheduling' in command
+    with pytest.raises(ValueError, match='at most four'):
+        build_vllm_command(max_num_seqs=5, **options)
