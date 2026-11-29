@@ -28,7 +28,6 @@ from benchmarks.engines import triton
 from benchmarks.engines.workloads import ADAPTERS
 
 
-HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'tests'))
 from model_integration_support import QUANTILES, compare_response  # noqa: E402
 
@@ -362,7 +361,9 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
 
 def environment(args):
     env = os.environ.copy()
-    env.update(PYTHONPATH=os.pathsep.join(map(str, (HERE, ROOT / 'src', ROOT / 'tests', ROOT))),
+    # Import server modules as benchmarks.engines.* so triton.py cannot shadow
+    # the installed Triton compiler when Torch or vLLM imports it.
+    env.update(PYTHONPATH=os.pathsep.join(map(str, (ROOT / 'src', ROOT / 'tests', ROOT))),
                OMP_NUM_THREADS='4', MKL_NUM_THREADS='4', NVIDIA_TF32_OVERRIDE='0', TRITON_DEFAULT_FP_FUSION='0', CUDA_DEVICE_ORDER='PCI_BUS_ID',
                CUDA_VISIBLE_DEVICES=str(args.gpu), VTSFM_TEST_ADAPTER=args.adapter, VTSFM_TEST_PRECISION='fp32',
                VTSFM_FORECAST_EXECUTION='eager', VTSFM_PRECISION='fp32',
