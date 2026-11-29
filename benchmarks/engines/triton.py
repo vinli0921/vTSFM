@@ -51,8 +51,10 @@ def build_model_repository(path, python_backend_stub=None, execution_env_path=No
     if execution_env_path is not None:
         config += _config_parameter('EXECUTION_ENV_PATH', execution_env_path)
     if export_directory is not None:
-        if adapter != 'timesfm25':
-            raise ValueError('Only TimesFM has a qualified Triton export geometry')
+        from benchmarks.engines.exports import ADAPTERS as export_adapters
+
+        if adapter not in export_adapters:
+            raise ValueError(f'No Triton export geometry for {adapter!r}')
         config += _config_parameter(EXPORT_DIRECTORY, export_directory)
     directory = root / adapter
     source = Path(__file__)
@@ -297,7 +299,7 @@ def main():
     parser.add_argument('--model-repository', required=True, type=Path)
     parser.add_argument('--python-backend-stub', type=Path, help='Optional matching custom stub executable')
     parser.add_argument('--execution-env-path', type=Path, help='Optional Triton-compatible Conda execution environment')
-    parser.add_argument('--export-directory', type=Path, help='Optional qualified fixed-geometry TimesFM export')
+    parser.add_argument('--export-directory', type=Path, help='Optional qualified fixed-geometry TorchScript export')
     args = parser.parse_args()
     print(build_model_repository(args.model_repository, args.python_backend_stub, args.execution_env_path,
                                  adapter=args.adapter, export_directory=args.export_directory))
