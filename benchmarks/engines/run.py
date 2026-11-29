@@ -268,48 +268,58 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
         result['warmed_resident_gpu_bytes'] = monitor.used()
         cpu_before = monitor.cpu_ticks() if args.nsys else None
         if point['load'] == 'sequential' or native is not None:
-            samples = []
-            with Sampler(monitor) as sampler:
-                started = time.perf_counter()
-                for index, (case, arrival) in enumerate(zip(payloads, arrivals, strict=True)):
-                    identity = f'{prefix}-{index}'
-                    offset = arrival['offset_s']
-                    if offset is not None:
-                        wait = started + offset - time.perf_counter()
-                        if wait > 0:
-                            time.sleep(wait)
-                    sample = dict(index=index, request_id=identity, case=case['name'], series=arrival['series'],
-                                  sojourn_s=None)
-                    t0 = time.perf_counter()
-                    if offset is not None:
-                        sample.update(offset_s=offset, dispatch_lag_s=max(0., t0 - started - offset),
-                                      submitted_s=t0 - started)
+            samples = result['samples'] = []
+            offered = 0
+            elapsed = None
+            sampler = Sampler(monitor)
+            try:
+                with sampler:
+                    started = time.perf_counter()
                     try:
-                        if native is not None:
-                            responses[identity] = native.predict_array(case['data'])
-                            sample.update(status='passed', http_status=None)
-                        else:
-                            status, body = send(control, identity, case, arrival['encoded'], index)
-                            sample['http_status'] = status
-                            if status == 200:
-                                check(body, identity, case)
-                                sample['status'] = 'passed'
-                                responses[identity] = body
-                            else:
-                                sample.update(status='rejected' if status in (429, 503) else 'failed',
-                                              error=str(body)[:1000])
-                    except Exception as error:
-                        sample.update(status='failed', error=repr(error), http_status=sample.get('http_status'))
-                    ended = time.perf_counter()
-                    sample['latency_s'] = ended - t0
-                    if offset is not None:
-                        sample.update(sojourn_s=ended - started - offset, completed_s=ended - started)
-                    samples.append(sample)
-                elapsed = time.perf_counter() - started
-            counts = Counter(sample['status'] for sample in samples)
-            result.update(offered=len(samples), completed=counts['passed'], rejected=counts['rejected'],
-                          failed=counts['failed'], elapsed_wall_s=elapsed, samples=samples,
-                          peak_resident_gpu_bytes=max(s[1] for s in sampler.samples), nvml_samples=sampler.samples)
+                        for index, (case, arrival) in enumerate(zip(payloads, arrivals, strict=True)):
+                            identity = f'{prefix}-{index}'
+                            offset = arrival['offset_s']
+                            if offset is not None:
+                                wait = started + offset - time.perf_counter()
+                                if wait > 0:
+                                    time.sleep(wait)
+                            sample = dict(index=index, request_id=identity, case=case['name'], series=arrival['series'],
+                                          sojourn_s=None)
+                            t0 = time.perf_counter()
+                            if offset is not None:
+                                sample.update(offset_s=offset, dispatch_lag_s=max(0., t0 - started - offset),
+                                              submitted_s=t0 - started)
+                            offered += 1
+                            try:
+                                if native is not None:
+                                    responses[identity] = native.predict_array(case['data'])
+                                    sample.update(status='passed', http_status=None)
+                                else:
+                                    status, body = send(control, identity, case, arrival['encoded'], index)
+                                    sample['http_status'] = status
+                                    if status == 200:
+                                        check(body, identity, case)
+                                        sample['status'] = 'passed'
+                                        responses[identity] = body
+                                    else:
+                                        sample.update(status='rejected' if status in (429, 503) else 'failed',
+                                                      error=str(body)[:1000])
+                            except Exception as error:
+                                sample.update(status='failed', error=repr(error), http_status=sample.get('http_status'))
+                            ended = time.perf_counter()
+                            sample['latency_s'] = ended - t0
+                            if offset is not None:
+                                sample.update(sojourn_s=ended - started - offset, completed_s=ended - started)
+                            samples.append(sample)
+                    finally:
+                        elapsed = time.perf_counter() - started
+            finally:
+                if elapsed is not None:
+                    counts = Counter(sample['status'] for sample in samples)
+                    result.update(offered=offered, completed=counts['passed'], rejected=counts['rejected'],
+                                  failed=counts['failed'], elapsed_wall_s=elapsed, nvml_samples=sampler.samples,
+                                  peak_resident_gpu_bytes=max((reading[1] for reading in sampler.samples),
+                                                              default=None))
         else:
             import requests
 
@@ -362,6 +372,9 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
         result['request_per_s'] = result['completed'] / result['elapsed_wall_s']
         result['series_per_s'] = (sum(s['series'] for s in result['samples'] if s['status'] == 'passed')
                                  / result['elapsed_wall_s'])
+    except (KeyboardInterrupt, SystemExit) as error:
+        result.update(status='failed', interrupted=True, error=repr(error))
+        raise
     except Exception as error:
         result.update(status='failed', error=repr(error))
         if monitor.conflicts:
