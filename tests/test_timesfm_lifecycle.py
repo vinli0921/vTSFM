@@ -89,7 +89,7 @@ def _quiescent(control, url):
 
 
 @contextmanager
-def _server(directory, monitor, timesfm_forecast_mode=None):
+def _server(directory, monitor, timesfm_forecast_mode=None, timesfm_forecast_shape=None):
     import requests
     from benchmarks.run import OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.cli import build_vllm_command
@@ -103,6 +103,8 @@ def _server(directory, monitor, timesfm_forecast_mode=None):
     url = f'http://127.0.0.1:{port}'
     options = ({'timesfm_forecast_mode': timesfm_forecast_mode} if timesfm_forecast_mode
                else {'max_num_seqs': 4, 'forecast_batch_rows': 8})
+    if timesfm_forecast_shape is not None:
+        options.update(timesfm_forecast_shape=timesfm_forecast_shape, max_num_seqs=4, forecast_batch_rows=16)
     command, environment = build_vllm_command(adapter='timesfm25', port=port, benchmark=True, **options)
     # Import instrumentation only in this test's API process and worker.
     command = [sys.executable, '-c',
@@ -299,13 +301,18 @@ def test_real_timesfm_offline_http_failure_and_cancellation(tmp_path, monkeypatc
     print(json.dumps(evidence))
 
 
-@pytest.mark.parametrize('mode', ['dense-graph', 'paged-graph'])
-def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp_path, gpu, mode):
+@pytest.mark.parametrize('mode,shape', [
+    pytest.param('dense-graph', None, id='dense-graph'),
+    pytest.param('paged-graph', None, id='paged-graph'),
+    pytest.param('dense-graph', (4, 2048, 96), id='dense-fused-graph'),
+])
+def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp_path, gpu, mode, shape):
     from vtsfm.adapters import get_adapter
 
     model = get_adapter('timesfm25').model_id
-    data = _case('graph', (512, 512), -1.5, horizon=1024)
-    with _server(tmp_path / mode, gpu, timesfm_forecast_mode=mode) as (url, control, log, gate, child):
+    widths, horizon = ((shape[1],), shape[2]) if shape else ((512, 512), 1024)
+    data = _case('graph', widths, -1.5, horizon=horizon)
+    with _server(tmp_path / mode, gpu, mode, shape) as (url, control, log, gate, child):
         initial = _rpc(control, url, 'bench_timesfm_forecast')
         assert initial['capture_attempts'] == 1 and initial['calls'] == 0
         baseline = _post(url, model, 'before-graph-disconnect', data)
@@ -316,7 +323,7 @@ def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp
                 control.post(url + '/pause', params={'mode': 'keep'}, timeout=10).raise_for_status()
                 cancel_data = data
             else:
-                cancel_data = _case('__gate__', (512, 512), 3.0, horizon=1024)
+                cancel_data = _case('__gate__', widths, 3.0, horizon=horizon)
             connection = None
             try:
                 identity = f'graph-{phase}-disconnect'
