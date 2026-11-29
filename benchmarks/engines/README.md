@@ -7,6 +7,8 @@ compare every completed nine-quantile response to the reference at
 `atol=rtol=1e-4`. The independent in-process arm records model-call time.
 Its W3 arm uses a single FIFO worker and records the scheduled-offer latency
 separately. HTTP comparisons use the same prepared cases and offer schedules.
+The [A100 report](../../docs/baselines/2026-11-29-cross-engine/report.md)
+contains qualified results, replay settings, and evidence checksums.
 
 | Workload | Traffic |
 | --- | --- |
