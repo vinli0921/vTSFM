@@ -108,13 +108,14 @@ def test_triton_writes_bounded_batcher_and_v2_frame(tmp_path, adapter):
     assert body == {'request_id': 'pooling-request-1', 'native_request_id': wire['id'], 'data': output}
 
 
-def test_triton_export_is_opt_in_and_uses_a_distinct_repository(tmp_path):
+@pytest.mark.parametrize('adapter', ('timesfm25', 'toto2'))
+def test_triton_export_is_opt_in_and_uses_a_distinct_repository(tmp_path, adapter):
     from benchmarks.engines import triton
 
     artifact = tmp_path / 'artifact'
-    root = triton.build_model_repository(tmp_path / 'compiled', adapter='timesfm25', export_directory=artifact)
-    config = (root / 'timesfm25' / 'config.pbtxt').read_text()
+    root = triton.build_model_repository(tmp_path / 'compiled', adapter=adapter, export_directory=artifact)
+    config = (root / adapter / 'config.pbtxt').read_text()
     assert f'key: "{triton.EXPORT_DIRECTORY}"' in config
     assert f'string_value: "{artifact}"' in config
-    with pytest.raises(ValueError, match='Only TimesFM'):
+    with pytest.raises(ValueError, match='No Triton export geometry'):
         triton.build_model_repository(tmp_path / 'unsupported', adapter='moirai2', export_directory=artifact)
