@@ -89,3 +89,16 @@ rate for a W3 trace. Nsight attaches to the serving process and its children,
 starts after readiness/parity, and writes the server trace next to that
 repeat's evidence. Traced samples cannot qualify for primary timings. Keep
 reports, traces and archives outside Git.
+
+Each diagnostic point records Linux process CPU execution time across the
+owned server processes and the completed requests. Treat the CPU figure
+as a lower bound if the observed process set changes. To compare GPU
+activity and CUDA API time for the same traffic, export both traces and
+run the paired summary:
+
+```bash
+nsys export --type sqlite -o "$leader.sqlite" "$leader.nsys-rep"
+nsys export --type sqlite -o "$laggard.sqlite" "$laggard.nsys-rep"
+"$python" -m benchmarks.engines.profile_summary --completed 20 \
+  "$leader.sqlite" "$laggard.sqlite" > results/engine-profile.json
+```

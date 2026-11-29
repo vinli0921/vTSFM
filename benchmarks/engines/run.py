@@ -99,6 +99,20 @@ class ServingMonitor:
         if self.conflicts:
             raise RuntimeError(f'Foreign GPU processes recorded: {self.conflicts}')
 
+    def cpu_ticks(self):
+        """Snapshot Linux CPU execution counters for owned processes, including their threads."""
+        usage = {}
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdecimal() or not _owned(int(entry.name), self.child.pid):
+                continue
+            try:
+                fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+                # starttime disambiguates a reused PID; utime/stime include its threads.
+                usage[(int(entry.name), int(fields[19]))] = int(fields[11]) + int(fields[12])
+            except (OSError, IndexError, ValueError):
+                continue
+        return usage
+
 
 class _StartupSession:
     def __init__(self, session, monitor):
@@ -237,6 +251,7 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
         monitor.verify()
         result['worker_before'] = memory(True)
         result['warmed_resident_gpu_bytes'] = monitor.used()
+        cpu_before = monitor.cpu_ticks() if args.nsys else None
         if point['load'] == 'sequential' or native is not None:
             samples = []
             with Sampler(monitor) as sampler:
@@ -295,6 +310,14 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
             result.update(replay(url, arrivals, model=model, request_prefix=prefix, send=submit,
                                  monitor=monitor, timeout=args.timeout, cancel=stop,
                                  record_path=directory / 'interrupted.json'))
+        if cpu_before:
+            cpu_after = monitor.cpu_ticks()
+            shared = cpu_before.keys() & cpu_after.keys()
+            if shared:
+                seconds = sum(cpu_after[key] - cpu_before[key] for key in shared) / os.sysconf('SC_CLK_TCK')
+                result['server_cpu'] = dict(execution_seconds=seconds, stable_processes=len(shared),
+                    same_processes=cpu_before.keys() == cpu_after.keys(),
+                    per_completion_ms=seconds * 1000 / result['completed'] if result['completed'] else None)
         monitor.verify()
         result['worker_after'] = memory(False)
         if point['load'] == 'poisson':
