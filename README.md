@@ -145,8 +145,13 @@ memory measurements and manual GPU suite are in the
 
 Toto and Moirai also have model-specific policies and bounded whole-forecast
 batching, qualified on the reference A100. Request caps are 16 series for Toto
-and eight for Moirai, with a default ceiling of four scheduled requests. These finite probes establish the tested
-envelope; they do not establish a throughput speedup.
+and eight for Moirai, with a default ceiling of four scheduled requests.
+These finite probes establish the tested envelope.
+
+Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
+with four slots and 846 ms with sixteen. See the
+[numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
 
 TimesFM also supports experimental forecast-block continuous batching:
 
@@ -313,6 +318,11 @@ TimesFM, Toto, and Moirai expose scheduled concurrency through
 `serve --max-num-seqs 3`; the default is one. For experimental
 whole-forecast batching, combine `--max-num-seqs 4` with
 `--forecast-batch-rows 8`. See the [batching boundaries](docs/numerical-transport.md#current-execution-boundary).
+
+Optional [conformal calibration batching](docs/calibration-batching.md) provides
+native Toto-2 batching plus an optional AssetOpsBench factory patch.
+The external patch must be applied separately; existing recipe calls keep their
+original estimator and behavior.
 
 Agents should start with [AGENTS.md](AGENTS.md); `CLAUDE.md` imports the same
 conventions. GitHub Actions runs basic Python lint, CPU tests, shell syntax
