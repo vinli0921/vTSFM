@@ -67,6 +67,14 @@ TimesFM native BF16 is outside #21; it is rejected by this option. TF32 keeps th
 existing FP32 transport/cache layout and is not prohibited with TimesFM block
 scheduling. That combination still needs its own GPU qualification.
 
+For independent eager TimesFM forecasts, set `VTSFM_TIMESFM_FLIP_LAYOUT=split`
+with `--forecast-precision tf32` to use the same two decode calls as native
+TimesFM. This preserves native batch shapes for flip invariance.
+On the A100, split TF32 matched native TF32 exactly and raised median latency
+relative to packed eager FP32 from 93 to 175 ms at batch 1 and from 146 to
+199 ms at batch 16 (context 2048, horizon 96). Packed TF32 exceeded the native
+parity tolerance before served timing began.
+
 ## Manual checks
 
 The existing manual runner forwards precision to both official native inference
