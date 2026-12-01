@@ -16,11 +16,16 @@ from vtsfm.config import (
 )
 from vtsfm.adapters import get_adapter, list_adapters
 from vtsfm.adapters.moirai2.spec import MOIRAI_ATTENTION_ENV, resolve_attention_config
+from vtsfm.adapters.timesfm25.spec import (
+    COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
+    compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
+)
+from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
 from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, validate_fixed_forecast_execution,
 )
 from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
-from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_cost, resolve_limits
+from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
 from vtsfm.stepping import CONTINUOUS_ENV
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
@@ -85,12 +90,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     mode = execution_mode(forecast_execution)
     if timesfm_forecast_mode is not None:
         validate_fixed_forecast_execution(forecast_precision, mode)
-    if timesfm_eager_patch_stats:
-        if selected.name != 'timesfm25' or backend != 'vtsfm':
-            raise ValueError('--timesfm-eager-patch-stats supports only TimesFM through the vtsfm backend')
-        validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
-                                   graph=timesfm_forecast_mode is not None)
-        forecast_precision = 'fp32'
+    if timesfm_eager_patch_stats and (selected.name != 'timesfm25' or backend != 'vtsfm'):
+        raise ValueError('--timesfm-eager-patch-stats supports only TimesFM through the vtsfm backend')
     if mode == 'compile' and (selected.name == 'chronos2' or backend != 'vtsfm'):
         raise ValueError('Compiled forecasts support TimesFM, Toto and Moirai through vTSFM')
     if continuous_batching:
@@ -103,11 +104,31 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
     environment[EXECUTION_ENV] = mode
-    if timesfm_eager_patch_stats:
-        environment[EAGER_PATCH_STATS_ENV] = '1'
     if selected.name == 'moirai2':
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
             mode, forecast_precision, environment)
+    if selected.name == 'timesfm25':
+        scope = timesfm_compile_scope(environment, mode, forecast_precision, continuous=continuous_batching)
+        layout = timesfm_flip_layout(environment, forecast_precision, independent_whole_forecast=(
+            timesfm_forecast_mode is None and not continuous_batching and forecast_batch_rows is None
+            and scope not in ('positioned', 'positioned-eager')
+        ))
+        if timesfm_eager_patch_stats:
+            validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
+                                       graph=timesfm_forecast_mode is not None, scope=scope, layout=layout)
+            environment[EAGER_PATCH_STATS_ENV] = '1'
+            forecast_precision = 'fp32'
+        if scope != 'core':
+            if timesfm_forecast_mode is not None:
+                raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
+            forecast_precision = 'fp32'
+        if layout == 'split':
+            forecast_precision = 'fp32'
+    else:
+        environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
+        environment.pop(TIMESFM_FLIP_LAYOUT_ENV, None)
+    if selected.name == 'toto2' and toto_compile_scope(environment, mode, forecast_precision) == 'whole':
+        forecast_precision = 'fp32'
     if mode == 'compile':
         # Set before the child imports Torch/Triton, preserving native arithmetic.
         environment['TRITON_DEFAULT_FP_FUSION'] = '0'
@@ -148,8 +169,9 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             raise ValueError(f'--forecast-batch-rows must be between 2 and {MAX_FORECAST_BATCH_ROWS}')
         environment[FORECAST_BATCH_ROWS_ENV] = str(forecast_batch_rows)
     if selected.admission_limits is not None:
-        encoded = Path(forecast_limits).read_text() if forecast_limits is not None else None
-        limits = resolve_limits(selected.admission_limits, encoded)
+        if forecast_limits is not None:
+            environment[FORECAST_LIMITS_ENV] = Path(forecast_limits).read_text()
+        limits = resolve_adapter_limits(selected, environment)
         slots = int(command[command.index('--max-num-seqs') + 1])
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
@@ -238,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--forecast-batch-rows', type=int,
                        help='Enable bounded whole-forecast batching with this fused series limit (2–16)')
     serve.add_argument('--forecast-limits', metavar='JSON_FILE',
-                       help='Tighten the selected adapter\'s numerical limits using a JSON policy file')
+                       help='Set numerical limits within the qualified ceiling using a JSON file')
     serve.add_argument('--continuous-batching', action='store_true',
                        help='Enable experimental TimesFM forecast-block scheduling (default: 4 slots, 16 fused rows)')
     serve.add_argument('--forecast-queue-limit', type=int,
@@ -306,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, EAGER_PATCH_STATS_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
-                EXECUTION_ENV, MOIRAI_ATTENTION_ENV, 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
+                EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
+                'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
         return 0
