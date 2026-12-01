@@ -58,6 +58,16 @@ class VTSFMTimesFMForForecasting(ForecastModel):
         if self.runtime.fixed_forecast is not None:
             self.runtime.fixed_forecast.warm(self.runtime)
 
+    def warm_eager_forecast(self):
+        if self.runtime.eager_patch_statistics:
+            import torch
+
+            device = next(self.runtime.model.parameters()).device
+            if device.type == 'cuda' and torch.cuda.get_device_capability(device) == (8, 0):
+                from .patch_statistics import warm_eager_patch_statistics
+
+                warm_eager_patch_statistics(device)
+
     def close_fixed_forecast(self):
         if self.runtime.fixed_forecast is not None:
             self.runtime.fixed_forecast.close()

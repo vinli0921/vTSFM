@@ -19,6 +19,7 @@ from vtsfm.adapters.moirai2.spec import MOIRAI_ATTENTION_ENV, resolve_attention_
 from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, validate_fixed_forecast_execution,
 )
+from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_cost, resolve_limits
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
 from vtsfm.stepping import CONTINUOUS_ENV
@@ -40,6 +41,7 @@ def _environment(benchmark: bool = False) -> dict[str, str]:
     environment['HF_HUB_DISABLE_TELEMETRY'] = '1'
     environment.pop('VLLM_SERVER_DEV_MODE', None)
     environment.pop(FORECAST_MODE_ENV, None)
+    environment.pop(EAGER_PATCH_STATS_ENV, None)
     return environment
 
 
@@ -53,6 +55,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        forecast_precision: str | None = None,
                        forecast_execution: str | None = None,
                        timesfm_forecast_mode: str | None = None,
+                       timesfm_eager_patch_stats: bool = False,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
     if timesfm_forecast_mode is not None:
@@ -82,6 +85,12 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     mode = execution_mode(forecast_execution)
     if timesfm_forecast_mode is not None:
         validate_fixed_forecast_execution(forecast_precision, mode)
+    if timesfm_eager_patch_stats:
+        if selected.name != 'timesfm25' or backend != 'vtsfm':
+            raise ValueError('--timesfm-eager-patch-stats supports only TimesFM through the vtsfm backend')
+        validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
+                                   graph=timesfm_forecast_mode is not None)
+        forecast_precision = 'fp32'
     if mode == 'compile' and (selected.name == 'chronos2' or backend != 'vtsfm'):
         raise ValueError('Compiled forecasts support TimesFM, Toto and Moirai through vTSFM')
     if continuous_batching:
@@ -94,6 +103,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
     environment[EXECUTION_ENV] = mode
+    if timesfm_eager_patch_stats:
+        environment[EAGER_PATCH_STATS_ENV] = '1'
     if selected.name == 'moirai2':
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
             mode, forecast_precision, environment)
@@ -235,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     rows, context, horizon = FORECAST_GRAPH_SHAPE
     serve.add_argument('--timesfm-forecast-mode', choices=FORECAST_MODES,
                        help=f'Experimental TimesFM/vtsfm whole forecast at B{rows}/C{context}/H{horizon}; one scheduled request')
+    serve.add_argument('--timesfm-eager-patch-stats', action='store_true',
+                       help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
                        help='Select FP32, TF32 matmuls, or native BF16 (Toto/Moirai)')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,
@@ -267,10 +280,13 @@ def main(argv: list[str] | None = None) -> int:
             kwargs['continuous_batching'] = args.continuous_batching
             kwargs['forecast_queue_limit'] = args.forecast_queue_limit
             kwargs['timesfm_forecast_mode'] = args.timesfm_forecast_mode
+            kwargs['timesfm_eager_patch_stats'] = args.timesfm_eager_patch_stats
             kwargs['forecast_precision'] = args.forecast_precision
             kwargs['forecast_execution'] = args.forecast_execution
         elif args.timesfm_forecast_mode is not None:
             raise ValueError('--timesfm-forecast-mode applies to the vLLM backend')
+        elif args.timesfm_eager_patch_stats:
+            raise ValueError('--timesfm-eager-patch-stats applies to the vLLM backend')
         elif args.max_num_seqs is not None:
             raise ValueError('--max-num-seqs applies to the vLLM backend')
         elif args.forecast_batch_rows is not None:
@@ -289,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
-                CONTINUOUS_ENV, FORECAST_MODE_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
+                CONTINUOUS_ENV, FORECAST_MODE_ENV, EAGER_PATCH_STATS_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
