@@ -144,8 +144,13 @@ to tighten the policy; see [numerical admission](docs/numerical-admission.md) fo
 defaults, errors, memory measurements, and the manual GPU suite. Toto and Moirai
 also have model-specific policies and bounded whole-forecast batching, qualified
 on the reference A100. Request caps are 16 series for Toto and eight for Moirai,
-with at most four scheduled requests. These finite probes establish the tested
+with a default ceiling of four scheduled requests. These finite probes establish the tested
 envelope; they do not establish a throughput speedup.
+
+Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
+with four slots and 846 ms with sixteen. See the
+[numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
 
 TimesFM also supports experimental forecast-block continuous batching:
 
