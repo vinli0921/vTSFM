@@ -337,3 +337,43 @@ def test_native_cli_rejects_forecast_mode_instead_of_ignoring_it():
     assert process.returncode == 2
     assert '--timesfm-forecast-mode applies to the vLLM backend' in process.stderr
     assert 'Traceback' not in process.stderr
+
+
+def test_timesfm_eager_patch_stats_is_opt_in_and_cpu_safe(monkeypatch):
+    from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(EAGER_PATCH_STATS_ENV, '1')
+    common = dict(adapter='timesfm25', max_num_seqs=4, forecast_batch_rows=16)
+    _, default_env = build_vllm_command(**common)
+    assert EAGER_PATCH_STATS_ENV not in default_env
+    command, env = build_vllm_command(**common, timesfm_eager_patch_stats=True)
+    assert env[EAGER_PATCH_STATS_ENV] == '1'
+    assert env['VTSFM_PRECISION'] == 'fp32' and env['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert command[command.index('--max-num-seqs') + 1] == '4'
+    assert env['VTSFM_FORECAST_BATCH_ROWS'] == '16'
+
+
+@pytest.mark.parametrize('options', [
+    {'adapter': 'toto2'}, {'forecast_execution': 'compile'},
+    {'forecast_precision': 'tf32'}, {'continuous_batching': True},
+    {'timesfm_forecast_mode': 'dense-graph'},
+])
+def test_timesfm_eager_patch_stats_reject_incompatible_options(options):
+    from vtsfm.cli import build_vllm_command
+
+    with pytest.raises(ValueError, match='patch.stat'):
+        build_vllm_command(**({'adapter': 'timesfm25', 'timesfm_eager_patch_stats': True} | options))
+
+
+@pytest.mark.parametrize('name,value', [
+    ('VTSFM_TIMESFM_COMPILE_SCOPE', 'positioned-eager'),
+    ('VTSFM_TIMESFM_FLIP_LAYOUT', 'split'),
+])
+def test_timesfm_eager_patch_stats_rejects_other_timesfm_routes(monkeypatch, name, value):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(name, value)
+    build_vllm_command(adapter='timesfm25')
+    with pytest.raises(ValueError, match='standard whole-forecast eager FP32 with packed flips'):
+        build_vllm_command(adapter='timesfm25', timesfm_eager_patch_stats=True)

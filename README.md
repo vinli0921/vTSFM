@@ -195,6 +195,12 @@ The [TimesFM HTTP graph mode](docs/timesfm-graph-serving.md) exposes this experi
 through `/pooling` on a single scheduled slot at batch 2, context 512 and horizon
 1024.
 
+`--timesfm-eager-patch-stats` enables experimental fused FP32 prefill statistics
+for TimesFM whole forecasts on CUDA SM80. It covers horizon 96 with 1–4 rows
+at a padded width of 2048 or 16 rows at a padded width of 7168. Other calls use
+the ordinary eager path. It works with whole-forecast cross-request batching.
+See the [A100 qualification](https://github.com/vinli0921/vTSFM/issues/111).
+
 Toto uses Python 3.12.12 and a pinned upstream revision. Moirai keeps its
 NumPy 1.26 dependencies and explicitly overrides its Torch
 upper bound and vLLM's OpenCV requirement in `scripts/moirai2-overrides.txt`.

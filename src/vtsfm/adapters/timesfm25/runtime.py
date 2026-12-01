@@ -14,6 +14,7 @@ from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 from vtsfm.stepping import CONTINUOUS_ENV
 
 from .graph_config import FORECAST_MODE_ENV, validate_fixed_forecast_execution
+from .patch_statistics_config import EAGER_PATCH_GEOMETRIES, EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from .spec import FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TIMESFM25, compile_scope, flip_layout
 
 
@@ -22,6 +23,8 @@ _WIDER_INDUCTOR_OPTIONS = {'triton.cudagraphs': False}
 
 
 class TimesFMRuntime:
+    eager_patch_statistics = False
+
     def __init__(self, config):
         execution = execution_mode()
         scope = compile_scope(os.environ, execution, os.environ.get(PRECISION_ENV),
@@ -37,8 +40,14 @@ class TimesFMRuntime:
                 and os.environ.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
                 and scope not in ('positioned', 'positioned-eager')
             ))
+        self.eager_patch_statistics = os.environ.get(EAGER_PATCH_STATS_ENV) == '1'
+        if self.eager_patch_statistics:
+            validate_eager_patch_stats(os.environ.get(PRECISION_ENV), execution,
+                                       continuous=os.environ.get(CONTINUOUS_ENV) == '1',
+                                       graph=FORECAST_MODE_ENV in os.environ,
+                                       scope=scope, layout=self.flip_layout)
         self.precision = configure_precision(
-            'timesfm25', 'fp32' if scope != 'core' or self.flip_layout == 'split' else None)
+            'timesfm25', 'fp32' if self.eager_patch_statistics or scope != 'core' or self.flip_layout == 'split' else None)
         self.model = timesfm.TimesFM_2p5_200M_torch(torch_compile=False).model
         self.fixed_forecast = None
         self.positioned_forecast = None
@@ -96,6 +105,12 @@ class TimesFMRuntime:
         ], dim=1))
 
     def _decode_quantiles(self, context, padding, horizon):
+        if (self.eager_patch_statistics and horizon == 96 and self.model.p == 32 and self.model.o >= horizon
+                and tuple(context.shape) in EAGER_PATCH_GEOMETRIES and context.is_cuda
+                and torch.cuda.get_device_capability(context.device) == (8, 0)):
+            from .patch_statistics import eager_prefill_quantiles
+
+            return eager_prefill_quantiles(self.model, context, padding, horizon)
         prefill, spread, autoregressive = self.model.decode(horizon, context, padding)
         blocks = [prefill[:, -1]]
         if autoregressive is not None:
