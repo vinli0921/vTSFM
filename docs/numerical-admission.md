@@ -516,13 +516,16 @@ NVML sampled the whole device every 20 ms.
 | 8 | 3.671 | 4.162 | 5.188 |
 | 16 | 3.680 | 4.166 | 5.192 |
 
-The timed replay used B1/C2048/H96 and all nine quantiles on the pinned
-Chiller 6 supply-temperature series. Each offered rate used 100 Poisson
+The timed replay used one fixed B1/C2048/H96 payload and all nine quantiles on
+the pinned Chiller 6 supply-temperature series. Each offered rate used 100 Poisson
 arrivals in each of three repeats. A fresh fixed-seed trace was generated for
 each repeat and replayed identically across slot settings. Server order
 rotated through all three positions. Startup, ten warmups per server, and
 native parity checks were outside timing. Latency starts at scheduled arrival
-and ends at JSON decode. Served rate includes the final queue drain.
+and ends at JSON decode. Served rate includes the final queue drain. The results
+apply to this single-window replay. The four-window W3 run in [#109](https://github.com/vinli0921/vTSFM/pull/109)
+showed more variable four-slot performance. [#111](https://github.com/vinli0921/vTSFM/issues/111)
+tracks the cause of its slow repeats.
 
 | Slots | Offered req/s | Mean served req/s | Worst repeat p99 (ms) | Completions | All repeats ≤500 ms |
 | ---: | ---: | ---: | ---: | ---: | --- |
