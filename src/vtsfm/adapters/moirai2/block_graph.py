@@ -35,7 +35,7 @@ def _fixed_rotary_tables(model, time_ids):
     try:
         for rotary in projections:
             rotary.forward = MethodType(_fixed_rotary_forward, rotary)
-        yield
+        yield tuple((rotary.cos, rotary.sin) for rotary in projections)
     finally:
         for rotary in projections:
             vars(rotary).pop('forward', None)
@@ -66,7 +66,9 @@ class RecursiveBlockGraph:
         warmup = torch.cuda.Stream(device=inputs[0].device)
         warmup.wait_stream(self.stream)
         self.graph = torch.cuda.CUDAGraph()
-        with _fixed_rotary_tables(model, inputs[3]), torch.cuda.stream(warmup):
+        # Eager calls of other shapes can grow the module's table buffers. Hold
+        # the captured addresses for as long as replay can read them.
+        with _fixed_rotary_tables(model, inputs[3]) as self.rotary_tables, torch.cuda.stream(warmup):
             for _ in range(3):
                 model(*static, training_mode=False)
             # Supply an explicit side stream and join it before the first replay.
