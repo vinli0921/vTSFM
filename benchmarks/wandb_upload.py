@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 
 PROJECT = os.environ.get('VTSFM_WANDB_PROJECT', 'vtsfm-a100-final')
 ENTITY = os.environ.get('VTSFM_WANDB_ENTITY')  # None: the login's default entity
@@ -118,8 +117,6 @@ def upload_engines(args):
 
 def _engines_summary(args, report):
     """Ratio table per group: optimized vs baseline on matching (adapter, workload, case, rate)."""
-    import wandb
-
     cells = {(c['adapter'], c['engine'], c['workload'], c['case'], c['offered_rate']): c
              for c in report['cells'] if c.get('request_s')}
     pairs = {'end-to-end': ('fastapi', 'vtsfm-whole'), 'continuous-batching': ('vtsfm-whole', 'vtsfm-continuous')}
