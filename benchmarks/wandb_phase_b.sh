@@ -47,8 +47,12 @@ prep() {  # Signal fixture, five-signal case manifest and the TimesFM native arc
     --output data/model-integration --assetops-signals --assetops-checkout "$aob"
   [[ -f data/accuracy-signals.json ]] || step prep py timesfm25 -m benchmarks.model_evaluation prepare \
     --data-dir data/model-integration --assetops-signals --output data/accuracy-signals.json
-  step prep scripts/test-models.sh --adapter timesfm25 --profile accuracy --cases data/accuracy-signals.json \
-    --data-dir data/model-integration --gpu 0 --output "$d/timesfm25-accuracy"
+  # Only native.json is needed here. The chiller condenser_water_flow case misses parity by design
+  # (documented in docs/baselines/2026-11-25-timesfm-compile), so pytest's exit 1 is expected.
+  scripts/test-models.sh --adapter timesfm25 --profile accuracy --cases data/accuracy-signals.json \
+    --data-dir data/model-integration --gpu 0 --output "$d/timesfm25-accuracy" >> "$results/logs/prep.log" 2>&1
+  [[ -f $d/timesfm25-accuracy/timesfm25/native.json ]] && note "prep: TimesFM native archive ready" \
+    || note "FAILED prep: no TimesFM native archive"
   for a in "${adapters[@]}"; do
     step prep py "$a" -m benchmarks.engines.workloads --adapter "$a" --chiller-file "$chiller" \
       --data-dir "$root/data" --out "$d/engine-cases-$a.json"
@@ -89,23 +93,30 @@ toto-unit-scaling() {  # Upstream autograd unit scaling (0) vs fast inference sh
 
 compile() {  # Eager vs compiled forecasting, B1/C512/H96, one client, per adapter.
   local d="$results/compile"; mkdir -p "$d"
-  for a in "${adapters[@]}"; do
-    for ex in eager compile; do
-      step compile scripts/test-models.sh --profile performance --adapter "$a" --forecast-execution "$ex" \
-        --batches 1 --contexts 512 --clients 1 --horizon 96 --requests "$requests" --warmups 5 \
-        --gpu 0 --output "$d/$a-$ex"
+  local order
+  for ((r = 1; r <= rounds; r++)); do
+    (( r % 2 )) && order=(eager compile) || order=(compile eager)
+    for a in "${adapters[@]}"; do
+      for ex in "${order[@]}"; do
+        step compile scripts/test-models.sh --profile performance --adapter "$a" --forecast-execution "$ex" \
+          --batches 1 --contexts 512 --clients 1 --horizon 96 --requests "$requests" --warmups 5 \
+          --gpu 0 --output "$d/$a-$ex-r$r"
+      done
     done
   done
 }
 
 precision() {  # FP32 vs TF32 (all) vs BF16 (Toto, Moirai), B4/C2048/H96, one client.
   local d="$results/precision"; mkdir -p "$d"
-  for a in "${adapters[@]}"; do
-    local precisions=(fp32 tf32); [[ $a != timesfm25 ]] && precisions+=(bf16)
-    for p in "${precisions[@]}"; do
-      step precision scripts/test-models.sh --profile performance --adapter "$a" --forecast-precision "$p" \
-        --batches 4 --contexts 2048 --clients 1 --horizon 96 --requests "$requests" --warmups 5 \
-        --gpu 0 --output "$d/$a-$p"
+  for ((r = 1; r <= rounds; r++)); do
+    for a in "${adapters[@]}"; do
+      local precisions=(fp32 tf32); [[ $a != timesfm25 ]] && precisions+=(bf16)
+      (( r % 2 )) || precisions=($(printf '%s\n' "${precisions[@]}" | tac))
+      for p in "${precisions[@]}"; do
+        step precision env VTSFM_PERF_PARITY=record scripts/test-models.sh --profile performance --adapter "$a" --forecast-precision "$p" \
+          --batches 4 --contexts 2048 --clients 1 --horizon 96 --requests "$requests" --warmups 5 \
+          --gpu 0 --output "$d/$a-$p-r$r"
+      done
     done
   done
 }
@@ -114,7 +125,7 @@ moirai-fused-attention() {  # Native Moirai forward, upstream attention vs univa
   local d="$results/moirai-fused-attention"; mkdir -p "$d"
   if [[ -n $smoke ]]; then
     for arm in unpatched patched; do
-      step moirai-fused-attention bash -c ".venv-moirai2/bin/python -m benchmarks.moirai_attention point $arm 64 2048 96 5 >> '$d/points.jsonl'"
+      step moirai-fused-attention bash -c ".venv-moirai2/bin/python -m benchmarks.moirai_attention point $arm 64 2048 96 3 10 >> '$d/points.jsonl'"
     done
   else
     step moirai-fused-attention py moirai2 -m benchmarks.moirai_attention grid --output "$d/grid"

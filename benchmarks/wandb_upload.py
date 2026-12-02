@@ -156,6 +156,12 @@ def _engines_summary(args, report):
         log_summary(run, columns, rows, speedups, {'highest_passing_rate': highest} if highest else {})
 
 
+def upload_phase_b(args):
+    from benchmarks.wandb_phase_b import upload
+
+    print(json.dumps(upload(args, _init), indent=2, default=str))
+
+
 def log_summary(run, columns, rows, speedups, extra=None):
     """Log the ratio table and the speedup scalars to history (charts) and to the run summary."""
     import wandb
@@ -180,6 +186,10 @@ def main():
     engines.add_argument('--report-json', type=Path, help='Also write the qualified report here')
     engines.add_argument('--summary-only', action='store_true', help='Upload only the per-group summary runs')
     engines.set_defaults(func=upload_engines)
+    phase_b = sub.add_parser('phase-b', help='benchmarks/wandb_phase_b.sh output directory')
+    phase_b.add_argument('root', type=Path)
+    phase_b.add_argument('--revision', required=True)
+    phase_b.set_defaults(func=upload_phase_b)
     args = parser.parse_args()
     args.func(args)
 

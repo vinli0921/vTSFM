@@ -46,5 +46,12 @@ case "$command" in
     .venv-timesfm25/bin/python -m benchmarks.wandb_upload "${flags[@]}" engines "$dir"/engine-runs/* \
       --revision "$revision" --report-json "$dir/engines-report.json"
     ;;
+  phase-b) exec benchmarks/wandb_phase_b.sh "$@" ;;
+  upload-b)
+    dir="${1:?phase B results directory}"
+    export WANDB_DIR="${WANDB_DIR:-$HOME/wandb-round}"
+    flags=(); [[ -n "${DRY_RUN:-}" ]] && flags+=(--dry-run)
+    .venv-timesfm25/bin/python -m benchmarks.wandb_upload "${flags[@]}" phase-b "$dir" --revision "$(git rev-parse --short=12 HEAD)"
+    ;;
   *) echo "Unknown command: $command" >&2; exit 2 ;;
 esac

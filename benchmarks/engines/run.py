@@ -465,7 +465,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
     if engine in VTSFM_ENGINES:
         continuous = engine == 'vtsfm-continuous'
         command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
-            max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128,
+            max_num_seqs=slots, forecast_batch_rows=cap if slots > 1 else None, forecast_queue_limit=128,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision='fp32')
         for key in ('VTSFM_ADAPTER', 'VTSFM_FORECAST_LIMITS', 'VTSFM_FORECAST_BATCH_ROWS',
                     'VTSFM_MOIRAI_ATTENTION', 'VTSFM_CONTINUOUS_BATCHING', 'VLLM_PLUGINS',
@@ -485,7 +485,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
-        settings.update(max_active_slots=slots, forecast_batch_rows=cap, forecast_queue_limit=128,
+        settings.update(max_active_slots=slots, forecast_batch_rows=cap if slots > 1 else None, forecast_queue_limit=128,
                         continuous_batching=continuous, launch_environment={k: env.get(k) for k in launch_keys},
                         vllm='0.33.0', vllm_runner='V1', batch_wait_ms=0, diagnostic_trace=args.diagnostic)
     elif engine == 'fastapi':
