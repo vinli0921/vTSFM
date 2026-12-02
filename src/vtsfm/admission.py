@@ -11,6 +11,9 @@ import json
 from importlib import import_module
 from typing import Iterable
 
+from vtsfm.compilation import EXECUTION_ENV
+from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
+
 FORECAST_LIMITS_ENV = 'VTSFM_FORECAST_LIMITS'
 
 
@@ -101,8 +104,8 @@ class ForecastLimits:
         """Reject before submission, including requests too big to run alone."""
         if not isinstance(cost, ForecastCost):
             raise ValueError('Request admission requires a ForecastCost')
+        self.validate_request_rows(cost.rows)
         checks = (
-            ('request rows', cost.rows, self.max_request_rows),
             ('context', cost.context, self.max_context),
             ('horizon', cost.horizon, self.max_horizon),
             ('execution rows', cost.rows, self.max_execution_rows),
@@ -111,6 +114,11 @@ class ForecastLimits:
         for name, actual, maximum in checks:
             if actual > maximum:
                 raise ValueError(f'Forecast {name} {actual} exceeds limit {maximum}')
+
+    def validate_request_rows(self, rows: int) -> None:
+        """Reject a request's row count on its own, e.g. before its values are decoded."""
+        if rows > self.max_request_rows:
+            raise ValueError(f'Forecast request rows {rows} exceeds limit {self.max_request_rows}')
 
     def execution_row_cap(self, work_per_row: int) -> int:
         """Rows that fit one compatible call; zero means no row fits."""
@@ -144,8 +152,10 @@ def _unique_object(pairs):
     return result
 
 
-def resolve_limits(defaults: ForecastLimits, encoded_json: str | None) -> ForecastLimits:
-    """Merge partial JSON overrides, allowing only tighter validated ceilings."""
+def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
+                   ceiling: ForecastLimits | None = None,
+                   inactive_eager_fp32_ceiling: ForecastLimits | None = None) -> ForecastLimits:
+    """Merge partial overrides within the selected validated ceiling."""
     if encoded_json is None:
         return defaults
     if not isinstance(encoded_json, str):
@@ -160,9 +170,33 @@ def resolve_limits(defaults: ForecastLimits, encoded_json: str | None) -> Foreca
     unknown = set(overrides) - names
     if unknown:
         raise ValueError(f'Unknown forecast limits: {", ".join(sorted(unknown))}')
+    bounds = defaults if ceiling is None else ceiling
     for name, value in overrides.items():
         _positive_integer(value, name)
-        ceiling = getattr(defaults, name)
-        if value > ceiling:
-            raise ValueError(f'{name} {value} exceeds validated ceiling {ceiling}')
+        maximum = getattr(bounds, name)
+        if value > maximum:
+            message = f'{name} {value} exceeds validated ceiling {maximum}'
+            if (inactive_eager_fp32_ceiling is not None
+                    and value <= getattr(inactive_eager_fp32_ceiling, name)):
+                message += ('. Wider limits require eager FP32 whole forecasts with TF32 disabled. '
+                            'Use --forecast-precision fp32 --forecast-execution eager.')
+            raise ValueError(message)
     return replace(defaults, **overrides)
+
+
+def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
+    """Resolve the same opt-in policy in the launcher, frontend and worker."""
+    from vtsfm.stepping import CONTINUOUS_ENV
+
+    if spec is None or spec.admission_limits is None:
+        return None
+    if environment.get(CONTINUOUS_ENV) == '1':
+        return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV))
+    ceiling = None
+    if (environment.get(PRECISION_ENV) == 'fp32'
+            and environment.get(EXECUTION_ENV, 'eager') == 'eager'
+            and environment.get(TF32_OVERRIDE_ENV, '0') == '0'):
+        ceiling = spec.eager_fp32_admission_ceiling
+    inactive_ceiling = spec.eager_fp32_admission_ceiling if ceiling is None else None
+    return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV),
+                          ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling)
