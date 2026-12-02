@@ -141,7 +141,8 @@ Use the checkout's environments, not global Python packages:
 - Follow [numerical admission](docs/numerical-admission.md) for each model's limits.
   Request overload must fail before EngineCore submission. Split scheduled work
   within model-call budgets; validate the full resident slot envelope at startup.
-  JSON overrides may tighten measured ceilings only. The shared resident-byte
+  JSON overrides may raise defaults up to the measured ceiling for the selected
+  execution mode and precision. The shared resident-byte
   bound excludes model scratch/weights; raising ceilings needs fresh GPU peak
   measurements. Run `tests/test_model_admission.py` with
   `VTSFM_RUN_ADMISSION_ADAPTER=toto2` or `moirai2` in that adapter's environment;
