@@ -397,3 +397,19 @@ def test_native_cli_rejects_forecast_mode_instead_of_ignoring_it():
     assert process.returncode == 2
     assert '--timesfm-forecast-mode applies to the vLLM backend' in process.stderr
     assert 'Traceback' not in process.stderr
+
+
+def test_toto_block_graph_selects_capture_safe_unit_scaling(monkeypatch):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH', '1')
+    monkeypatch.delenv('VTSFM_TOTO_FAST_UNIT_SCALING', raising=False)
+    _, environment = build_vllm_command(adapter='toto2', continuous_batching=True)
+    assert environment['VTSFM_TOTO_FAST_UNIT_SCALING'] == 'stride-aware'
+    assert environment['VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'] == '1'
+    _, whole = build_vllm_command(adapter='toto2')
+    assert 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH' not in whole
+    monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
+    with pytest.raises(ValueError, match='stride-aware'):
+        build_vllm_command(adapter='toto2', continuous_batching=True)
