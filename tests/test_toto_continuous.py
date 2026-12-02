@@ -157,6 +157,7 @@ def test_toto_graph_replay_through_two_scheduler_turns(gpu, tmp_path, monkeypatc
             assert shared[phase] == baseline[phase] + len(wave)
         trace = _events(server['trace'])
         wave_ids = {identity for identity, _, _ in wave}
+        assert any(event['event'] == 'schedule' and wave_ids <= set(event['request_ids']) for event in trace)
         for identity in wave_ids:
             steps = [event for event in trace if event['event'] == 'step' and identity in event['request_ids']]
             assert [event['stage'] for event in steps] == ['prefill', 'decode']

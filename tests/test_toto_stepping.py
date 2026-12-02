@@ -21,6 +21,7 @@ def tiny_toto(monkeypatch):
     monkeypatch.setenv('VTSFM_FORECAST_EXECUTION', 'eager')
     monkeypatch.setenv('VTSFM_PRECISION', 'fp32')
     monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', '0')
+    monkeypatch.delenv('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH', raising=False)
     torch.manual_seed(11)
     config = dict(patch_size=32, d_model=32, num_heads=2, num_layers=2, layer_group_size=2,
                   num_variate_layers_per_group=1, variate_layer_first=False, residual_attn_ratio=1.0)
@@ -154,7 +155,8 @@ def test_toto_block_graph_keeps_interleaved_request_caches_and_native_parity(che
         assert all(state.blocks_done == 2 and state.cache_bytes == 0 for state in states)
         for state, target in zip(states, expected, strict=True):
             torch.testing.assert_close(stepper.finalize(state), target, atol=1e-4, rtol=1e-4)
-        assert stepper.block_graph.prefill_replays == stepper.block_graph.continuation_replays == len(states)
+        stats = stepper.graph_snapshot()
+        assert stats['prefill_replays'] == stats['continuation_replays'] == len(states)
     finally:
         for state in states:
             stepper.release(state)
