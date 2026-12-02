@@ -1,5 +1,8 @@
 """CPU-safe settings for the experimental fixed-shape whole-forecast path."""
 
+from .admission import forecast_cost
+
+
 FORECAST_MODE_ENV = 'VTSFM_TIMESFM_FORECAST_MODE'
 FORECAST_SHAPE_ENV = 'VTSFM_TIMESFM_FORECAST_SHAPE'
 FORECAST_MODES = ('dense-graph', 'paged-graph', 'dense-eager', 'paged-eager')
@@ -33,3 +36,19 @@ def validate_fixed_forecast_execution(precision, execution):
     if precision not in (None, 'fp32') or execution != 'eager':
         raise ValueError('TimesFM fixed forecast modes require eager FP32 '
                          '(--forecast-execution eager --forecast-precision fp32)')
+
+
+def validate_fixed_forecast_admission(limits, shape):
+    if shape != FUSED_GRAPH_SHAPE:
+        limits.validate_request(forecast_cost(*shape))
+        return
+
+    # The capture can fill its lanes with independent one-row requests. Its
+    # padded model call still has to fit the full execution rows/work budget.
+    rows, context, horizon = shape
+    row_cost = forecast_cost(1, context, horizon)
+    limits.validate_request(row_cost)
+    row_cap = limits.execution_row_cap(row_cost.work_units)
+    if row_cap < rows:
+        raise ValueError(f'TimesFM fixed forecast requires execution capacity for {rows} rows, '
+                         f'but only {row_cap} fit the configured execution limits')

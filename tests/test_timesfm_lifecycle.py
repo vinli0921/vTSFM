@@ -89,7 +89,7 @@ def _quiescent(control, url):
 
 
 @contextmanager
-def _server(directory, monitor, timesfm_forecast_mode=None, timesfm_forecast_shape=None):
+def _server(directory, monitor, timesfm_forecast_mode=None, timesfm_forecast_shape=None, *, forecast_limits=None):
     import requests
     from benchmarks.run import OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.cli import build_vllm_command
@@ -105,7 +105,8 @@ def _server(directory, monitor, timesfm_forecast_mode=None, timesfm_forecast_sha
                else {'max_num_seqs': 4, 'forecast_batch_rows': 8})
     if timesfm_forecast_shape is not None:
         options.update(timesfm_forecast_shape=timesfm_forecast_shape, max_num_seqs=4, forecast_batch_rows=16)
-    command, environment = build_vllm_command(adapter='timesfm25', port=port, benchmark=True, **options)
+    command, environment = build_vllm_command(
+        adapter='timesfm25', port=port, benchmark=True, forecast_limits=forecast_limits, **options)
     # Import instrumentation only in this test's API process and worker.
     command = [sys.executable, '-c',
                'import lifecycle_probe; from vllm.entrypoints.cli.main import main; main()',
@@ -371,6 +372,30 @@ def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp
             'concurrent_maximum_fallbacks': fallback_requests,
             'queued_disconnect': 'passed', 'inflight_disconnect': 'passed',
         }, indent=2))
+
+
+def test_timesfm_fused_graph_batches_univariate_http_requests(tmp_path, gpu):
+    from vtsfm.adapters import get_adapter
+
+    model = get_adapter('timesfm25').model_id
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 1, 'max_execution_rows': 4}))
+    cases = {f'row-{row}': _case(f'row-{row}', (2048,), float(row), horizon=96)
+             for row in range(4)}
+    with _server(tmp_path / 'univariate', gpu, 'dense-graph', (4, 2048, 96),
+                 forecast_limits=limits) as (url, control, log, _, _):
+        rejected = _request(url, model, 'too-many-rows', _case('two', (2048, 2048), 0., horizon=96))
+        assert 400 <= rejected.status_code < 500 and 'rows' in rejected.text, rejected.text
+        isolated = {label: _post(url, model, f'isolated-{label}', data) for label, data in cases.items()}
+        for size in (2, 3, 4):
+            before = _rpc(control, url, 'bench_timesfm_forecast')
+            results = _run_wave(url, control, model, log, f'fused-{size}', list(cases)[:size], cases)
+            for _, label, output in results:
+                _compare(output, isolated[label], cases[label])
+            after = _rpc(control, url, 'bench_timesfm_forecast')
+            assert after['graph_replays'] == before['graph_replays'] + 1
+            assert after['fallbacks'] == 0 and after['capture_attempts'] == 1
+        _quiescent(control, url)
 
 
 @pytest.mark.usefixtures('gpu')
