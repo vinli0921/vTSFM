@@ -1,4 +1,4 @@
-"""Compare TimesFM dense eager and CUDA Graph replay over HTTP for Chiller 6."""
+"""Compare TimesFM stock and fixed-shape paths over HTTP for Chiller 6."""
 
 import argparse
 from copy import deepcopy
@@ -22,13 +22,19 @@ from benchmarks.timesfm_native_kv import _sha, _source_metadata, _write
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ORDERS = (('dense-eager', 'dense-graph'), ('dense-graph', 'dense-eager'))
+PACKED_EAGER = 'packed-eager'
+SPLIT_MODES = ('dense-eager', 'dense-graph')
+MODES = (PACKED_EAGER, *SPLIT_MODES)
+ORDERS = (MODES, MODES[::-1])
 GEOMETRY = (5, 512, 96)
 LEVELS = [.1, .2, .3, .4, .5, .6, .7, .8, .9]
 RUN_LABELS = ('A', 'B-values', 'C-mask', 'A-repeat', 'shape-fallback', 'A-after-fallback')
 GRAPH_MODE_ENV = 'VTSFM_TIMESFM_FORECAST_MODE'
 GRAPH_SHAPE_ENV = 'VTSFM_TIMESFM_FORECAST_SHAPE'
+FLIP_LAYOUT_ENV = 'VTSFM_TIMESFM_FLIP_LAYOUT'
+COMPILE_SCOPE_ENV = 'VTSFM_TIMESFM_COMPILE_SCOPE'
 FALLBACK_LABELS = ('C-mask', 'shape-fallback')
+ATOL = RTOL = 1e-4
 
 
 def _with_ids(case, label):
@@ -106,56 +112,70 @@ def _verify_reference(native, saved):
         raise AssertionError('Fresh independent native forecast differs from archived FP32 values')
     for case in (changed, masked):
         other = np.asarray(case['expected'], dtype=np.float32)
-        if other.shape != actual.shape or np.allclose(other, actual, rtol=1e-4, atol=1e-4):
+        if other.shape != actual.shape or np.allclose(other, actual, rtol=RTOL, atol=ATOL):
             raise AssertionError(f'{case["case"]["name"]} does not distinguish replayed output from stale A')
     if _shape(fallback['case']) == _shape(original['case']):
         raise AssertionError('Shape fallback must differ from the captured geometry')
     return hashlib.sha256(actual.tobytes()).hexdigest()
 
 
-def _comparison(body, case, expected, record):
+def _comparison(body, case, expected, record, *, allow_packed_mismatch=False):
     import numpy as np
     from model_integration_support import compare_response
 
+    reference = np.asarray(expected, dtype=np.float64)
+    native_error = None
     try:
-        parity = compare_response(body, case, expected, rtol=1e-4, atol=1e-4)
+        parity = compare_response(body, case, expected, rtol=RTOL, atol=ATOL)
     except AssertionError as error:
         record.update(status='error', error=str(error))
-        predictions = body.get('data', {}).get('predictions', [])
-        if (len(predictions) == len(expected)
-                and all(isinstance(item, dict) and all(str(level) in item for level in LEVELS)
-                        for item in predictions)):
-            try:
-                observed = np.asarray([[item[str(level)] for level in LEVELS]
-                                      for item in predictions], dtype=np.float64)
-            except (TypeError, ValueError):
-                raise error from None
-            reference = np.asarray(expected, dtype=np.float64)
-            if observed.shape == reference.shape and np.isfinite(observed).all():
-                delta = np.abs(observed - reference)
-                record.update(compared_values=reference.size, max_abs_error=float(delta.max()),
-                              outside_tolerance=int((delta > 1e-4 + 1e-4 * np.abs(reference)).sum()))
-        raise
-    actual = np.asarray([[item[str(level)] for level in LEVELS]
-                         for item in body['data']['predictions']], dtype=np.float32)
-    reference = np.asarray(expected, dtype=np.float32)
-    result = hashlib.sha256(actual.tobytes()).hexdigest()
-    oracle = hashlib.sha256(reference.tobytes()).hexdigest()
-    record.update(parity, status='ok', served_forecast_sha256=result, native_forecast_sha256=oracle,
+        try:
+            observed = np.asarray([[item[str(level)] for level in LEVELS] for item in body['data']['predictions']],
+                                  dtype=np.float64)
+        except (KeyError, TypeError, ValueError):
+            raise error from None
+        if observed.shape != reference.shape or not np.isfinite(observed).all():
+            raise
+        delta = np.abs(observed - reference)
+        magnitude = np.abs(reference)
+        outside = int((delta > ATOL + RTOL * magnitude).sum())
+        diagnostic = dict(compared_values=int(reference.size), max_abs_error=float(delta.max()),
+                          max_rel_error=float((delta / np.maximum(magnitude, 1e-12)).max()),
+                          outside_tolerance=outside, rtol=RTOL, atol=ATOL)
+        record.update(diagnostic)
+        if not allow_packed_mismatch or not outside:
+            raise
+        # The shared helper can stop at the first miss. Check every response ID,
+        # key and finite value before accepting a timing-only comparator.
+        parity = compare_response(body, case, observed.tolist(), rtol=RTOL, atol=ATOL)
+        parity.update(diagnostic)
+        native_error = str(error)
+        del record['error']
+    else:
+        observed = np.asarray([[item[str(level)] for level in LEVELS] for item in body['data']['predictions']],
+                              dtype=np.float64)
+        parity.update(outside_tolerance=0)
+    result = hashlib.sha256(observed.astype(np.float32).tobytes()).hexdigest()
+    oracle = hashlib.sha256(reference.astype(np.float32).tobytes()).hexdigest()
+    record.update(parity, status='native-mismatch' if native_error else 'ok',
+                  qualified=native_error is None, native_error=native_error,
+                  served_forecast_sha256=result, native_forecast_sha256=oracle,
                   bit_exact_to_native=result == oracle)
 
 
 def _server(args, mode, shape):
     from vtsfm.cli import build_vllm_command
 
+    fixed = {} if mode == PACKED_EAGER else dict(timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
     command, environment = build_vllm_command(adapter='timesfm25', port=args.port, benchmark=True,
                                               max_num_seqs=1, forecast_precision='fp32',
-                                              forecast_execution='eager',
-                                              timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
+                                              forecast_execution='eager', **fixed)
     if '--no-async-scheduling' in command:
         command.remove('--no-async-scheduling')
     command += ['--no-async-scheduling', '--gpu-memory-utilization', str(args.gpu_memory_utilization)]
     environment.update(_environment(args))
+    if mode == PACKED_EAGER:
+        environment[FLIP_LAYOUT_ENV] = 'packed'
     return command, environment
 
 
@@ -169,6 +189,25 @@ def _environment(args):
 
 def _route(session, url):
     return _rpc(session, url, 'bench_timesfm_forecast')
+
+
+def _check_route(state, mode, *, ready=False):
+    if mode == PACKED_EAGER:
+        if (state['mode'] != 'default' or state['setup'] is not None or state['shape'] is not None
+                or any(state[key] for key in ('calls', 'graph_replays', 'fallbacks', 'capture_attempts',
+                                              'fixed_pool_bytes', 'leased_cache_bytes'))):
+            raise AssertionError(f'Packed eager must run without a fixed-shape owner: {state}')
+        return
+    _route_state(state, mode, ready=ready)
+    if state.get('shape') != list(GEOMETRY):
+        raise AssertionError(f'The TimesFM owner did not use {GEOMETRY}: {state}')
+
+
+def _check_delta(before, after, mode, *, calls, fallbacks=0):
+    if mode == PACKED_EAGER:
+        _check_route(after, mode)
+        return {key: after[key] - before[key] for key in ('calls', 'graph_replays', 'fallbacks', 'capture_attempts')}
+    return _route_delta(before, after, mode, calls=calls, fallbacks=fallbacks)
 
 
 def _point(args, owner, monitor, mode, repetition, native):
@@ -203,7 +242,7 @@ def _point(args, owner, monitor, mode, repetition, native):
         command, environment = _server(args, mode, (rows, width, horizon))
         record['command'] = command
         record['worker_environment'] = {key: environment.get(key) for key in (
-            GRAPH_MODE_ENV, GRAPH_SHAPE_ENV, 'VTSFM_FORECAST_EXECUTION',
+            GRAPH_MODE_ENV, GRAPH_SHAPE_ENV, FLIP_LAYOUT_ENV, COMPILE_SCOPE_ENV, 'VTSFM_FORECAST_EXECUTION',
             'VTSFM_PRECISION', 'NVIDIA_TF32_OVERRIDE')}
         url = f'http://127.0.0.1:{args.port}'
         monitor.assert_idle()
@@ -221,11 +260,9 @@ def _point(args, owner, monitor, mode, repetition, native):
             record['startup_sampled_device_bytes'] = guarded.used()
             ready = _route(control, url)
             record['routes']['ready'] = ready
-            _route_state(ready, mode, ready=True)
-            if ready.get('shape') != list(GEOMETRY):
-                raise AssertionError(f'The TimesFM owner did not use {GEOMETRY}: {ready}')
+            _check_route(ready, mode, ready=True)
 
-            def send(encoded):
+            def send(encoded, *, expected_horizon=horizon):
                 nonlocal request_count
                 if guarded.failure:
                     raise RuntimeError(guarded.failure)
@@ -244,6 +281,11 @@ def _point(args, owner, monitor, mode, repetition, native):
                 body = response.json()
                 if body.get('request_id') != f'pooling-{identity}':
                     raise AssertionError('HTTP response request identity was stale or mismatched')
+                predictions = body['data']['predictions']
+                if (len(predictions) != rows
+                        or any(len(item[str(level)]) != expected_horizon
+                               for item in predictions for level in LEVELS)):
+                    raise AssertionError('HTTP response did not preserve rows and quantile horizons')
                 with request_lock:
                     request_ids.append(body['request_id'])
                 return body
@@ -253,14 +295,15 @@ def _point(args, owner, monitor, mode, repetition, native):
                 request = encode(case)
                 guarded.assert_owned()
                 started = time.perf_counter()
-                body = send(request)
+                body = send(request, expected_horizon=_shape(case)[2])
                 elapsed = time.perf_counter() - started
                 guarded.assert_owned()
                 _write(directory / f'{label}-request.json', json.loads(request))
                 _write(directory / f'{label}-response.json', body)
                 proof = record['parity'][label] = {'elapsed_wall_s': elapsed}
-                _comparison(body, case, entry['expected'], proof)
+                _comparison(body, case, entry['expected'], proof, allow_packed_mismatch=mode == PACKED_EAGER)
                 record['routes'][label] = _route(control, url)
+                _check_route(record['routes'][label], mode)
 
             entries = (case_a, case_b, case_c, case_a, fallback, case_a)
             before = ready
@@ -268,7 +311,7 @@ def _point(args, owner, monitor, mode, repetition, native):
                 checked(label, entry, change_ids=label in ('A-repeat', 'A-after-fallback'))
                 after = record['routes'][label]
                 fallback_expected = label in FALLBACK_LABELS
-                record['route_deltas'][label] = _route_delta(before, after, mode,
+                record['route_deltas'][label] = _check_delta(before, after, mode,
                     calls=int(not fallback_expected), fallbacks=int(fallback_expected))
                 before = after
             data = encode(case_a['case'])
@@ -290,13 +333,14 @@ def _point(args, owner, monitor, mode, repetition, native):
                     raise RuntimeError('An HTTP request failed; point is invalid')
                 arm['worker_memory_after_timing'] = memory(control, url, 'vllm', 'stats')
                 arm['route_after_timing'] = _route(control, url)
-                arm['route_delta_warmup_and_timed'] = _route_delta(arm['route_before_warmup'],
+                arm['route_delta_warmup_and_timed'] = _check_delta(arm['route_before_warmup'],
                     arm['route_after_timing'], mode, calls=args.requests + warmups)
                 arm['measurement'] = {name: value for name, value in measured.items()
                                       if name not in ('samples', 'nvml_samples')}
                 checked(f'A-after-timing-c{concurrency}', case_a, change_ids=True)
             guarded.assert_owned()
             record['successful_http_request_ids'] = request_ids
+            record['native_parity_qualified'] = all(proof['qualified'] for proof in record['parity'].values())
             record['status'] = 'ok'
     except BaseException as error:
         record.update(status='error', error=f'{type(error).__name__}: {error}',
@@ -324,7 +368,7 @@ def _timings(points, output, concurrency):
     if len({point['timed_payload_sha256'] for point in points}) != 1:
         raise AssertionError('Eager and graph timings must use identical requests')
     for clients in concurrency:
-        for mode in ORDERS[0]:
+        for mode in MODES:
             group = [point for point in points if point['mode'] == mode]
             measured = [json.loads((output / f'repetition-{p["repetition"]}-{mode}' /
                                    f'requests-c{clients}.json').read_bytes()) for p in group]
@@ -333,6 +377,7 @@ def _timings(points, output, concurrency):
             summary[str(clients)][mode] = {'completed': len(latencies), 'elapsed_wall_s': elapsed,
                 'request_per_s': len(latencies) / elapsed, 'p50_ms': 1e3 * percentile(latencies, .5),
                 'p95_ms': 1e3 * percentile(latencies, .95),
+                'native_parity_qualified': all(point['native_parity_qualified'] for point in group),
                 'peak_resident_gpu_bytes': max(run['peak_resident_gpu_bytes'] for run in measured)}
     return summary
 
@@ -359,6 +404,8 @@ def main():
         parser.error('Invalid counts, GPU, port, utilization or timeout')
     if platform.system() != 'Linux':
         parser.error('HTTP GPU timing requires Linux with the pinned TimesFM environment')
+    if os.environ.get(FLIP_LAYOUT_ENV, 'packed') != 'packed' or os.environ.get(COMPILE_SCOPE_ENV, 'core') != 'core':
+        parser.error('Use default TimesFM flip layout and compilation scope for the matched comparison')
     args.output = args.output.expanduser().resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     sys.path.insert(0, str(ROOT / 'tests'))
@@ -366,8 +413,10 @@ def main():
 
     record = dict(_source_metadata(), probe_sha256=_sha(Path(__file__)), status='running',
                   orders=ORDERS, ownership_method=OWNERSHIP_METHOD, points=[],
-                  timing_boundary='One or four keep-alive clients, one vLLM slot, through response JSON decode. '
+                  timing_boundary='One or four keep-alive clients, one vLLM slot, through response JSON decode '
+                                  'and light identity and shape checks. '
                                   'Cold start, warmups, parity and RPCs are outside timing.',
+                  packed_eager_policy='Performance context only if the stock packed arm misses native tolerance.',
                   smoke_only=args.requests < 100)
     monitor = None
     default = signal.getsignal(signal.SIGTERM)
@@ -393,10 +442,17 @@ def main():
                     record['points'].append(point)
                     _write(args.output / 'manifest.json', record)
                     print(json.dumps({'mode': mode, 'repetition': repetition,
+                                      'native_parity_qualified': point['native_parity_qualified'],
                                       'measurements': point['measurements']}), flush=True)
+        split = [point for point in record['points'] if point['mode'] in SPLIT_MODES]
         record['bit_exact_across_arms'] = {
-            label: len({point['parity'][label]['served_forecast_sha256'] for point in record['points']}) == 1
-            for label in record['points'][0]['parity']
+            label: len({point['parity'][label]['served_forecast_sha256'] for point in split}) == 1
+            for label in split[0]['parity']
+        }
+        record['bit_exact_modes'] = SPLIT_MODES
+        record['native_parity_qualified'] = {
+            mode: all(point['native_parity_qualified'] for point in record['points'] if point['mode'] == mode)
+            for mode in MODES
         }
         record['timings'] = _timings(record['points'], args.output, args.clients)
         record['status'] = 'ok'
