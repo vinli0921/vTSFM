@@ -186,8 +186,12 @@ def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
 
 def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
     """Resolve the same opt-in policy in the launcher, frontend and worker."""
+    from vtsfm.stepping import CONTINUOUS_ENV
+
     if spec is None or spec.admission_limits is None:
         return None
+    if environment.get(CONTINUOUS_ENV) == '1':
+        return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV))
     ceiling = None
     if (environment.get(PRECISION_ENV) == 'fp32'
             and environment.get(EXECUTION_ENV, 'eager') == 'eager'

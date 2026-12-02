@@ -235,10 +235,44 @@ def test_continuous_mode_selects_its_pinned_bridge_and_bounded_queue(monkeypatch
     monkeypatch.setenv('VTSFM_CONTINUOUS_BATCHING', '1')
     _, normal = build_vllm_command(adapter='timesfm25')
     assert 'VTSFM_CONTINUOUS_BATCHING' not in normal
+    monkeypatch.delenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', raising=False)
+    with pytest.raises(ValueError, match='VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS'):
+        build_vllm_command(adapter='moirai2', continuous_batching=True)
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    moirai, settings = build_vllm_command(adapter='moirai2', continuous_batching=True)
+    assert settings['VTSFM_FORECAST_BATCH_ROWS'] == '8'
+    assert settings['VTSFM_PRECISION'] == 'fp32' and settings['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert 'vtsfm.continuous_scheduler.ForecastBlockScheduler' in moirai
+    with pytest.raises(ValueError, match='Moirai block mode'):
+        build_vllm_command(adapter='moirai2', continuous_batching=True, forecast_precision='bf16')
     with pytest.raises(ValueError, match='only TimesFM'):
         build_vllm_command(adapter='toto2', continuous_batching=True)
     with pytest.raises(ValueError, match='positive integer'):
         build_vllm_command(adapter='timesfm25', forecast_queue_limit=0)
+
+
+@pytest.mark.parametrize('graph', [None, '1'])
+def test_moirai_block_dry_run_shows_opt_ins_without_loading_runtime(monkeypatch, graph):
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'upstream')
+    monkeypatch.delenv('VTSFM_PREFILL_GROUP_STEPS', raising=False)
+    graph_key = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
+    if graph is None:
+        monkeypatch.delenv(graph_key, raising=False)
+    else:
+        monkeypatch.setenv(graph_key, graph)
+    script = '''
+import sys
+from vtsfm.cli import main
+main(['serve', '--adapter', 'moirai2', '--continuous-batching',
+      '--forecast-execution', 'eager', '--forecast-precision', 'fp32', '--dry-run'])
+assert not {'torch', 'vllm', 'uni2ts'} & sys.modules.keys()
+assert 'vtsfm.adapters.moirai2.stepping' not in sys.modules
+'''
+    process = subprocess.run([sys.executable, '-c', script], check=True, capture_output=True, text=True)
+    environment = json.loads(process.stdout)['environment']
+    assert environment['VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS'] == '1'
+    assert environment.get(graph_key) == graph
 
 
 @pytest.mark.parametrize('mode,triton_precision', [

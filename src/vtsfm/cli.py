@@ -15,7 +15,9 @@ from vtsfm.config import (
     DEFAULT_PORT, FORECAST_BATCH_ROWS_ENV, MAX_FORECAST_BATCH_ROWS, PYTHON_VERSION, serving_pins,
 )
 from vtsfm.adapters import get_adapter, list_adapters
-from vtsfm.adapters.moirai2.spec import MOIRAI_ATTENTION_ENV, resolve_attention_config
+from vtsfm.adapters.moirai2.spec import (
+    BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, MOIRAI_ATTENTION_ENV, resolve_attention_config,
+)
 from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
     compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
@@ -26,7 +28,9 @@ from vtsfm.adapters.timesfm25.graph_config import (
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
-from vtsfm.stepping import CONTINUOUS_ENV
+from vtsfm.stepping import (
+    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, require_moirai_block_opt_in,
+)
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
 
 
@@ -90,12 +94,19 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     if mode == 'compile' and (selected.name == 'chronos2' or backend != 'vtsfm'):
         raise ValueError('Compiled forecasts support TimesFM, Toto and Moirai through vTSFM')
     if continuous_batching:
-        if selected.name != 'timesfm25' or backend != 'vtsfm':
-            raise ValueError('Forecast-block continuous batching currently supports only TimesFM/vtsfm')
+        if selected.name not in BLOCK_ADAPTERS or backend != 'vtsfm':
+            raise ValueError('Forecast-block continuous batching supports only TimesFM and Moirai through vTSFM')
+        if selected.name == 'moirai2':
+            require_moirai_block_opt_in()
+            if (mode != 'eager' or forecast_precision not in (None, 'fp32')
+                    or os.environ.get(MOIRAI_ATTENTION_ENV, 'upstream') != 'upstream'
+                    or os.environ.get(PREFILL_GROUP_STEPS_ENV, '0') != '0'):
+                raise ValueError('Moirai block mode requires eager FP32 upstream attention without prefill grouping')
+            forecast_precision = 'fp32'
         max_num_seqs = 4 if max_num_seqs is None else max_num_seqs
         if type(max_num_seqs) is not int or max_num_seqs < 2:
             raise ValueError('Forecast-block continuous batching requires at least two scheduled slots')
-        forecast_batch_rows = 16 if forecast_batch_rows is None else forecast_batch_rows
+        forecast_batch_rows = selected.admission_limits.max_execution_rows if forecast_batch_rows is None else forecast_batch_rows
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
     environment[EXECUTION_ENV] = mode
@@ -125,6 +136,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     environment.pop(FORECAST_BATCH_ROWS_ENV, None)
     environment.pop(FORECAST_LIMITS_ENV, None)
     environment.pop(CONTINUOUS_ENV, None)
+    if continuous_batching:
+        environment[CONTINUOUS_ENV] = '1'
     # An explicit CLI selection overrides the worker environment.
     environment.pop(PRECISION_ENV, None)
     if forecast_precision is not None:
@@ -176,7 +189,6 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             raise ValueError('--forecast-queue-limit requires a numerical admission policy and a positive integer')
         command += ['--max-num-queued-reqs', str(forecast_queue_limit)]
     if continuous_batching:
-        environment[CONTINUOUS_ENV] = '1'
         command[command.index('--worker-cls') + 1] = 'vtsfm.block_worker.ForecastBlockWorker'
         command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastBlockScheduler',
                     '--enable-chunked-prefill', '--no-async-scheduling']
@@ -252,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--forecast-limits', metavar='JSON_FILE',
                        help='Set numerical limits within the qualified ceiling using a JSON file')
     serve.add_argument('--continuous-batching', action='store_true',
-                       help='Enable experimental TimesFM forecast-block scheduling (default: 4 slots, 16 fused rows)')
+                       help='Enable experimental TimesFM or Moirai forecast-block scheduling (default: 4 slots)')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
     rows, context, horizon = FORECAST_GRAPH_SHAPE
@@ -315,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
+        if args.continuous_batching and args.adapter == 'moirai2':
+            keys += (MOIRAI_BLOCKS_ENV, MOIRAI_BLOCK_GRAPH_ENV)
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
         return 0
