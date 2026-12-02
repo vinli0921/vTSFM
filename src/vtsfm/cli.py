@@ -23,7 +23,7 @@ from vtsfm.adapters.timesfm25.spec import (
 from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
 from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
-    resolve_fixed_forecast_shape, validate_fixed_forecast_execution,
+    resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
@@ -176,7 +176,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
         if timesfm_forecast_mode is not None:
-            limits.validate_request(forecast_cost(*fixed_shape))
+            validate_fixed_forecast_admission(limits, fixed_shape)
         limits.validate_launch(slots, forecast_cost(
             limits.max_request_rows, limits.max_context, limits.max_horizon))
         # Resolve a file once so frontend/worker see the exact same policy.

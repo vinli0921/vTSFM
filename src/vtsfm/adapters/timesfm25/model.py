@@ -10,6 +10,7 @@ from .spec import FORECAST_SETTINGS, TIMESFM25
 from .admission import forecast_cost
 from .graph_config import (
     FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE, resolve_fixed_forecast_shape,
+    validate_fixed_forecast_admission,
 )
 from vtsfm.stepping import CONTINUOUS_ENV, validate_block_configuration
 
@@ -49,7 +50,7 @@ class VTSFMTimesFMForForecasting(ForecastModel):
                 raise ValueError('TimesFM forecast mode requires whole forecasts in one slot')
             from .graph_serving import ServingFixedForecast
 
-            self.forecast_limits.validate_request(forecast_cost(*shape))
+            validate_fixed_forecast_admission(self.forecast_limits, shape)
             self.runtime.fixed_forecast = ServingFixedForecast(mode, shape)
         if continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
