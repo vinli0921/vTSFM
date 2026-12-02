@@ -31,6 +31,7 @@ ROLES = {
     'moirai-fused-attention': {'unpatched': 'baseline', 'patched': 'optimized'},
     'continuous-batching': {'whole': 'baseline', 'continuous': 'optimized'},
     'timesfm-flip-decode': {'split-native-assembly': 'baseline', 'packed-vector-assembly': 'optimized'},
+    'anomaly-calibration': {'serial': 'baseline', 'batched': 'optimized'},
 }
 # group -> [(baseline arm, optimized arm)] for the summary ratio table.
 PAIRS = {
@@ -44,6 +45,7 @@ PAIRS = {
     'timesfm-flip-decode': [('split-native-assembly', 'packed-vector-assembly'),
                             ('split-native-assembly', 'split-vector-assembly'),
                             ('packed-native-assembly', 'packed-vector-assembly')],
+    'anomaly-calibration': [('serial', 'batched')],
 }
 
 
@@ -255,10 +257,34 @@ def timesfm_flip_decode(root):
                      max_abs_error=parity.get('max_abs_error'), source=path)
 
 
+def anomaly_calibration(root):
+    base = root / 'anomaly-calibration'
+    parity = _json(base / 'parity.json') if (base / 'parity.json').exists() else {}
+    for arm in ('serial', 'batched'):
+        path = base / f'{arm}.json'
+        if not path.exists():
+            continue
+        r = _json(path)
+        metrics = {k: r[k] for k in ('wall_s', 'n_anomalies', 'peak_nvml_mib', 'peak_allocated_mib', 'peak_reserved_mib')
+                   if r.get(k) is not None}
+        tags = [] if arm == 'serial' else [f"labels-{'equal' if parity.get('labels_equal') else 'differ'}"]
+        yield _point('anomaly-calibration', 'toto2', arm, f"chiller6-c{r['train']}-h{r['holdout']}", 1, metrics,
+                     workload='chiller6-recipe',
+                     config=dict(batch_rows=r.get('batch_size'), context=r['train'], horizon=r['holdout'],
+                                 coverage=r.get('coverage'), seed=r.get('seed'), model=r.get('model'),
+                                 checkpoint=r.get('checkpoint'), values_match_doc=r.get('values_match_doc'),
+                                 allocator_fraction=r.get('allocator_fraction'), assetops_commit=r.get('assetops_commit'),
+                                 boundary='run_recipe entry to CUDA completion incl. model load',
+                                 harness='benchmarks.wandb_calibration', status=r.get('status')),
+                     # the serial arm is the reference; the batched arm carries the residual/interval parity
+                     max_abs_error=None if arm == 'serial' else parity.get('max_abs_error'),
+                     tags=tags + (['reference'] if arm == 'serial' else []), source=path)
+
+
 def collect(root, revision):
     root = Path(root)
     loaders = [cuda_graph_replay, lambda r: whole_fusion(r, revision), toto_unit_scaling, compile_group, precision,
-               moirai_fused_attention, continuous_batching, timesfm_flip_decode]
+               moirai_fused_attention, continuous_batching, timesfm_flip_decode, anomaly_calibration]
     points = []
     for loader in loaders:
         points.extend(loader(root))
@@ -348,6 +374,8 @@ def upload_summaries(args, init, points):
                 b_tp, o_tp = med(bases, throughput), med(opts, throughput)
                 b50, o50 = med(bases, 'p50_ms'), med(opts, 'p50_ms')
                 speedup = o_tp / b_tp if b_tp and o_tp else (b50 / o50 if b50 and o50 else None)
+                if speedup is None and med(bases, 'wall_s') and med(opts, 'wall_s'):
+                    speedup = med(bases, 'wall_s') / med(opts, 'wall_s')  # whole-recipe wall time
                 if speedup is None:
                     continue
                 mem = 'peak_resident_gpu_bytes' if med(opts, 'peak_resident_gpu_bytes') else 'peak_alloc_mib'

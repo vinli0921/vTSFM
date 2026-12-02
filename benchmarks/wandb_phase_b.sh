@@ -152,8 +152,19 @@ timesfm-flip-decode() {
     --output "$d/flip.json" --timed-calls "$flip_calls"
 }
 
+anomaly-calibration() {  # Toto conformal recipe, serial sktime calibration vs batched (one fresh process per arm).
+  local d="$results/anomaly-calibration"; mkdir -p "$d"
+  local cal_root="${CAL_AOB_ROOT:-$HOME/wandb-round/AssetOpsBench}"
+  for arm in batched serial; do  # the documented order: batched first, then native/serial
+    step anomaly-calibration env VTSFM_ASSETOPS_ROOT="$cal_root" .venv-toto2/bin/python -m benchmarks.wandb_calibration \
+      run --arm "$arm" --output "$d"
+  done
+  step anomaly-calibration .venv-toto2/bin/python -m benchmarks.wandb_calibration compare "$d"
+}
+
 groups=("$@"); [[ ${#groups[@]} -gt 0 ]] || groups=(prep cuda-graph-replay whole-fusion toto-unit-scaling compile
-                                                       precision moirai-fused-attention continuous-batching timesfm-flip-decode)
+                                                       precision moirai-fused-attention continuous-batching timesfm-flip-decode
+                                                       anomaly-calibration)
 for g in "${groups[@]}"; do
   declare -F "$g" > /dev/null || { note "unknown group $g"; exit 2; }
   "$g"
