@@ -26,7 +26,7 @@ from vtsfm.adapters.timesfm25.graph_config import (
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
-from vtsfm.stepping import BLOCK_ADAPTERS, CONTINUOUS_ENV, PREFILL_GROUP_STEPS_ENV, require_moirai_block_opt_in
+from vtsfm.stepping import BLOCK_ADAPTERS, CONTINUOUS_ENV, PREFILL_GROUP_STEPS_ENV, require_block_opt_in
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
 
 
@@ -91,13 +91,18 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         raise ValueError('Compiled forecasts support TimesFM, Toto and Moirai through vTSFM')
     if continuous_batching:
         if selected.name not in BLOCK_ADAPTERS or backend != 'vtsfm':
-            raise ValueError('Forecast-block continuous batching supports only TimesFM and Moirai through vTSFM')
+            raise ValueError('Forecast-block continuous batching supports TimesFM, Toto and Moirai through vTSFM')
+        require_block_opt_in(selected.name)
         if selected.name == 'moirai2':
-            require_moirai_block_opt_in()
             if (mode != 'eager' or forecast_precision not in (None, 'fp32')
                     or os.environ.get(MOIRAI_ATTENTION_ENV, 'upstream') != 'upstream'
                     or os.environ.get(PREFILL_GROUP_STEPS_ENV, '0') != '0'):
                 raise ValueError('Moirai block mode requires eager FP32 upstream attention without prefill grouping')
+            forecast_precision = 'fp32'
+        if selected.name == 'toto2':
+            if (mode != 'eager' or forecast_precision not in (None, 'fp32')
+                    or os.environ.get(PREFILL_GROUP_STEPS_ENV, '0') != '0'):
+                raise ValueError('Toto block mode requires eager FP32 without prefill grouping')
             forecast_precision = 'fp32'
         max_num_seqs = 4 if max_num_seqs is None else max_num_seqs
         if type(max_num_seqs) is not int or max_num_seqs < 2:
@@ -260,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--forecast-limits', metavar='JSON_FILE',
                        help='Set numerical limits within the qualified ceiling using a JSON file')
     serve.add_argument('--continuous-batching', action='store_true',
-                       help='Enable experimental TimesFM or Moirai forecast-block scheduling (default: 4 slots)')
+                       help='Enable forecast-block scheduling for TimesFM, Toto or Moirai (default: 4 slots)')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
     rows, context, horizon = FORECAST_GRAPH_SHAPE

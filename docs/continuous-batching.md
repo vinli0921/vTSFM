@@ -1,9 +1,13 @@
-# TimesFM forecast-block continuous batching
+# Forecast-block continuous batching
 
-The optional block path lets requests join and finish between TimesFM forecast
+The optional block path lets requests join and finish between model forecast
 blocks. Each `POST /pooling` request receives its complete forecast independently;
 the numerical response schema is unchanged. Normal serving still uses whole
 forecasts. Partial forecast streaming is not implemented or required.
+
+The examples and state description below cover TimesFM. The experimental
+[Moirai](#experimental-moirai-quantile-rounds) and [Toto](#experimental-toto-decode-blocks)
+adapters use the same scheduling bridge with their own forecast blocks.
 
 ```bash
 ./scripts/setup.sh --adapter timesfm25
@@ -359,4 +363,36 @@ different questions. Benchmarks exclude startup and record failures.
 VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=1 PYTHONPATH=src:. .venv-moirai2/bin/python -m benchmarks.continuous \
   --adapter moirai2 --data-dir data/model-integration --output results/moirai-block-a \
   --modes whole,continuous --scenarios saturated,bursty --requests 100 --queue-limit 128
+```
+
+## Experimental Toto decode blocks
+
+Toto 2 uses the same synchronous vLLM V1 bridge. Each marker represents one
+native decode block of up to 768 forecast points (24 patches of 32). Horizons
+from 1 to 768 finish in one worker turn. Horizons from 769 to the public limit
+of 1,024 use two turns, with a scheduling boundary between them. The stepper
+retains the request's native decode state and uses the first block's median
+feedback for continuation.
+
+```bash
+./scripts/setup.sh --adapter toto2
+VTSFM_EXPERIMENTAL_TOTO_BLOCKS=1 \
+  ./scripts/serve.sh --adapter toto2 --continuous-batching
+```
+
+This path uses eager FP32 with TF32 disabled and the standard Toto admission
+limits of four scheduled requests and 16 active numerical rows. Compile mode,
+reduced precision and TimesFM prefill grouping require separate qualification.
+`POST /pooling` returns the same requested quantiles and item IDs after the
+final block. Ordinary Toto serving still executes whole forecasts.
+
+Run the direct checkpoint and HTTP lifecycle tests on the idle A100 in the
+pinned Linux Toto environment:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VTSFM_TEST_ADAPTER=toto2 VTSFM_TEST_PRECISION=fp32 \
+  VTSFM_FORECAST_EXECUTION=eager VTSFM_PRECISION=fp32 NVIDIA_TF32_OVERRIDE=0 \
+  .venv-toto2/bin/python -m pytest -m gpu -q tests/test_toto_stepping.py
+CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_TOTO_CONTINUOUS=1 NVIDIA_TF32_OVERRIDE=0 \
+  .venv-toto2/bin/python -m pytest -q tests/test_toto_continuous.py
 ```
