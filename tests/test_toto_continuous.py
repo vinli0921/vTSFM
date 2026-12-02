@@ -12,7 +12,7 @@ import pytest
 
 import test_routing_engine
 from test_timesfm_continuous import _arm, _empty, _events, _release, _rpc, _server, _wait
-from test_timesfm_http_batching import _case, _post, _wait_for_submission
+from test_timesfm_http_batching import _case, _post, _run_wave, _wait_for_submission
 from test_timesfm_lifecycle import _disconnectable
 
 
@@ -110,4 +110,70 @@ def test_toto_native_parity_across_block_admission_cancellation_and_reuse(gpu, t
     (tmp_path / 'toto-block-evidence.json').write_text(json.dumps({
         'native_parity': checks, 'maximum_wave_allocator': peaks, 'cancel_events': cancel_events,
         'interleaved_ids': [long_id, short_id],
+    }, indent=2) + '\n')
+
+
+@pytest.mark.skipif(os.environ.get('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH') != '1',
+                    reason='Opt in to the experimental Toto block graph')
+def test_toto_graph_replay_through_two_scheduler_turns(gpu, tmp_path, monkeypatch):
+    from model_integration_support import compare_response
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    monkeypatch.setenv('VTSFM_FORECAST_EXECUTION', 'eager')
+    monkeypatch.setenv('VTSFM_PRECISION', 'fp32')
+    monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', 'stride-aware')
+    levels = tuple(i / 10 for i in range(1, 10))
+    data = {'first': _case('first', (512, 512), -1., horizon=1024, quantiles=levels),
+            'changed': _case('changed', (512, 512), 3., horizon=1024, quantiles=levels),
+            'fallback': _case('fallback', (512, 447), 1., horizon=1024, quantiles=levels)}
+    cases, native = tmp_path / 'cases.json', tmp_path / 'native.json'
+    cases.write_text(json.dumps([{'name': label, 'data': request} for label, request in data.items()]))
+    subprocess.run([sys.executable, str(ROOT / 'tests/model_integration_support.py'), '--adapter', 'toto2',
+                    '--cases', str(cases), '--output', str(native)], check=True,
+                   env={**os.environ, 'VTSFM_TEST_PRECISION': 'fp32', 'NVIDIA_TF32_OVERRIDE': '0'})
+    expected = {r['case']['name']: r['expected'] for r in json.loads(native.read_text())['cases']}
+    assert expected['first'] != expected['changed']
+    checks = []
+
+    def check(label, output):
+        checks.append(compare_response({'data': {'predictions': output}}, {'name': label, 'data': data[label]},
+                                       expected[label], atol=1e-4, rtol=1e-4))
+
+    with _server(tmp_path / 'worker', gpu, adapter='toto2') as server:
+        url, ctl, model = server['url'], server['control'], server['model']
+        def stats():
+            return _rpc(server, 'bench_toto_block_graph_stats')
+
+        phases = ('prefill_replays', 'continuation_replays')
+        assert stats()['replays'] == 0
+
+        check('first', _post(url, model, 'warm-graph', data['first']))
+        baseline = stats()
+        wave = _run_wave(url, ctl, model, server['log'], 'graph-wave', ('first', 'changed'), data)
+        for _, label, output in wave:
+            check(label, output)
+        shared = stats()
+        for phase in phases:
+            assert shared[phase] == baseline[phase] + len(wave)
+        trace = _events(server['trace'])
+        wave_ids = {identity for identity, _, _ in wave}
+        for identity in wave_ids:
+            steps = [event for event in trace if event['event'] == 'step' and identity in event['request_ids']]
+            assert [event['stage'] for event in steps] == ['prefill', 'decode']
+            assert steps[0]['cache_bytes'] > 0 and steps[-1]['finished_ids'] == [identity]
+        assert _empty(server)['tensor_bytes'] == 0
+
+        check('fallback', _post(url, model, 'fallback', data['fallback']))
+        fallback = stats()
+        for phase in phases:
+            assert fallback[phase] == shared[phase]
+        check('changed', _post(url, model, 'after-fallback', data['changed']))
+        final = stats()
+        for phase in phases:
+            assert final[phase] == fallback[phase] + 1
+        assert _empty(server)['tensor_bytes'] == 0
+
+    (tmp_path / 'toto-block-graph-evidence.json').write_text(json.dumps({
+        'native_parity': checks, 'before_wave': baseline, 'after_wave': shared,
+        'after_fallback': fallback, 'final': final, 'interleaved_ids': sorted(wave_ids),
     }, indent=2) + '\n')

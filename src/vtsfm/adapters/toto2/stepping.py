@@ -14,7 +14,7 @@ from vtsfm.compilation import execution_mode
 from . import fast_scaling
 from .admission import DEFAULT_LIMITS, forecast_cost
 from .runtime import _forecast_output
-from .spec import DECODE_BLOCK_SIZE, FORECAST_SETTINGS, PATCH_SIZE
+from .spec import BLOCK_GRAPH_ENV, BLOCK_GRAPH_SHAPE, DECODE_BLOCK_SIZE, FORECAST_SETTINGS, PATCH_SIZE
 
 
 _FORECAST_SHA256 = '21824ef22c5854350a068235a2141ca9d3316a28cbe1212fd2e5a8803b9853e7'
@@ -29,6 +29,7 @@ class _DecodeState:
     time_ids: torch.Tensor
     quantiles: torch.Tensor
     cache: KVCache
+    cache_valid: torch.Tensor | None = None
 
 
 @dataclass
@@ -38,6 +39,7 @@ class TotoBlockState:
     horizon: int
     work: int
     inputs: dict | None
+    graph_eligible: bool = False
     decode: _DecodeState | None = None
     output: torch.Tensor | None = None
     blocks_done: int = 0
@@ -66,6 +68,8 @@ class TotoBlockState:
             d = self.decode
             tensors.extend((d.target, d.observed, d.group_ids, d.time_ids, d.quantiles))
             tensors.extend(d.cache.buffers())
+            if d.cache_valid is not None:
+                tensors.append(d.cache_valid)
         if self.output is not None:
             tensors.append(self.output)
         return sum(t.numel() * t.element_size() for t in tensors)
@@ -85,6 +89,12 @@ class TotoStepper:
         if model.config.patch_size != PATCH_SIZE or tuple(model.output_head.knots) != FORECAST_SETTINGS.quantiles:
             raise ValueError('Toto block mode requires the pinned patch size and quantile head')
         self.runtime = runtime
+        self.graph_enabled = os.environ.get(BLOCK_GRAPH_ENV) == '1'
+        self.block_graph = None
+        self.graph_fallback_calls = 0
+        if self.graph_enabled and (runtime.unit_scaling_mode != 'stride-aware'
+                or set(fast_scaling.install()) != set(fast_scaling.PINNED_SCALE_SOURCES)):
+            raise ValueError('Toto block graph replay requires both pinned stride-aware unit-scaling shims')
 
     @torch.inference_mode()
     def initialize(self, context, horizon, *, context_lengths=None):
@@ -96,7 +106,10 @@ class TotoStepper:
         DEFAULT_LIMITS.validate_request(cost)
         observed = torch.isfinite(context)
         inputs = self.runtime._forecast_inputs(context, observed)
-        return TotoBlockState(rows, width, horizon, cost.work_units, inputs)
+        eligible = (self.graph_enabled and context.is_cuda and (rows, width, horizon) == BLOCK_GRAPH_SHAPE
+                    and (tuple(context_lengths) == (width,) * rows if context_lengths is not None
+                         else bool(observed.all())))
+        return TotoBlockState(rows, width, horizon, cost.work_units, inputs, graph_eligible=eligible)
 
     @torch.inference_mode()
     def prefill(self, states):
@@ -105,6 +118,7 @@ class TotoStepper:
                 raise ValueError('Toto initial block requires a new request')
             with self._scaling():
                 if state.horizon <= self.block_size:
+                    self.graph_fallback_calls += int(self.graph_enabled)
                     raw = self.runtime.model.forecast(state.inputs, horizon=state.horizon,
                                                       decode_block_size=self.block_size)
                     state.output = _forecast_output(raw)
@@ -120,7 +134,7 @@ class TotoStepper:
                 raise ValueError('Toto continuation requires a live first-block cache')
             decode = state.decode
             with self._scaling():
-                self._decode_block(decode, _BLOCK_PATCHES)
+                self._run_decode(state, decode, _BLOCK_PATCHES)
             state.output = _forecast_output(decode.quantiles.flatten(-2)[..., :state.horizon])
             state.decode = None
             state.blocks_done = 2
@@ -143,8 +157,32 @@ class TotoStepper:
         # reuse. A suspended request needs its own native cache instead.
         cache = KVCache(model.num_time_layers, max_size=initial + 2 * patches).to(target.device)
         decode = _DecodeState(target, observed, gids, time_ids, quantiles, cache)
-        self._decode_block(decode, 0)
+        self._run_decode(state, decode, 0)
         state.decode = decode
+
+    def _run_decode(self, state, decode, predicted):
+        if state.graph_eligible:
+            if self.block_graph is None:
+                from .block_graph import TotoBlockGraph
+
+                self.block_graph = TotoBlockGraph(decode, self._decode_block, _BLOCK_PATCHES)
+            if self.block_graph.supports(decode):
+                if predicted == 0:
+                    self.block_graph.run_prefill(decode)
+                else:
+                    self.block_graph.run_continuation(decode)
+                return
+        self.graph_fallback_calls += int(self.graph_enabled)
+        self._decode_block(decode, predicted)
+
+    def graph_snapshot(self):
+        graph = self.block_graph
+        return {'shape': BLOCK_GRAPH_SHAPE if self.graph_enabled else None,
+                'capture_attempts': int(graph is not None),
+                'prefill_replays': graph.prefill_replays if graph is not None else 0,
+                'continuation_replays': graph.continuation_replays if graph is not None else 0,
+                'replays': graph.replays if graph is not None else 0,
+                'fallback_calls': self.graph_fallback_calls}
 
     def _decode_block(self, state, predicted):
         model = self.runtime.model
@@ -170,9 +208,23 @@ class TotoStepper:
 
         combined = torch.cat((prefix, forecast), dim=-2)
         state.cache.ephemeral_len = block
-        output = model.transformer(
-            combined, time_ids=ids, group_ids=state.group_ids[..., :combined.size(-2)],
-            kv_cache=state.cache, kv_read_len=cache_len + combined.size(-2), has_missing_values=True)
+        transformer = model.transformer
+        previous_valid = getattr(transformer, '_cache_valid', None)
+        if predicted:
+            transformer._cache_valid = state.cache_valid
+        try:
+            output = transformer(
+                combined, time_ids=ids, group_ids=state.group_ids[..., :combined.size(-2)],
+                kv_cache=state.cache, kv_read_len=cache_len + combined.size(-2), has_missing_values=True)
+            if not predicted:
+                state.cache_valid = transformer._cache_valid
+        finally:
+            # Upstream keeps this mask on the transformer. A suspended call
+            # must carry its own mask across other owners' prefills.
+            if previous_valid is None:
+                vars(transformer).pop('_cache_valid', None)
+            else:
+                transformer._cache_valid = previous_valid
         selected = output[..., -(block + 1):-1, :]
         quantiles = model.output_head(selected, q=None)[..., ::model.config.num_output_patches, :]
         loc = loc[..., start:end].unflatten(-1, (-1, PATCH_SIZE))

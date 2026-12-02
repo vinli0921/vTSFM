@@ -66,6 +66,11 @@ class MemoryMetrics:
         """Experimental fixed-owner counters from the model that serves /pooling."""
         return self.model_runner.get_model().fixed_forecast_snapshot()
 
+    def bench_toto_block_graph_stats(self):
+        """Untimed routing counters for the experimental Toto block owner."""
+        stepper = getattr(self.model_runner.get_model(), 'stepper', None)
+        return stepper.graph_snapshot() if stepper is not None else {}
+
     def bench_toto_compile_scope(self):
         """Get the worker's actual Toto compile target for an untimed diagnostic."""
         import inspect

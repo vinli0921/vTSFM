@@ -20,6 +20,7 @@ from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
     compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
 )
+from vtsfm.adapters.toto2.spec import BLOCK_GRAPH_ENV as TOTO_BLOCK_GRAPH_ENV, FAST_SCALING_ENV
 from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
 from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, validate_fixed_forecast_execution,
@@ -110,6 +111,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         forecast_batch_rows = selected.admission_limits.max_execution_rows if forecast_batch_rows is None else forecast_batch_rows
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
+    if selected.name == 'toto2' and continuous_batching and environment.get(TOTO_BLOCK_GRAPH_ENV) == '1':
+        if environment.setdefault(FAST_SCALING_ENV, 'stride-aware') != 'stride-aware':
+            raise ValueError('Toto block graph replay requires stride-aware unit scaling')
+    else:
+        environment.pop(TOTO_BLOCK_GRAPH_ENV, None)
     environment[EXECUTION_ENV] = mode
     if selected.name == 'moirai2':
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
@@ -327,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
+                TOTO_BLOCK_GRAPH_ENV, FAST_SCALING_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))

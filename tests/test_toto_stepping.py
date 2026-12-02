@@ -96,3 +96,66 @@ def test_cancelling_one_toto_cache_preserves_another(tiny_toto):
     finally:
         for state in (survivor, joining):
             stepper.release(state)
+
+
+def test_interleaved_toto_caches_keep_their_own_padding_masks(tiny_toto):
+    import torch
+    from vtsfm.adapters.toto2.stepping import TotoStepper
+
+    # The first owner's shorter row contains fully padded patches. The second
+    # owner's rows have different widths and no fully padded patch.
+    histories = ([signal(97), signal(32, 2.)], [signal(191, 3.), signal(161, -1.)])
+    expected = [official(tiny_toto, rows, 1024) for rows in histories]
+    stepper = TotoStepper(tiny_toto.runtime)
+    states = [stepper.initialize(nan_padded(tiny_toto, rows), 1024) for rows in histories]
+    try:
+        stepper.prefill(states)
+        stepper.advance(states)
+        for state, reference in zip(states, expected, strict=True):
+            torch.testing.assert_close(stepper.finalize(state), reference, atol=1e-4, rtol=1e-4)
+    finally:
+        for state in states:
+            stepper.release(state)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.environ.get('VTSFM_TEST_ADAPTER') != 'toto2',
+                    reason='Set VTSFM_TEST_ADAPTER=toto2 in the pinned Toto GPU environment')
+@pytest.mark.skipif(os.environ.get('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH') != '1',
+                    reason='Opt in to the experimental Toto block graph')
+def test_toto_block_graph_keeps_interleaved_request_caches_and_native_parity(checkpoint_toto, monkeypatch):
+    import torch
+    from vtsfm.adapters.toto2 import fast_scaling
+    from vtsfm.adapters.toto2.stepping import TotoStepper
+
+    toto = checkpoint_toto
+    # Isolate the graph's stride-aware mode from the other checkpoint tests.
+    monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', 'stride-aware')
+    monkeypatch.setattr(toto.runtime, 'fast_unit_scaling', True)
+    monkeypatch.setattr(toto.runtime, 'unit_scaling_mode', 'stride-aware')
+    fast_scaling.install()
+    stepper = TotoStepper(toto.runtime)
+    histories = ([signal(512), signal(512, 2.)], [signal(512, 3.), signal(512, -1.)])
+    expected = [official(toto, rows, 1024) for rows in histories]
+    assert not torch.equal(*expected)
+    states = [
+        stepper.initialize(nan_padded(toto, rows), 1024, context_lengths=(512, 512))
+        for rows in histories
+    ]
+    try:
+        stepper.prefill(states)
+        assert all(state.blocks_done == 1 and state.cache_bytes > 0 for state in states)
+        first_keys = {s.decode.cache.cache_layers[0].keys.untyped_storage().data_ptr() for s in states}
+        assert len(first_keys) == len(states)
+
+        # Advance in reverse order so the most recently staged input is not
+        # the only one whose continuation sees the correct KV prefix.
+        stepper.advance(states[::-1])
+        assert all(state.blocks_done == 2 and state.cache_bytes == 0 for state in states)
+        for state, target in zip(states, expected, strict=True):
+            torch.testing.assert_close(stepper.finalize(state), target, atol=1e-4, rtol=1e-4)
+        assert stepper.block_graph.prefill_replays == stepper.block_graph.continuation_replays == len(states)
+    finally:
+        for state in states:
+            stepper.release(state)
+    assert all(state.tensor_bytes == 0 for state in states)
