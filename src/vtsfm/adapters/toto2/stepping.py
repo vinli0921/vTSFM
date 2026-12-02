@@ -179,6 +179,7 @@ class TotoStepper:
         graph = self.block_graph
         return {'shape': BLOCK_GRAPH_SHAPE if self.graph_enabled else None,
                 'capture_attempts': int(graph is not None),
+                'setup_seconds': graph.setup_seconds if graph is not None else None,
                 'prefill_replays': graph.prefill_replays if graph is not None else 0,
                 'continuation_replays': graph.continuation_replays if graph is not None else 0,
                 'replays': graph.replays if graph is not None else 0,
