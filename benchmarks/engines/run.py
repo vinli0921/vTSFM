@@ -455,13 +455,17 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         workloads = {name: names for name, names in workloads.items() if name in ('w1', 'w3')}
         cases = {name: cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
     cap = get_adapter(args.adapter).admission_limits.max_execution_rows
+    # Slot count for the vTSFM engines; the 1-vs-4 whole-fusion comparison sets 1 (default 4).
+    slots = int(os.environ.get('VTSFM_ENGINE_SLOTS', '4'))
+    if not 1 <= slots <= 4:
+        raise ValueError('VTSFM_ENGINE_SLOTS must be 1-4')
     settings = dict(precision='fp32', execution='eager', TF32_override='0', attention='upstream',
                     max_active_slots=1, max_model_rows=cap, benchmark_gpu_uuid=monitor.uuid)
     ray_runtime = None
     if engine in VTSFM_ENGINES:
         continuous = engine == 'vtsfm-continuous'
         command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
-            max_num_seqs=4, forecast_batch_rows=cap, forecast_queue_limit=128,
+            max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision='fp32')
         for key in ('VTSFM_ADAPTER', 'VTSFM_FORECAST_LIMITS', 'VTSFM_FORECAST_BATCH_ROWS',
                     'VTSFM_MOIRAI_ATTENTION', 'VTSFM_CONTINUOUS_BATCHING', 'VLLM_PLUGINS',
@@ -481,7 +485,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
-        settings.update(max_active_slots=4, forecast_batch_rows=cap, forecast_queue_limit=128,
+        settings.update(max_active_slots=slots, forecast_batch_rows=cap, forecast_queue_limit=128,
                         continuous_batching=continuous, launch_environment={k: env.get(k) for k in launch_keys},
                         vllm='0.33.0', vllm_runner='V1', batch_wait_ms=0, diagnostic_trace=args.diagnostic)
     elif engine == 'fastapi':

@@ -81,7 +81,8 @@ def serve(args, monitor, owner, native, common, record, cache):
                 raise AssertionError(f'Unexpected TimesFM flip layout: {scope}')
             if args.adapter == 'toto2' and (
                 scope['unit_scaling_mode'] != args.toto_unit_scaling
-                or not scope['fast_unit_scaling'] or len(scope['installed_shims']) != 2
+                or scope['fast_unit_scaling'] != (args.toto_unit_scaling != '0')
+                or len(scope['installed_shims']) != (0 if args.toto_unit_scaling == '0' else 2)
             ):
                 raise AssertionError(f'Unexpected Toto scaling path: {scope}')
             if Path(scope['runtime_file']).resolve() != ROOT / f'src/vtsfm/adapters/{args.adapter}/runtime.py':
@@ -138,7 +139,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adapter', choices=SCOPE_ENVS, default='toto2')
     parser.add_argument('--arm', required=True, choices=['eager', 'core', 'wide', 'whole', 'positioned-eager', 'positioned'])
-    parser.add_argument('--toto-unit-scaling', choices=['1', 'native-layout', 'stride-aware'], default='1')
+    parser.add_argument('--toto-unit-scaling', choices=['0', '1', 'native-layout', 'stride-aware'], default='1',
+                        help="'0' keeps the upstream autograd unit-scaling wrappers (no fast shims)")
     parser.add_argument('--timesfm-flip-layout', choices=['packed', 'split'], default='packed')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--data-dir', type=Path, required=True)

@@ -34,6 +34,8 @@ POINT_METRICS = ('request_s', 'series_s', 'p50_ms', 'p95_ms', 'p99_ms', 'mean_ms
                  'completed', 'rejected', 'failed', 'served_series', 'realized_offer_s', 'max_abs_error',
                  'warmed_nvml_mib', 'peak_nvml_mib', 'peak_allocated_mib', 'peak_reserved_mib')
 
+PARITY_TOLERANCE = 1e-4
+
 _CASE = re.compile(r'-b(?P<b>\d+)-c(?P<c>\d+)(?:-h(?P<h>\d+))?')
 
 
@@ -43,6 +45,12 @@ def _geometry(case):
         return {}
     horizon = int(match['h']) if match['h'] else (1024 if 'metropt' in case and match['c'] == '512' else 96)
     return {'batch_rows': int(match['b']), 'context': int(match['c']), 'horizon': horizon}
+
+
+def parity_tag(max_abs_error):
+    if max_abs_error is None:
+        return 'parity-unchecked'
+    return 'parity-pass' if max_abs_error <= PARITY_TOLERANCE else 'parity-fail'
 
 
 def _engine_group(adapter, engine, workload):
@@ -70,7 +78,7 @@ def upload_engines(args):
         args.report_json.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     sources = {source['adapter']: source for source in report['sources']}
     uploaded, skipped = 0, []
-    for cell in report['cells']:
+    for cell in ([] if args.summary_only else report['cells']):
         adapter, engine = cell['adapter'], cell['engine']
         source = sources.get(adapter)
         if source is None:
@@ -91,8 +99,7 @@ def upload_engines(args):
                 continue
             name = f"{group}/{adapter}/{arm}/{cell['workload']}-{cell['case']}" + (
                 f"-r{cell['offered_rate']:g}" if cell['offered_rate'] else '') + f"-rep{repeat['round']}"
-            tags = [group, adapter, arm, cell['workload'].lower(), 'main', 'parity-pass'
-                    if repeat.get('max_abs_error') is not None and repeat['max_abs_error'] <= 1e-4 else 'parity-unchecked']
+            tags = [group, adapter, arm, cell['workload'].lower(), 'main', parity_tag(repeat.get('max_abs_error'))]
             run = _init(args, group=group, job_type=arm, name=name, tags=tags,
                         config={**base_config, 'repeat': repeat['round'], 'http_position': repeat.get('http_position'),
                                 'requests': repeat['offered'], 'source': repeat['source']},
@@ -143,14 +150,22 @@ def _engines_summary(args, report):
                     config={'baseline': base_engine, 'optimized': opt_engine, 'revision': report['target_revision']})
         if run is None:
             continue
-        table = wandb.Table(columns=columns, data=rows)
-        run.log({'ratios': table})
         speedups = [row[6] for row in rows]
-        run.summary.update({'cells': len(rows), 'median_speedup': sorted(speedups)[len(speedups) // 2],
-                            'max_speedup': max(speedups), 'min_speedup': min(speedups),
-                            'highest_passing_rate': {f"{r['adapter']}/{r['engine']}": r['rate']
-                                                     for r in report['w3_highest_passing_rate']}})
-        run.finish()
+        highest = {f"{r['adapter']}/{r['engine']}": r['rate'] for r in report['w3_highest_passing_rate']
+                   if r['rate'] is not None and r['engine'] in (base_engine, opt_engine)}
+        log_summary(run, columns, rows, speedups, {'highest_passing_rate': highest} if highest else {})
+
+
+def log_summary(run, columns, rows, speedups, extra=None):
+    """Log the ratio table and the speedup scalars to history (charts) and to the run summary."""
+    import wandb
+
+    ordered = sorted(speedups)
+    scalars = {'cells': len(rows), 'median_speedup': ordered[len(ordered) // 2],
+               'max_speedup': ordered[-1], 'min_speedup': ordered[0]}
+    run.log({'ratios': wandb.Table(columns=columns, data=rows), **scalars})
+    run.summary.update({**scalars, **(extra or {})})
+    run.finish()
 
 
 def main():
@@ -163,6 +178,7 @@ def main():
     engines.add_argument('roots', type=Path, nargs='+')
     engines.add_argument('--revision', required=True)
     engines.add_argument('--report-json', type=Path, help='Also write the qualified report here')
+    engines.add_argument('--summary-only', action='store_true', help='Upload only the per-group summary runs')
     engines.set_defaults(func=upload_engines)
     args = parser.parse_args()
     args.func(args)

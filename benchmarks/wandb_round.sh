@@ -40,6 +40,7 @@ case "$command" in
     ;;
   upload)
     dir="${1:?results directory}"
+    export WANDB_DIR="${WANDB_DIR:-$HOME/wandb-round}"  # keep wandb/ run files out of the checkout
     revision="$(git rev-parse --short=12 HEAD)"
     flags=(); [[ -n "${DRY_RUN:-}" ]] && flags+=(--dry-run)
     .venv-timesfm25/bin/python -m benchmarks.wandb_upload "${flags[@]}" engines "$dir"/engine-runs/* \
