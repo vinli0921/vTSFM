@@ -138,10 +138,10 @@ def test_moirai_graph_replays_changed_histories_and_recovers_after_fallback(gpu,
     assert expected['first'] != expected['changed']
 
     with _server(tmp_path / 'worker', gpu, adapter='moirai2') as server:
-        assert _rpc(server, 'moirai_block_graph_replays') == 0
+        assert _rpc(server, 'moirai_block_graph_replays')['replays'] == 0
         for i, (label, replays) in enumerate((('first', 15), ('changed', 30), ('fallback', 30), ('first', 45))):
             observed = _post(server['url'], server['model'], f'graph-{i}', data[label])
             compare_response({'data': {'predictions': observed}}, {'name': label, 'data': data[label]},
                              expected[label], atol=1e-4, rtol=1e-4)
-            assert _rpc(server, 'moirai_block_graph_replays') == replays
+            assert _rpc(server, 'moirai_block_graph_replays')['replays'] == replays
             assert _empty(server)['tensor_bytes'] == 0
