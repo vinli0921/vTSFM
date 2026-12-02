@@ -45,7 +45,7 @@ class ContinuousProbeExtension(MemoryMetrics):
 
     def moirai_block_graph_replays(self):
         graph = self.model_runner.get_model().stepper.block_graph
-        return graph.replays if graph is not None else 0
+        return {'replays': graph.replays if graph is not None else 0}
 
     def continuous_watch_prefill_storage(self):
         """Keep weak storage handles so the test can observe actual release across slot reuse."""
