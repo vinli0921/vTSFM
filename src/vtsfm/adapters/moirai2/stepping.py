@@ -16,6 +16,7 @@ from .admission import DEFAULT_LIMITS, OUTPUT_BLOCK_SIZE, PATCH_SIZE
 
 # Pinned uni2ts cfd46d45. Its forward defines the quantile recurrence reproduced here.
 _FORWARD_SHA256 = 'eb826593fd54756927e4e15a5bab8dce97c43e905ca8dc2ce8520bea82d2a086'
+BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
 
 
 @dataclass
@@ -33,6 +34,7 @@ class MoiraiBlockState:
     context_length: int
     horizon: int
     groups: tuple[LengthGroup, ...]
+    graph_eligible: bool = False
     blocks_done: int = 0
     cache_bytes = 0
     cache_position = None
@@ -71,6 +73,8 @@ class MoiraiStepper:
             raise ValueError('Moirai block mode requires the pinned 16-point patch and nine-quantile decoder')
         self.runtime = runtime
         self.quantiles = None
+        self.graph_enabled = os.environ.get(BLOCK_GRAPH_ENV) == '1'
+        self.block_graph = None
 
     @torch.inference_mode()
     def initialize(self, context, horizon, *, context_lengths=None):
@@ -111,7 +115,9 @@ class MoiraiStepper:
             groups.append(LengthGroup(indices, runner.context_token_length(PATCH_SIZE), n, inputs, output))
         if self.quantiles is None or self.quantiles.device != context.device:
             self.quantiles = context.new_tensor(self.runtime.model.quantile_levels)
-        return MoiraiBlockState(rows, width, horizon, tuple(groups))
+        graph_eligible = (self.graph_enabled and context.is_cuda and (rows, width, horizon) == (2, 512, 1024)
+                          and tuple(context_lengths) == (512, 512))
+        return MoiraiBlockState(rows, width, horizon, tuple(groups), graph_eligible=graph_eligible)
 
     @torch.inference_mode()
     def prefill(self, states):
@@ -126,11 +132,20 @@ class MoiraiStepper:
             if not state.groups or self.complete(state) or recursive != (state.blocks_done > 0):
                 raise ValueError('Moirai forecast stage does not match live request progress')
             for group in state.groups:
-                self._advance_group(group, state.blocks_done)
+                self._advance_group(group, state.blocks_done, state.graph_eligible)
             state.blocks_done += 1
 
-    def _advance_group(self, group, round_index):
-        predictions = self.runtime.model(*group.inputs, training_mode=False)
+    def _advance_group(self, group, round_index, graph_eligible):
+        model = self.runtime.model
+        predictions = None
+        if graph_eligible and round_index and not model.training:
+            if self.block_graph is None:
+                from .block_graph import RecursiveBlockGraph
+
+                self.block_graph = RecursiveBlockGraph(model, group.inputs)
+            predictions = self.block_graph.try_run(group.inputs)
+        if predictions is None:
+            predictions = model(*group.inputs, training_mode=False)
         per_call = self.runtime.model.num_predict_token
         start = round_index * per_call
         count = min(per_call, group.prediction_tokens - start)
