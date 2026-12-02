@@ -12,7 +12,7 @@ from vtsfm.precision import configure_precision
 from vtsfm.compilation import compile_core, compile_method, execution_mode
 
 from . import fast_scaling
-from .spec import DECODE_BLOCK_SIZE, FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TOTO2, compile_scope
+from .spec import DECODE_BLOCK_SIZE, FAST_SCALING_ENV, FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TOTO2, compile_scope
 
 
 class TotoRuntime:
@@ -36,7 +36,7 @@ class TotoRuntime:
             prepare_native_rotary_tables(self.model, RotaryProjection)
         # Inference-only unit-scaling shims (#74); set
         # VTSFM_TOTO_FAST_UNIT_SCALING=0 to keep the upstream autograd wrappers.
-        self.unit_scaling_mode = os.environ.get('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
+        self.unit_scaling_mode = os.environ.get(FAST_SCALING_ENV, '1')
         self.fast_unit_scaling = self.unit_scaling_mode != '0'
         if self.fast_unit_scaling:
             fast_scaling.install()
@@ -81,21 +81,27 @@ class TotoRuntime:
 
     def _forecast(self, context, observed, horizon):
         """[rows, width] values and mask on the model device -> [rows, 9, horizon]."""
+        inputs = self._forecast_inputs(context, observed)
+        with fast_scaling.fast_unit_scaling(self.fast_unit_scaling, mode=self.unit_scaling_mode):
+            quantiles = self.model.forecast(inputs, horizon=horizon, decode_block_size=DECODE_BLOCK_SIZE)
+        return _forecast_output(quantiles)
+
+    def _forecast_inputs(self, context, observed):
         left = -context.shape[-1] % self.model.config.patch_size
         # Zero unobserved values like upstream's nan_to_num inputs; Toto forces the
         # final context patch to observed, so filler there would leak in otherwise.
         target = F.pad(context.masked_fill(~observed, 0), (left, 0))
         mask = F.pad(observed, (left, 0), value=False)
         # One variate per batch element keeps every row an independent series.
-        inputs = {'target': target.unsqueeze(1), 'target_mask': mask.unsqueeze(1),
-                  'series_ids': torch.zeros((len(target), 1), dtype=torch.long, device=target.device)}
-        with fast_scaling.fast_unit_scaling(self.fast_unit_scaling, mode=self.unit_scaling_mode):
-            quantiles = self.model.forecast(inputs, horizon=horizon, decode_block_size=DECODE_BLOCK_SIZE)
-        # Upstream returns [9 quantiles, rows, variates, horizon].
-        # Public transport is FP32 and owns only the requested horizon, even
-        # when the upstream crop is already contiguous or shares padded storage.
-        output = quantiles[:, :, 0, :].permute(1, 0, 2)
-        return output.to(dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
+        return {'target': target.unsqueeze(1), 'target_mask': mask.unsqueeze(1),
+                'series_ids': torch.zeros((len(target), 1), dtype=torch.long, device=target.device)}
+
+
+def _forecast_output(quantiles):
+    # Upstream returns [9 quantiles, rows, variates, horizon]. The FP32 return
+    # owns only the requested horizon, even if the upstream crop is contiguous.
+    return quantiles[:, :, 0, :].permute(1, 0, 2).to(
+        dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
 
 
 def compile_model(model):

@@ -1,9 +1,13 @@
-# TimesFM forecast-block continuous batching
+# Forecast-block continuous batching
 
-The optional block path lets requests join and finish between TimesFM forecast
+The optional block path lets requests join and finish between model forecast
 blocks. Each `POST /pooling` request receives its complete forecast independently;
 the numerical response schema is unchanged. Normal serving still uses whole
 forecasts. Partial forecast streaming is not implemented or required.
+
+The examples and state description below cover TimesFM. The experimental
+[Moirai](#experimental-moirai-quantile-rounds) and [Toto](#experimental-toto-decode-blocks)
+adapters use the same scheduling bridge with their own forecast blocks.
 
 ```bash
 ./scripts/setup.sh --adapter timesfm25
@@ -360,3 +364,73 @@ VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=1 PYTHONPATH=src:. .venv-moirai2/bin/python -m 
   --adapter moirai2 --data-dir data/model-integration --output results/moirai-block-a \
   --modes whole,continuous --scenarios saturated,bursty --requests 100 --queue-limit 128
 ```
+
+## Experimental Toto decode blocks
+
+Toto 2 uses the same synchronous vLLM V1 bridge. Each marker represents one
+native decode block of up to 768 forecast points (24 patches of 32). Horizons
+from 1 to 768 finish in one worker turn. Horizons from 769 to the public limit
+of 1,024 use two turns, with a scheduling boundary between them. The stepper
+retains the request's native decode state and uses the first block's median
+feedback for continuation.
+
+```bash
+./scripts/setup.sh --adapter toto2
+VTSFM_EXPERIMENTAL_TOTO_BLOCKS=1 \
+  ./scripts/serve.sh --adapter toto2 --continuous-batching
+```
+
+This path uses eager FP32 with TF32 disabled and the standard Toto admission
+limits of four scheduled requests and 16 active numerical rows. Compile mode,
+reduced precision and TimesFM prefill grouping require separate qualification.
+`POST /pooling` returns the same requested quantiles and item IDs after the
+final block. Ordinary Toto serving still executes whole forecasts.
+
+Set `VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH=1` with the block flags above to
+replay both worker turns for B2/C512/H1024 requests with two complete histories.
+The first matching request captures both phases after warming them in the
+worker. Eager FP32 and stride-aware unit scaling preserve the native operator
+sequence. The worker keeps one graph workspace and copies only the live KV
+prefix between that workspace and each request's private cache. Each request
+also owns its continuation validity mask. Shorter, ragged, and other shapes
+use the eager block implementation.
+
+Run the direct checkpoint and HTTP lifecycle tests on the idle A100 in the
+pinned Linux Toto environment:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VTSFM_TEST_ADAPTER=toto2 VTSFM_TEST_PRECISION=fp32 \
+  VTSFM_FORECAST_EXECUTION=eager VTSFM_PRECISION=fp32 NVIDIA_TF32_OVERRIDE=0 \
+  .venv-toto2/bin/python -m pytest -m gpu -q tests/test_toto_stepping.py
+CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_TOTO_CONTINUOUS=1 NVIDIA_TF32_OVERRIDE=0 \
+  .venv-toto2/bin/python -m pytest -q tests/test_toto_continuous.py
+```
+
+Add `VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH=1 VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware`
+to both test commands for replay, ownership, and fallback coverage.
+
+### A100 Toto block replay results
+
+The three arms used the same AssetOpsBench compressor histories, arrival
+plans, four scheduling slots, FP32, and stride-aware scaling. The saturated
+case offered B2/C512/H1024 requests one millisecond apart. The mixed burst
+combined H128, H129, H513, and H1024 requests. The table pools 200 timed
+requests per cell from two opposite server orders. p95 is measured from
+the scheduled offer through HTTP response decoding.
+
+| Workload | Whole fusion req/s · p95 | Eager blocks req/s · p95 | Graph-backed blocks req/s · p95 |
+|---|---:|---:|---:|
+| Saturated H1024 | 26.44 · 3.51 s | 7.19 · 13.45 s | 37.95 · 2.44 s |
+| Mixed burst | 12.22 · 6.61 s | 11.75 · 6.89 s | 17.69 · 4.11 s |
+
+Graph-backed blocks used 106 MiB more peak sampled GPU residency than whole
+fusion on H1024 and 102 MiB more on the mixed burst. Peak residency increased
+by 84 MiB over eager blocks in each workload. Warmup completed graph capture
+before timing. Worker counters recorded both graph phases for all 252 eligible
+timed requests and eager execution for all 148 other requests in the graph arm.
+
+All 1,200 timed and 240 warmup responses across the three arms passed
+independent native CUDA parity at `atol=rtol=1e-4`. The 49 direct tests and two
+HTTP lifecycle tests passed, including interleaving, cancellation, changed
+histories, and replay after ragged fallback. These results cover runtime
+revision `7a5e8a67` on an A100-SXM4-40GB with vLLM 0.33.0 and Torch 2.14.0+cu130.

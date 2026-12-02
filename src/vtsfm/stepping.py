@@ -10,25 +10,31 @@ CONTINUOUS_ENV = 'VTSFM_CONTINUOUS_BATCHING'
 CONTINUOUS_TRACE_ENV = 'VTSFM_CONTINUOUS_TRACE'
 PREFILL_GROUP_STEPS_ENV = 'VTSFM_PREFILL_GROUP_STEPS'
 MOIRAI_BLOCKS_ENV = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS'
+TOTO_BLOCKS_ENV = 'VTSFM_EXPERIMENTAL_TOTO_BLOCKS'
 
 
-BLOCK_ADAPTERS = ('timesfm25', 'moirai2')
+_EXPERIMENTAL_BLOCKS = {
+    'moirai2': ('Moirai', MOIRAI_BLOCKS_ENV),
+    'toto2': ('Toto', TOTO_BLOCKS_ENV),
+}
+BLOCK_ADAPTERS = ('timesfm25', *_EXPERIMENTAL_BLOCKS)
 
 
 def block_spec():
     from vtsfm.adapters import get_adapter
 
     name = os.environ.get('VTSFM_ADAPTER', 'timesfm25')
-    if name == 'moirai2':
-        require_moirai_block_opt_in()
     if name not in BLOCK_ADAPTERS:
         raise ValueError(f'Forecast blocks are unsupported for {name}')
+    require_block_opt_in(name)
     return get_adapter(name)
 
 
-def require_moirai_block_opt_in():
-    if os.environ.get(MOIRAI_BLOCKS_ENV) != '1':
-        raise ValueError(f'Experimental Moirai block serving requires {MOIRAI_BLOCKS_ENV}=1')
+def require_block_opt_in(name):
+    if name in _EXPERIMENTAL_BLOCKS:
+        model, flag = _EXPERIMENTAL_BLOCKS[name]
+        if os.environ.get(flag) != '1':
+            raise ValueError(f'Experimental {model} block serving requires {flag}=1')
 
 
 def forecast_blocks(horizon):
