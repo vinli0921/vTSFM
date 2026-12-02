@@ -115,3 +115,33 @@ def test_native_parity_staggered_arrivals_cancellation_and_capacity(gpu, tmp_pat
         assert len({s['allocated_bytes'] for s in peaks}) == 1
         (tmp_path/'moirai-block-evidence.json').write_text(json.dumps({'native_parity': checks,
             'maximum_wave_allocator': peaks, 'short_and_peer_completion_ns': ends}, indent=2))
+
+
+@pytest.mark.skipif(os.environ.get('VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH') != '1',
+                    reason='Enable the experimental Moirai recursive graph')
+def test_moirai_graph_replays_changed_histories_and_recovers_after_fallback(gpu, tmp_path, monkeypatch):
+    from model_integration_support import compare_response
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    levels = tuple(i / 10 for i in range(1, 10))
+    data = {
+        'first': _case('first', (512, 512), -1., horizon=1024, quantiles=levels),
+        'changed': _case('changed', (512, 512), 3., horizon=1024, quantiles=levels),
+        'fallback': _case('fallback', (1536,), 1., horizon=129, quantiles=levels),
+    }
+    cases, native = tmp_path / 'cases.json', tmp_path / 'native.json'
+    cases.write_text(json.dumps([{'name': label, 'data': request} for label, request in data.items()]))
+    subprocess.run([sys.executable, str(ROOT / 'tests/model_integration_support.py'), '--adapter', 'moirai2',
+                    '--cases', str(cases), '--output', str(native)], check=True,
+                   env={**os.environ, 'VTSFM_TEST_PRECISION': 'fp32', 'NVIDIA_TF32_OVERRIDE': '0'})
+    expected = {r['case']['name']: r['expected'] for r in json.loads(native.read_text())['cases']}
+    assert expected['first'] != expected['changed']
+
+    with _server(tmp_path / 'worker', gpu, adapter='moirai2') as server:
+        assert _rpc(server, 'moirai_block_graph_replays') == 0
+        for i, (label, replays) in enumerate((('first', 15), ('changed', 30), ('fallback', 30), ('first', 45))):
+            observed = _post(server['url'], server['model'], f'graph-{i}', data[label])
+            compare_response({'data': {'predictions': observed}}, {'name': label, 'data': data[label]},
+                             expected[label], atol=1e-4, rtol=1e-4)
+            assert _rpc(server, 'moirai_block_graph_replays') == replays
+            assert _empty(server)['tensor_bytes'] == 0
