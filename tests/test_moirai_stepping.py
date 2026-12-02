@@ -146,3 +146,26 @@ def test_supplied_lengths_validate_padding_and_observations(model):
         stepper.initialize(x, 65, context_lengths=(4, 3))
     x[1, 0] = torch.nan
     stepper.release(stepper.initialize(x, 65, context_lengths=(4, 3)))
+
+
+@pytest.mark.skipif(os.environ.get('VTSFM_TEST_ADAPTER') != 'moirai2',
+                    reason='Opt in to the pinned Linux/CUDA Moirai environment')
+def test_recursive_graph_reuses_buffers_across_native_geometry_owners(model, monkeypatch):
+    import torch
+    from vtsfm.adapters.moirai2.stepping import BLOCK_GRAPH_ENV, MoiraiStepper
+
+    monkeypatch.setenv(BLOCK_GRAPH_ENV, '1')
+    device = next(model.model.parameters()).device
+    history = torch.arange(1024, device=device).reshape(2, 512)
+    inputs = (torch.sin(history / 17), torch.cos(history / 23) + 3, torch.sin(history[:1] / 31))
+    expected = [model.forecast(rows, 1024) for rows in inputs]
+    stepper = MoiraiStepper(model)
+    states = [stepper.initialize(rows, 1024, context_lengths=(512,) * rows.shape[0]) for rows in inputs]
+    stepper.prefill(states)
+    for _ in range(15):
+        stepper.advance(states)
+    assert stepper.block_graph.replays == 30
+    for state, reference in zip(states, expected, strict=True):
+        torch.testing.assert_close(stepper.finalize(state), reference, atol=1e-4, rtol=1e-4)
+        stepper.release(state)
+        assert state.tensor_bytes == 0
