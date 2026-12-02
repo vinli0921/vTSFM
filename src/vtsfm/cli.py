@@ -15,7 +15,9 @@ from vtsfm.config import (
     DEFAULT_PORT, FORECAST_BATCH_ROWS_ENV, MAX_FORECAST_BATCH_ROWS, PYTHON_VERSION, serving_pins,
 )
 from vtsfm.adapters import get_adapter, list_adapters
-from vtsfm.adapters.moirai2.spec import MOIRAI_ATTENTION_ENV, resolve_attention_config
+from vtsfm.adapters.moirai2.spec import (
+    BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, MOIRAI_ATTENTION_ENV, resolve_attention_config,
+)
 from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
     compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
@@ -26,7 +28,9 @@ from vtsfm.adapters.timesfm25.graph_config import (
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
-from vtsfm.stepping import BLOCK_ADAPTERS, CONTINUOUS_ENV, PREFILL_GROUP_STEPS_ENV, require_moirai_block_opt_in
+from vtsfm.stepping import (
+    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, require_moirai_block_opt_in,
+)
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
 
 
@@ -323,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
+        if args.continuous_batching and args.adapter == 'moirai2':
+            keys += (MOIRAI_BLOCKS_ENV, MOIRAI_BLOCK_GRAPH_ENV)
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
         return 0
