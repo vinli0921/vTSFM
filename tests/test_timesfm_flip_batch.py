@@ -1,5 +1,7 @@
 """One stacked normal+flipped decode matches the original two-call flip invariance."""
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip('torch')
@@ -85,6 +87,34 @@ def test_whole_forecast_decodes_both_flips_in_one_call(runtime, monkeypatch, len
     # 2x-row call is not bitwise identical: CPU differences are a few FP32 ulps
     # (<= 4e-6 at magnitude ~10). The serving parity gate is 1e-4.
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize('lengths,horizon,offset', CASES)
+@pytest.mark.parametrize('source', ['runtime-layout', 'graph-fallback'])
+def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, lengths, horizon, offset, source):
+    values = context(lengths, offset)
+    original = values.clone()
+    with torch.inference_mode():
+        expected = two_call_forecast(runtime.model, values, horizon)
+    if source == 'graph-fallback':
+        runtime.flip_layout = 'packed'
+        runtime.fixed_forecast = SimpleNamespace(try_forecast=lambda *_: None, split_flips=True)
+    else:
+        runtime.flip_layout = 'split'
+    decode, calls = runtime.model.decode, []
+
+    def counted(horizon, inputs, masks):
+        calls.append((inputs.clone(), masks.clone()))
+        return decode(horizon, inputs, masks)
+
+    monkeypatch.setattr(runtime.model, 'decode', counted)
+    actual = runtime.forecast(values, horizon)
+    assert len(calls) == 2
+    assert calls[0][0].shape[0] == calls[1][0].shape[0] == len(lengths)
+    torch.testing.assert_close(calls[0][0], -calls[1][0], rtol=0, atol=0)
+    assert torch.equal(calls[0][1], calls[1][1])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
 
 
