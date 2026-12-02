@@ -22,8 +22,8 @@ from vtsfm.adapters.timesfm25.spec import (
 )
 from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
 from vtsfm.adapters.timesfm25.graph_config import (
-    FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV,
-    resolve_fixed_forecast_shape, validate_fixed_forecast_execution,
+    FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
+    resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
@@ -70,12 +70,17 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             raise ValueError('--timesfm-forecast-mode supports only TimesFM through the vtsfm backend')
         if continuous_batching:
             raise ValueError('--timesfm-forecast-mode cannot be combined with --continuous-batching')
-        if forecast_batch_rows is not None:
-            raise ValueError('--timesfm-forecast-mode cannot be combined with --forecast-batch-rows')
-        if max_num_seqs is not None and (type(max_num_seqs) is not int or max_num_seqs != 1):
-            raise ValueError('--timesfm-forecast-mode requires exactly one scheduled request (--max-num-seqs 1)')
-        max_num_seqs = 1
     fixed_shape = resolve_fixed_forecast_shape(timesfm_forecast_mode, timesfm_forecast_shape)
+    if timesfm_forecast_mode is not None:
+        max_num_seqs = 1 if max_num_seqs is None else max_num_seqs
+        if fixed_shape == FUSED_GRAPH_SHAPE:
+            if type(max_num_seqs) is not int or not 1 <= max_num_seqs <= FUSED_GRAPH_SHAPE[0]:
+                raise ValueError('TimesFM forecast shape 4 2048 96 requires at most four scheduled requests')
+        else:
+            if forecast_batch_rows is not None:
+                raise ValueError('--timesfm-forecast-mode cannot be combined with --forecast-batch-rows for this shape')
+            if type(max_num_seqs) is not int or max_num_seqs != 1:
+                raise ValueError('--timesfm-forecast-mode requires exactly one scheduled request (--max-num-seqs 1)')
     if forecast_precision is None:
         forecast_precision = os.environ.get(PRECISION_ENV)
     validate_precision(adapter, forecast_precision)
@@ -171,7 +176,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
         if timesfm_forecast_mode is not None:
-            limits.validate_request(forecast_cost(*fixed_shape))
+            validate_fixed_forecast_admission(limits, fixed_shape)
         limits.validate_launch(slots, forecast_cost(
             limits.max_request_rows, limits.max_context, limits.max_horizon))
         # Resolve a file once so frontend/worker see the exact same policy.
@@ -264,9 +269,9 @@ def main(argv: list[str] | None = None) -> int:
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
     rows, context, horizon = FORECAST_GRAPH_SHAPE
     serve.add_argument('--timesfm-forecast-mode', choices=FORECAST_MODES,
-                       help=f'Experimental TimesFM/vtsfm whole forecast at B{rows}/C{context}/H{horizon}; one scheduled request')
+                       help=f'Experimental TimesFM/vtsfm whole forecast (default: B{rows}/C{context}/H{horizon})')
     serve.add_argument('--timesfm-forecast-shape', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
-                       help='Fixed TimesFM mode geometry; 5 512 96 is supported in dense modes')
+                       help='Dense modes also support 5 512 96 and 4 2048 96 (up to four scheduled requests)')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
                        help='Select FP32, TF32 matmuls, or native BF16 (Toto/Moirai)')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,

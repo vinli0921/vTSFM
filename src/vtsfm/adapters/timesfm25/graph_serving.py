@@ -5,7 +5,7 @@ import threading
 
 import torch
 
-from .graph_config import CHILLER_GRAPH_SHAPE, FORECAST_GRAPH_SHAPE
+from .graph_config import CHILLER_GRAPH_SHAPE, FORECAST_GRAPH_SHAPE, FUSED_GRAPH_SHAPE
 
 
 class ServingFixedForecast:
@@ -19,21 +19,28 @@ class ServingFixedForecast:
         self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
         self.lock = threading.Lock()
 
-    def try_forecast(self, context, horizon):
+    def try_forecast(self, context, horizon, *, prevalidated=False):
         with self.lock:
+            rows, width = context.shape
+            fixed_rows, fixed_width, fixed_horizon = self.shape
+            valid_rows = 1 <= rows <= fixed_rows if self.shape == FUSED_GRAPH_SHAPE else rows == fixed_rows
             # Ragged histories are represented by left NaNs. They need the
             # ordinary decoder even if the padded width matches the owner.
-            if ((*context.shape, horizon) != self.shape
-                    or not torch.isfinite(context).all()):
+            if (not valid_rows or (width, horizon) != (fixed_width, fixed_horizon)
+                    or (not prevalidated and not torch.isfinite(context).all())):
                 self.fallbacks += 1
                 return None
             if self.owner is None:
                 raise RuntimeError('TimesFM fixed forecast owner was not initialized by the routing worker')
             before = self.owner.replay_count
+            if rows < fixed_rows:
+                # Each history is independent. Repeating a valid row fills the
+                # unused graph lanes without changing the active rows' masks.
+                context = torch.cat((context, context[:1].expand(fixed_rows - rows, -1)))
             output = self.owner.run(context.contiguous(), prevalidated=True)
             self.graph_replays += self.owner.replay_count - before
             self.calls += 1
-            return output
+            return output if rows == fixed_rows else output[:rows].clone()
 
     @torch.inference_mode()
     def warm(self, runtime):

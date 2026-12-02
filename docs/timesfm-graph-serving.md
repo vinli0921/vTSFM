@@ -32,8 +32,22 @@ body without replay. Either geometry supports every quantile subset. Other
 shapes and ragged histories use eager execution. The B5/C512/H96 configuration
 also uses separate flip passes during fallback.
 
-Each single-GPU V1 worker uses one scheduling slot. Launch a separate
-configuration for cross-request fusion or forecast-block scheduling.
+Those two shapes use one scheduling slot. To keep whole-forecast fusion for
+finite 2,048-value histories and a 96-point horizon, use the dense four-row
+shape:
+
+```bash
+./scripts/serve.sh --adapter timesfm25 --timesfm-forecast-mode dense-graph \
+  --timesfm-forecast-shape 4 2048 96 --max-num-seqs 4 --forecast-batch-rows 16 --port 8001
+```
+
+vLLM groups ready requests as usual. A model call with one to four matching
+rows reuses the same graph. Smaller calls fill unused rows by repeating one
+history and discard the extra forecasts. The worker serves larger calls,
+ragged histories, and other contexts or horizons eagerly. The four-slot limit
+applies to the service configuration, and the original model admission policy
+still governs each request and fused call. Forecast-block scheduling uses a
+separate serving configuration.
 
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device

@@ -360,6 +360,7 @@ def test_timesfm_chiller_graph_selects_the_new_fixed_dense_geometry(monkeypatch)
 @pytest.mark.parametrize('mode,shape,reason', [
     (None, (5, 512, 96), 'requires --timesfm-forecast-mode'),
     ('paged-graph', (5, 512, 96), 'requires dense mode'),
+    ('paged-graph', (4, 2048, 96), 'requires dense mode'),
     ('dense-graph', (5, 512, 97), 'Supported TimesFM forecast shapes'),
 ])
 def test_timesfm_chiller_graph_rejects_other_modes_or_geometry(mode, shape, reason):
@@ -367,3 +368,55 @@ def test_timesfm_chiller_graph_rejects_other_modes_or_geometry(mode, shape, reas
 
     with pytest.raises(ValueError, match=reason):
         build_vllm_command(adapter='timesfm25', timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
+
+
+@pytest.mark.parametrize('mode', ['dense-graph', 'dense-eager'])
+def test_timesfm_w3_graph_preserves_four_slot_whole_forecast_batching(mode):
+    from vtsfm.cli import build_vllm_command
+
+    options = dict(adapter='timesfm25', timesfm_forecast_mode=mode,
+                   timesfm_forecast_shape=(4, 2048, 96), forecast_batch_rows=16)
+    command, environment = build_vllm_command(max_num_seqs=4, **options)
+    assert environment['VTSFM_TIMESFM_FORECAST_SHAPE'] == '4,2048,96'
+    assert environment['VTSFM_FORECAST_BATCH_ROWS'] == '16'
+    assert command[command.index('--max-num-seqs') + 1] == '4'
+    assert '--no-async-scheduling' in command
+    with pytest.raises(ValueError, match='at most four'):
+        build_vllm_command(max_num_seqs=5, **options)
+
+
+def test_timesfm_w3_graph_accepts_univariate_requests_with_four_execution_rows(tmp_path):
+    from vtsfm.cli import build_vllm_command
+
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 1, 'max_execution_rows': 4}))
+    _, environment = build_vllm_command(
+        adapter='timesfm25', timesfm_forecast_mode='dense-graph', timesfm_forecast_shape=(4, 2048, 96),
+        max_num_seqs=4, forecast_batch_rows=16, forecast_limits=str(limits))
+    assert json.loads(environment['VTSFM_FORECAST_LIMITS'])['max_request_rows'] == 1
+
+
+@pytest.mark.parametrize('overrides,reason', [
+    ({'max_context': 1024}, 'context 2048 exceeds limit 1024'),
+    ({'max_execution_rows': 3}, 'execution capacity for 4 rows'),
+    ({'max_execution_work': 24576}, 'execution capacity for 4 rows'),
+])
+def test_timesfm_w3_graph_requires_capacity_for_the_full_capture(tmp_path, overrides, reason):
+    from vtsfm.cli import build_vllm_command
+
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 1, **overrides}))
+    with pytest.raises(ValueError, match=reason):
+        build_vllm_command(
+            adapter='timesfm25', timesfm_forecast_mode='dense-graph', timesfm_forecast_shape=(4, 2048, 96),
+            max_num_seqs=4, forecast_batch_rows=16, forecast_limits=str(limits))
+
+
+def test_timesfm_chiller_graph_requires_the_fixed_request_row_count(tmp_path):
+    from vtsfm.cli import build_vllm_command
+
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 4}))
+    with pytest.raises(ValueError, match='request rows 5 exceeds limit 4'):
+        build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-graph',
+                           timesfm_forecast_shape=(5, 512, 96), forecast_limits=str(limits))
