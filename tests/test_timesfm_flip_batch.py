@@ -1,5 +1,7 @@
 """One stacked normal+flipped decode matches the original two-call flip invariance."""
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip('torch')
@@ -89,12 +91,17 @@ def test_whole_forecast_decodes_both_flips_in_one_call(runtime, monkeypatch, len
 
 
 @pytest.mark.parametrize('lengths,horizon,offset', CASES)
-def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, lengths, horizon, offset):
+@pytest.mark.parametrize('source', ['runtime-layout', 'graph-fallback'])
+def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, lengths, horizon, offset, source):
     values = context(lengths, offset)
     original = values.clone()
     with torch.inference_mode():
         expected = two_call_forecast(runtime.model, values, horizon)
-    runtime.flip_layout = 'split'
+    if source == 'graph-fallback':
+        runtime.flip_layout = 'packed'
+        runtime.fixed_forecast = SimpleNamespace(try_forecast=lambda *_: None, split_flips=True)
+    else:
+        runtime.flip_layout = 'split'
     decode, calls = runtime.model.decode, []
 
     def counted(horizon, inputs, masks):
