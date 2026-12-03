@@ -17,6 +17,13 @@ FORECAST_SETTINGS = ForecastSettings(
 DECODE_BLOCK_SIZE = 768
 PATCH_SIZE = 32  # From config.json at MODEL_REVISION; GPU tests check the loaded model.
 COMPILE_SCOPE_ENV = 'VTSFM_TOTO_COMPILE_SCOPE'
+UNIT_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
+
+
+def unit_scaling_mode(environment):
+    """Resolve the inference shim setting, including the historical fallback."""
+    mode = environment.get(UNIT_SCALING_ENV, 'stride-aware')
+    return mode if mode in ('0', '1', 'native-layout', 'stride-aware') else '1'
 
 
 def compile_scope(environment, execution, precision):
