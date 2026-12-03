@@ -222,6 +222,15 @@ def test_limits_are_visible_in_a_cpu_safe_dry_run():
     assert limits['max_scheduled_requests'] == 4 and limits['max_context'] == 8192
 
 
+def test_continuous_dry_run_records_prefill_grouping(monkeypatch):
+    monkeypatch.setenv('VTSFM_PREFILL_GROUP_STEPS', '1')
+    command = [sys.executable, '-m', 'vtsfm.cli', 'serve', '--adapter', 'timesfm25', '--dry-run']
+    whole = subprocess.run(command, check=True, capture_output=True, text=True)
+    blocks = subprocess.run(command + ['--continuous-batching'], check=True, capture_output=True, text=True)
+    assert 'VTSFM_PREFILL_GROUP_STEPS' not in json.loads(whole.stdout)['environment']
+    assert json.loads(blocks.stdout)['environment']['VTSFM_PREFILL_GROUP_STEPS'] == '1'
+
+
 def test_continuous_mode_selects_its_pinned_bridge_and_bounded_queue(monkeypatch):
     from vtsfm.cli import build_vllm_command
 
