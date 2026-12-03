@@ -10,6 +10,17 @@ TINY = dict(patch_size=16, d_model=32, num_heads=2, num_layers=2, layer_group_si
             num_variate_layers_per_group=1, variate_layer_first=False, residual_attn_ratio=1.0)
 
 
+@pytest.mark.parametrize(('override', 'expected'), [
+    (None, 'stride-aware'), ('0', '0'), ('1', '1'), ('native-layout', 'native-layout'),
+    ('stride-aware', 'stride-aware'), ('unknown', '1'),
+])
+def test_unit_scaling_mode_default_and_overrides(override, expected):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV, unit_scaling_mode
+
+    environment = {} if override is None else {UNIT_SCALING_ENV: override}
+    assert unit_scaling_mode(environment) == expected
+
+
 @pytest.fixture
 def toto(monkeypatch):
     torch = pytest.importorskip('torch')
@@ -63,6 +74,7 @@ def test_installs_both_pinned_libraries(toto):
     from vtsfm.adapters.toto2 import fast_scaling
 
     assert toto.fast_unit_scaling
+    assert toto.unit_scaling_mode == 'stride-aware'
     assert set(fast_scaling.install()) == {'dd_unit_scaling.scale', 'unit_scaling.scale'}
     assert dd_unit_scaling.scale._ScaledGrad is fast_scaling._InferenceScaledGrad
     assert unit_scaling.scale._scale.__wrapped__ is fast_scaling._installed['unit_scaling.scale'][1]

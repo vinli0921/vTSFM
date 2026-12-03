@@ -24,6 +24,20 @@ produce an error before execution.
 Torch's matmul setting is process-global, so use separate workers for different
 modes. CLI discovery, help and dry-runs stay CPU-safe.
 
+## Toto inference unit scaling
+
+Toto defaults to `stride-aware` unit scaling. It skips multiplication only
+for contiguous inputs with a Python scalar scale of `1.0`. It uses the pinned
+upstream multiplication for strided inputs and keeps tensor-valued scales on
+the device. The setting applies independently of the selected precision.
+
+Set `VTSFM_TOTO_FAST_UNIT_SCALING=0` for the upstream autograd wrappers or `=1`
+for the legacy inference shim. The legacy shim skips identity multiplication
+on strided inputs too, which can change a subsequent kernel's rounding. The
+A100 eager FP32 study reproduced this on the Chiller 6 condenser-flow signal
+and found bitwise parity with stride-aware scaling across all five tested
+signals and the integration suite. [Toto A100 study](baselines/2026-11-25-toto-native-layout/README.md)
+
 ## Native BF16
 
 Each adapter selects its existing input/output projections, normalization and

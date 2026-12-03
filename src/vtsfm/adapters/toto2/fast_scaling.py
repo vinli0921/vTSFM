@@ -19,13 +19,13 @@ One patch point per library covers every importer of ``scale_fwd`` /
 Each library is patched only when its ``scale`` module source matches the
 digest recorded here; otherwise it stays native and a warning names it.
 
-Numerics: a scale of exactly 1.0 returns the input tensor itself rather than
-``1.0 * x``. Values are identical, but the result keeps the input's strides
-where the multiply could have produced a contiguous copy, so a later kernel may
-round differently. A native-layout evaluation retains the literal forward
-multiplication while bypassing autograd bookkeeping. The stride-aware option
-keeps the shortcut for contiguous inputs and Python scalar identity scales.
-Neither of these policies reads a tensor scale in a Python condition.
+Toto's default ``stride-aware`` shim skips the multiply only for contiguous inputs
+with a Python scalar scale of 1.0. Other inputs use the upstream multiplication,
+which can materialize a different layout from a strided input. A later kernel
+can round differently if that layout changes. ``native-layout`` keeps every
+forward multiplication while bypassing autograd bookkeeping. Both modes keep
+tensor scales on device. Set ``VTSFM_TOTO_FAST_UNIT_SCALING=0`` for the upstream
+autograd wrappers or ``=1`` for the legacy identity shortcut on any layout.
 """
 
 import contextlib

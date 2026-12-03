@@ -138,8 +138,10 @@ lists using the server's own FP32 cast.
 TimesFM keeps histories and forecast tensors on the model device and uses the
 pinned upstream decoder. It preserves the reference normalization, continuous
 quantile head, flip invariance, positivity, and crossing correction.
-Toto uses the documented 768-point block decoding setting. Moirai keeps
-histories and forecasts on the model device and calls the pinned upstream
+Toto uses 768-point block decoding and defaults to stride-aware unit scaling.
+Set `VTSFM_TOTO_FAST_UNIT_SCALING=0` for upstream scaling or `=1` for the legacy
+inference shim. See [Toto inference unit scaling](docs/precision.md#toto-inference-unit-scaling).
+Moirai keeps histories and forecasts on the model device and calls the pinned upstream
 `Moirai2Forecast.forward`, including its recursive quantile forecast. Shorter
 histories in a request are masked as padding, so each forecasts as it would alone.
 

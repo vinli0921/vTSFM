@@ -12,7 +12,9 @@ from vtsfm.precision import configure_precision
 from vtsfm.compilation import compile_core, compile_method, execution_mode
 
 from . import fast_scaling
-from .spec import DECODE_BLOCK_SIZE, FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TOTO2, compile_scope
+from .spec import (
+    DECODE_BLOCK_SIZE, FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TOTO2, compile_scope, unit_scaling_mode,
+)
 
 
 class TotoRuntime:
@@ -36,7 +38,7 @@ class TotoRuntime:
             prepare_native_rotary_tables(self.model, RotaryProjection)
         # Inference-only unit-scaling shims (#74); set
         # VTSFM_TOTO_FAST_UNIT_SCALING=0 to keep the upstream autograd wrappers.
-        self.unit_scaling_mode = os.environ.get('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
+        self.unit_scaling_mode = unit_scaling_mode(os.environ)
         self.fast_unit_scaling = self.unit_scaling_mode != '0'
         if self.fast_unit_scaling:
             fast_scaling.install()

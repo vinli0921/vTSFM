@@ -27,8 +27,9 @@ when the input is a non-dense view. Keeping this operation removed the tested
 eager discrepancy. It also avoids reading CUDA tensor scales in a Python
 condition. The `native-layout` policy retains this arithmetic while bypassing
 `torch.autograd.Function.apply` bookkeeping. The `stride-aware` policy also retains the scalar identity shortcut for
-contiguous tensors. Both policies are opt-in. The default uses the legacy
-shim, and `VTSFM_TOTO_FAST_UNIT_SCALING=0` uses upstream wrappers.
+contiguous tensors. At the tested revision, both policies were opt-in and the
+default used the legacy shim. The study selected upstream wrappers with
+`VTSFM_TOTO_FAST_UNIT_SCALING=0`.
 
 The direct measurements are diagnostic medians from ten synchronized calls
 after warmup. They measure one isolated numerical invocation and exclude HTTP,
@@ -89,7 +90,7 @@ device residency. The tracked serving revision was `3ca81ca`. Its untracked
 NVML ownership checks found no foreign GPU processes, and each worker shut
 down cleanly.
 
-Set the experimental policy before starting eager FP32 serving.
+Set the policy explicitly to reproduce the stride-aware eager FP32 arm.
 
 ```bash
 VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware ./scripts/serve.sh --adapter toto2 --forecast-precision fp32
