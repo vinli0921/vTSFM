@@ -96,6 +96,29 @@ Set the policy explicitly to reproduce the stride-aware eager FP32 arm.
 VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware ./scripts/serve.sh --adapter toto2 --forecast-precision fp32
 ```
 
+## December 2 qualification of the serving default
+
+With `VTSFM_TOTO_FAST_UNIT_SCALING` unset, `d5342d7` selected stride-aware
+scaling. Six eager FP32 HTTP integration cases and five AssetOpsBench
+accuracy cases matched native bit for bit across 30,186 values, including
+all 4,320 values on Chiller 6 condenser flow. The check used the existing
+`atol=rtol=1e-4` gate.
+
+The matched A100 HTTP comparison used one client, a B1/C2048/H96 MetroPT
+request, eager FP32, and identical payloads. The two pairs ran legacy then
+default, followed by default then legacy. Each arm pooled 200 successful
+timed requests. Native-output checks ran before timing.
+
+| Scaling mode | Requests/s | p95 | Sampled peak GPU residency |
+| --- | ---: | ---: | ---: |
+| Legacy `1` | 12.81 | 80.10 ms | 2,414.56 MiB |
+| Default stride-aware | 13.44 | 75.78 ms | 2,414.56 MiB |
+
+The eager B4/C2048/H96 BF16 HTTP check with the default setting matched all
+3,456 independent native BF16 values exactly under the same tolerance.
+The GPU ownership checks verified that each stage released its processes.
+Team evidence is stored at `hpml:~/vtsfm-toto-default114.1XyIyX`.
+
 ## Reproduce the precision ablation
 
 Use the original five-signal cases and native oracle, both produced by

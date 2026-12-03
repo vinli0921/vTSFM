@@ -114,8 +114,10 @@ requests/s, allocator peaks and sampled device residency separately.
 .venv-toto2/bin/python -m benchmarks.toto_compile --arm eager --data-dir data --output results/toto72/1-eager
 .venv-toto2/bin/python -m benchmarks.toto_compile --arm core --data-dir data --output results/toto72/1-core
 .venv-toto2/bin/python -m benchmarks.toto_compile --arm whole --data-dir data --output results/toto72/1-whole
-VTSFM_TOTO_COMPILE_SCOPE=whole ./scripts/test-models.sh --adapter toto2 --profile integration --forecast-execution compile --forecast-precision fp32
-VTSFM_TOTO_COMPILE_SCOPE=whole ./scripts/test-models.sh --adapter toto2 --profile accuracy --forecast-execution compile --forecast-precision fp32
+VTSFM_TOTO_FAST_UNIT_SCALING=1 VTSFM_TOTO_COMPILE_SCOPE=whole \
+  ./scripts/test-models.sh --adapter toto2 --profile integration --forecast-execution compile --forecast-precision fp32
+VTSFM_TOTO_FAST_UNIT_SCALING=1 VTSFM_TOTO_COMPILE_SCOPE=whole \
+  ./scripts/test-models.sh --adapter toto2 --profile accuracy --forecast-execution compile --forecast-precision fp32
 ```
 
 The `benchmarks.toto_compile` commands above default to the legacy

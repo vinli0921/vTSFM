@@ -247,11 +247,13 @@ one asset per signal and are correlated; treat the table as evidence about
 these signals, not a model ranking.
 
 An accuracy run scores every usable case before exiting with a nonzero status
-for any parity failure. The table marks affected signals. On the reference A100,
-Toto and Moirai fail the `rtol=atol=1e-4` gate only on condenser water flow.
-Forecasts near zero in a series reaching about 10,000 differ from native by a
-few FP32 rounding steps. See the
-[November 14 baseline](baselines/2026-11-14-assetops-signal-accuracy/README.md).
+for any parity failure. The table marks affected signals. In the
+[November 14 baseline](baselines/2026-11-14-assetops-signal-accuracy/README.md),
+Toto with its legacy scaling shim and Moirai exceeded the `rtol=atol=1e-4`
+gate on condenser water flow. Forecasts near zero in a series reaching about
+10,000 differed from native by a few FP32 rounding steps. Toto's
+[stride-aware default](precision.md#toto-inference-unit-scaling) passed the
+five-signal eager FP32 check on the A100.
 
 ## Performance profile
 
