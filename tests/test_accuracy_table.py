@@ -343,3 +343,77 @@ def test_window_origins_come_from_recorded_provenance(tmp_path):
     signal = {"provenance": {"origins": [512, 608]}}
     assert _origin(signal, 1, "s/x/origin-608") == 608
     assert _origin(None, None, "T1") is None
+
+
+def _write_cases(root, adapter, cases):
+    """Write one adapter's accuracy.json from ``{case name: (native, naive, history)}``."""
+    folder = root / adapter
+    folder.mkdir(parents=True)
+    (folder / "run.json").write_text(json.dumps({"precision": "float32"}))
+    (folder / "accuracy.json").write_text(json.dumps({"cases": [
+        {"case": name, "native": {"per_series": native}, "vtsfm": {"per_series": native},
+         "seasonal_naive": {"per_series": naive}, "mean_history": {"per_series": history}}
+        for name, (native, naive, history) in cases.items()]}))
+
+
+def test_zero_to_zero_draws_count_as_ties_in_ratio_intervals(tmp_path):
+    """Follow-up 1: three models tie at zero on five windows and differ only on the sixth.
+
+    About a third of draws miss the sixth window and tie every model at zero. Those
+    draws are ratio 1, as in the point estimate, so no model is separated.
+    """
+    items = _items(6)
+    naive = [_window(item, 9.0, 1.0) for item in items]
+    history = [_window(item, 9.0, 1.0) for item in items]
+    for adapter, last in {"timesfm25": 1.0, "toto2": 2.0, "moirai2": 3.0}.items():
+        native = [_window(item, last if index == 5 else 0.0, 1.0) for index, item in enumerate(items)]
+        _write_scored_run(tmp_path / "run", adapter, native, naive, history)
+    by_name = {row["competitor"]: row for row in compare(collect_windows([tmp_path / "run"]), resamples=400)}
+    assert by_name["timesfm25"]["lowest"] == "timesfm25"
+    for name, ratio in (("toto2", 2.0), ("moirai2", 3.0)):
+        assert by_name[name]["ratio_to_lowest"] == ratio
+        assert by_name[name]["ratio_to_lowest_low"] == 1.0 and by_name[name]["ratio_to_lowest_high"] == ratio
+        assert by_name[name]["claim"] == "not distinguishable from lowest"
+    assert by_name["timesfm25"]["claim"] == "lowest; not distinguishable from toto2, moirai2"
+
+
+def test_windows_pair_across_runs_that_split_cases_differently(tmp_path):
+    """Follow-up 2: one case of 11 windows pairs with the same windows split 8 + 3."""
+    items = _items(11, "metropt/motor_current")
+    scored = lambda chosen, mae: ([_window(item, mae, 1.0) for item in chosen],  # noqa: E731
+                                  [_window(item, 3.0, 1.0) for item in chosen],
+                                  [_window(item, 4.0, 1.0) for item in chosen])
+    base = "signal-metropt-motor_current-c512-h96"
+    _write_cases(tmp_path / "run", "timesfm25", {base: scored(items, 1.0)})
+    _write_cases(tmp_path / "run", "moirai2", {f"{base}-part-1": scored(items[:8], 2.0),
+                                               f"{base}-part-2": scored(items[8:], 2.0)})
+    windows = collect_windows([tmp_path / "run"])
+    assert {(window["context"], window["horizon"]) for window in windows} == {(512, 96)}
+    rows = compare(windows, resamples=20)
+    assert {row["competitor"] for row in rows} == {"timesfm25", "moirai2", "seasonal_naive", "mean_history"}
+    assert {row["windows"] for row in rows} == {11}
+
+
+def test_on_state_subset_needs_confirmed_on_state_windows(tmp_path):
+    """Follow-up 3: windows of unknown state (no cases.json entry) are not on-state."""
+    def run(root, on_state_windows):
+        off, unknown = ["s/x/origin-4"], _items(5)
+        on = [f"s/x/origin-{100 + index}" for index in range(on_state_windows)]
+        recorded = {"signal-x-part-1": (off + on, [[0., 0.]] + [[2., 3.]] * len(on))}
+        scored = lambda chosen: ([_window(item, 1.0, 2.0) for item in chosen],  # noqa: E731
+                                 [_window(item, 3.0, 2.0) for item in chosen],
+                                 [_window(item, 4.0, 2.0) for item in chosen])
+        _write_cases(root, "toto2", {"signal-x-part-1": scored(off + on), "signal-x-part-2": scored(unknown)})
+        (root / "toto2/cases.json").write_text(json.dumps({"cases": [
+            _source_case(name, chosen, [[1., 3., 1., 3.]] * len(chosen), targets)
+            for name, (chosen, targets) in recorded.items()]}))
+        windows = collect_windows([root])
+        assert sorted(str(window["off_state"]) for window in windows).count("None") == 5
+        return compare(windows, resamples=20)
+
+    # One off-state and five unknown windows: no on-state subset, nothing to claim on it.
+    assert {row["subset"] for row in run(tmp_path / "none", 0)} == {"all"}
+    # Adding one confirmed on-state window reports just that window.
+    subset = [row for row in run(tmp_path / "one", 1) if row["subset"] == "excluding_off_state"]
+    assert subset and {row["windows"] for row in subset} == {1}
+    assert {row["claim"] for row in subset} == {"no claim: fewer than 5 scored windows"}

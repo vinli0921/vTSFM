@@ -26,9 +26,11 @@ windows with replacement and scores every competitor on the same draw. Windows
 from one asset are correlated, so the intervals are approximate.
 
 Flags. A window is ``off_state`` when at least half of its observed future
-labels are exactly zero (an asset that is switched off); aggregates are also
-reported without those windows. Signals in ``UNFORECASTABLE`` are scored and
-shown but never named in ranking claims. Flags need each run's ``cases.json``.
+labels are exactly zero (an asset that is switched off); the comparison is also
+reported on confirmed on-state windows only (a window without ``cases.json``
+has an unknown state and is left out of that subset). Signals in
+``UNFORECASTABLE`` are scored and shown but never named in ranking claims.
+Flags need each run's ``cases.json``.
 
 "Filled history" is the mean share of history slots that were causally
 forward-filled, read from ``cases.json`` provenance. By default the seasonal
@@ -114,6 +116,27 @@ def _origin(source, row, item_id: str):
     return int(match.group(1)) if match else None
 
 
+def _shape(source, row, case_name: str):
+    """The window's (context, horizon): from the scored case, else ``-c<N>-h<N>`` in its name."""
+    if source is not None and row is not None:
+        return len(source["data"]["inputs"][row]["target"]), source["data"]["parameters"]["prediction_length"]
+    match = re.search(r"-c(\d+)-h(\d+)(?:-|$)", case_name)
+    return (int(match.group(1)), int(match.group(2))) if match else (None, None)
+
+
+def _pairing_key(window):
+    """Identify a forecast window independently of how its rows were batched into cases.
+
+    Signal cases split into ``-part-<n>`` by request size, so case names differ
+    between runs with different batch sizes; the series, origin, context and
+    horizon do not. A ``fev`` series recurs at several cutoffs under one item ID,
+    which the origin separates; without a known origin the case name must.
+    """
+    origin = window["origin"]
+    return (window["item_id"], origin if origin is not None else window["case"],
+            window.get("context"), window.get("horizon"))
+
+
 def _mean(values):
     values = [value for value in values if value is not None]
     return sum(values) / len(values) if values else None
@@ -196,9 +219,11 @@ def collect_windows(run_dirs, scale="all") -> list[dict]:
                             mean = _rescale(mean, recorded)
                     signal = _signal(case["case"], native["item_id"])
                     zero_share = _future_zero_share(source, row)
+                    context, horizon = _shape(source, row, case["case"])
                     windows.append({
                         "model": folder.name, "dtype": dtype, "signal": signal, "case": case["case"],
-                        "item_id": native["item_id"], "origin": _origin(source, row, native["item_id"]), "scale": scale,
+                        "item_id": native["item_id"], "origin": _origin(source, row, native["item_id"]),
+                        "context": context, "horizon": horizon, "scale": scale,
                         "seasonal_scale": native.get("seasonal_scale"), "scale_status": native.get("scale_status"),
                         "observed_targets": native.get("observed_targets"), "future_zero_share": zero_share,
                         "off_state": None if zero_share is None else zero_share >= OFF_STATE_ZERO_SHARE,
@@ -319,14 +344,16 @@ def compare(windows, *, resamples=RESAMPLES, seed=SEED) -> list[dict]:
 
     Competitors are every model with native scores for the signal, plus the
     seasonal-naive and mean-of-history baselines (computed from identical cases,
-    taken from the first model). Only windows every competitor scored are used.
-    Results are reported for all windows and, when any window is off-state,
-    without off-state windows. Unforecastable signals get no ranking claim.
+    taken from the first model). Only windows every competitor scored are used,
+    paired by series, origin, context and horizon rather than case name, so runs
+    that split the same windows into different ``-part-<n>`` cases still pair.
+    Results are reported for all windows and, when some windows are off-state or
+    of unknown state, for the confirmed on-state windows alone (subset
+    ``excluding_off_state``). Unforecastable signals get no ranking claim.
     """
     groups = {}
     for window in windows:
-        # A series can recur across cases (fev cutoffs), so the case is part of the pairing key.
-        key = (window["case"], window["item_id"])
+        key = _pairing_key(window)
         models = groups.setdefault((window["dtype"], window["signal"]), {}).setdefault(window["model"], {})
         if key in models:
             raise ValueError(f"Duplicate window {key} for {window['model']} {window['dtype']}")
@@ -341,9 +368,11 @@ def compare(windows, *, resamples=RESAMPLES, seed=SEED) -> list[dict]:
                  and all(by_model[model][item]["native"]["MAE"] is not None for model in models)
                  and first[item]["seasonal_naive"]["MAE"] is not None
                  and first[item]["mean_history"] is not None and first[item]["mean_history"]["MAE"] is not None]
-        items.sort(key=lambda item: (first[item]["origin"] is None, first[item]["origin"] or 0, item))
+        # repr: a key may hold an integer origin or, when that is unknown, the case name.
+        items.sort(key=lambda item: (first[item]["origin"] is None, first[item]["origin"] or 0, repr(item)))
         subsets = [("all", items)]
-        on_state = [item for item in items if first[item]["off_state"] is not True]
+        # Only confirmed on-state windows: an unknown state (no cases.json) is not evidence of on-state.
+        on_state = [item for item in items if first[item]["off_state"] is False]
         if on_state and len(on_state) < len(items):
             subsets.append(("excluding_off_state", on_state))
         for subset, chosen in subsets:
@@ -384,10 +413,14 @@ def compare(windows, *, resamples=RESAMPLES, seed=SEED) -> list[dict]:
                     for name in winners:
                         lowest_counts[name] += 1 / len(winners)
                     decided += 1
-                if lowest is not None and draw_ratio[lowest]:
+                if lowest is not None and draw_ratio[lowest] is not None:
+                    # Same rule as the point estimate: a zero-to-zero draw is a tie (ratio 1).
+                    # A positive error over a zero lowest has no finite ratio and is left
+                    # out; such draws only favour the lowest, so omitting them is conservative.
                     for name in names:
-                        if draw_ratio[name] is not None:
-                            ratio_samples[name].append(draw_ratio[name] / draw_ratio[lowest])
+                        relative = _ratio_to_lowest(draw_ratio[name], draw_ratio[lowest])
+                        if relative is not None:
+                            ratio_samples[name].append(relative)
 
             def interval(values):
                 return (_percentile(values, 0.025), _percentile(values, 0.975)) if values else (None, None)
@@ -517,7 +550,8 @@ def markdown(table, comparison=None, *, resamples=RESAMPLES, seed=SEED) -> str:
                       f"resamples of windows, seed {seed}). Windows are resampled independently, but their "
                       "histories overlap heavily, so the intervals are approximate and probably too narrow. "
                       "Off-state is defined from the future labels, so the subset excluding it is a post hoc "
-                      "diagnostic. Rank 1 is the lowest median MAE within a window.", "",
+                      "diagnostic; it keeps only windows confirmed on-state. Rank 1 is the lowest median MAE "
+                      "within a window.", "",
                   "| Signal | dtype | Subset | Windows | Competitor | Ratio of means | Geo-mean | Mean rank | "
                   "P(lowest) | ÷ lowest | Claim |",
                   "| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |"]
