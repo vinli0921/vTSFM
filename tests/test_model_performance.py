@@ -15,6 +15,19 @@ from model_serving_support import record_check, save_json
 pytestmark = pytest.mark.gpu
 
 
+def _parity(body, case, expected):
+    """Strict by default. VTSFM_PERF_PARITY=record keeps timing a reduced-precision arm whose
+    forecasts miss the FP32 tolerance and records the miss (status failed, true max error)."""
+    try:
+        return compare_response(body, case, expected)
+    except AssertionError as error:
+        if os.environ.get('VTSFM_PERF_PARITY') != 'record':
+            raise
+        result = compare_response(body, case, expected, rtol=1e9, atol=1e9)
+        result.update(status='failed', error=str(error)[:400], rtol=1e-4, atol=1e-4)
+        return result
+
+
 def test_matched_http_performance(model_run):
     run = model_run
     requests = int(os.environ.get('VTSFM_PERF_REQUESTS', '100'))
@@ -58,7 +71,7 @@ def test_matched_http_performance(model_run):
                             raise
                         finally:
                             pool.shutdown(wait=True, cancel_futures=True)
-                        parity = [compare_response(body, case, entry['expected']) for body in bodies]
+                        parity = [_parity(body, case, entry['expected']) for body in bodies]
                         assert len({body['request_id'] for body in bodies}) == clients
                         # Payload fields go into the first points/ write, so even an
                         # interrupted point records which payload it timed.
