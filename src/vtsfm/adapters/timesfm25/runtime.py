@@ -1,6 +1,7 @@
 """Tensor-only forecasting around the pinned TimesFM 2.5 decoder."""
 
 import os
+from contextvars import ContextVar
 
 import torch
 import timesfm
@@ -31,15 +32,17 @@ class TimesFMRuntime:
             if scope != 'core':
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
         self.compile_scope = 'eager' if scope == 'core' and execution == 'eager' else scope
-        self.flip_layout = flip_layout(os.environ, os.environ.get(PRECISION_ENV),
+        self.flip_layout = flip_layout(os.environ, os.environ.get(PRECISION_ENV), execution=execution,
             independent_whole_forecast=(
                 FORECAST_MODE_ENV not in os.environ and os.environ.get(CONTINUOUS_ENV) != '1'
                 and os.environ.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
                 and scope not in ('positioned', 'positioned-eager')
             ))
         self.precision = configure_precision(
-            'timesfm25', 'fp32' if scope != 'core' or self.flip_layout == 'split' else None)
+            'timesfm25', 'fp32' if scope != 'core' or self.flip_layout != 'packed' else None)
         self.model = timesfm.TimesFM_2p5_200M_torch(torch_compile=False).model
+        if self.flip_layout == 'split-linear':
+            self._split_linear_rows = _install_split_linear(self.model)
         self.fixed_forecast = None
         self.positioned_forecast = None
         if self.compile_scope == 'core':
@@ -68,7 +71,7 @@ class TimesFMRuntime:
     @torch.inference_mode()
     def execute(self, batch: PreparedBatch) -> ExecutionResult:
         """Collate prepared independent rows with a common dense history length."""
-        if getattr(self, 'flip_layout', 'packed') == 'split' and len(batch.requests) > 1:
+        if getattr(self, 'flip_layout', 'packed') != 'packed' and len(batch.requests) > 1:
             raise ValueError('TimesFM split flips require one independent forecast request per model call')
         key = batch.plan.key
         if (key.adapter, key.model_id, key.model_revision) != ('timesfm25', MODEL_ID, MODEL_REVISION):
@@ -121,17 +124,18 @@ class TimesFMRuntime:
         std = values.std(dim=-1, keepdim=True)
         normalized = revin(values, mean, std, reverse=False)
 
-        if getattr(self, 'flip_layout', 'packed') == 'split':
-            # Use the same batch size as upstream for both x and -x. Packing
-            # the passes can change FP32 reductions in geometry-sensitive GEMMs.
-            forecast, spread = self._decode_quantiles(normalized, padding, horizon)
-            flipped_forecast, flipped_spread = self._decode_quantiles(-normalized, padding, horizon)
+        layout = getattr(self, 'flip_layout', 'packed')
+        if layout == 'split-linear':
+            use_split_linear = _supports_split_linear(context, observed, horizon)
+            token = self._split_linear_rows.set(context.shape[0] if use_split_linear else 0)
+            try:
+                forecast, flipped_forecast, spread, flipped_spread = self._decode_flips(
+                    normalized, padding, horizon, packed=use_split_linear)
+            finally:
+                self._split_linear_rows.reset(token)
         else:
-            rows = normalized.shape[0]
-            both, both_spread = self._decode_quantiles(
-                torch.cat((normalized, -normalized)), padding.repeat(2, 1), horizon)
-            forecast, flipped_forecast = both[:rows], both[rows:]
-            spread, flipped_spread = both_spread[:rows], both_spread[rows:]
+            forecast, flipped_forecast, spread, flipped_spread = self._decode_flips(
+                normalized, padding, horizon, packed=layout == 'packed')
         forecast = (forecast - flipped_forecast.flip(-1)) / 2
         spread = (spread - flipped_spread.flip(-1)) / 2
 
@@ -144,6 +148,49 @@ class TimesFMRuntime:
         upper = upper.cummax(dim=-1).values[..., 1:]
         quantiles = revin(torch.cat((lower, median, upper), dim=-1), mean, std, reverse=True)
         return torch.where(positive, quantiles.clamp_min(0), quantiles).transpose(1, 2)
+
+    def _decode_flips(self, normalized, padding, horizon, *, packed):
+        if not packed:
+            # Use the same batch size as upstream for both x and -x. Packing
+            # the passes can change FP32 reductions in geometry-sensitive GEMMs.
+            forecast, spread = self._decode_quantiles(normalized, padding, horizon)
+            flipped_forecast, flipped_spread = self._decode_quantiles(-normalized, padding, horizon)
+            return forecast, flipped_forecast, spread, flipped_spread
+
+        rows = normalized.shape[0]
+        both, both_spread = self._decode_quantiles(
+            torch.cat((normalized, -normalized)), padding.repeat(2, 1), horizon)
+        return both[:rows], both[rows:], both_spread[:rows], both_spread[rows:]
+
+
+def _supports_split_linear(context, observed, horizon):
+    # The measured A100 geometry uses one native prefill per sign and no AR.
+    return (context.shape == (5, 512) and horizon == 96 and context.is_cuda
+            and context.dtype == torch.float32 and torch.cuda.get_device_capability(context.device) == (8, 0)
+            and bool(observed.all()))
+
+
+def _install_split_linear(model):
+    """Keep each Linear's native per-sign GEMM geometry inside a packed decode."""
+    active_rows = ContextVar('timesfm_split_linear_rows', default=0)
+
+    def wrap(linear):
+        forward = linear.forward
+
+        def split_forward(inputs):
+            rows = active_rows.get()
+            if not rows:
+                return forward(inputs)
+            first = F.linear(inputs[:rows], linear.weight, linear.bias)
+            second = F.linear(inputs[rows:], linear.weight, linear.bias)
+            return torch.cat((first, second))
+
+        return split_forward
+
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.forward = wrap(module)
+    return active_rows
 
 
 def compile_model(model):

@@ -8,6 +8,7 @@ pytest.importorskip('timesfm')
 from test_timesfm_block_decode import tiny_model  # noqa: E402
 from timesfm.torch.util import revin  # noqa: E402
 from torch.nn import functional as F  # noqa: E402
+from vtsfm.adapters.timesfm25 import runtime as timesfm_runtime  # noqa: E402
 from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime  # noqa: E402
 from vtsfm.adapters.timesfm25.stepping import TimesFMStepper  # noqa: E402
 
@@ -109,6 +110,48 @@ def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, len
     assert torch.equal(calls[0][1], calls[1][1])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
+
+
+def test_split_linear_limits_projection_splitting_to_active_decode(runtime, monkeypatch):
+    runtime.flip_layout = 'split-linear'
+    original_keys = tuple(runtime.model.state_dict())
+    runtime._split_linear_rows = timesfm_runtime._install_split_linear(runtime.model)
+    assert tuple(runtime.model.state_dict()) == original_keys
+    first_linear = next(module for module in runtime.model.modules() if isinstance(module, torch.nn.Linear))
+    other_model = torch.nn.Sequential(torch.nn.Linear(3, 4))
+    timesfm_runtime._install_split_linear(other_model)
+
+    decode, linear = runtime.model.decode, F.linear
+    calls, projection_calls, other_calls = [], [], []
+
+    def record_linear(inputs, weight, bias):
+        if weight is first_linear.weight:
+            projection_calls.append(inputs.shape[0])
+        if weight is other_model[0].weight:
+            other_calls.append(inputs.shape[0])
+        return linear(inputs, weight, bias)
+
+    def record_decode(horizon, inputs, masks):
+        calls.append(inputs.shape[0])
+        other_model(torch.zeros(10, 3))
+        return decode(horizon, inputs, masks)
+
+    monkeypatch.setattr(F, 'linear', record_linear)
+    monkeypatch.setattr(runtime.model, 'decode', record_decode)
+    # Exercise routing and projection shapes on CPU without simulating CUDA.
+    monkeypatch.setattr(timesfm_runtime, '_supports_split_linear',
+                        lambda _context, observed, _horizon: bool(observed.all()))
+    runtime.forecast(context((64,) * 5), 96)
+    assert calls == [10]
+    assert projection_calls == [5, 5]
+    assert other_calls == [10]
+
+    calls.clear()
+    projection_calls.clear()
+    runtime.forecast(context((63, 64, 64, 64, 64)), 96)
+    assert calls == [5, 5]
+    assert projection_calls == [5, 5]
+    assert not runtime._split_linear_rows.get()
 
 
 @pytest.mark.parametrize('lengths,horizon,offset', CASES)
