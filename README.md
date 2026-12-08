@@ -1,375 +1,280 @@
-# vTSFM
+# HPML Final Project: vTSFM, a vLLM-Style Serving Engine for Time-Series Foundation Models
 
-vTSFM serves time-series foundation models through vLLM’s `POST /pooling`
-endpoint. TimesFM 2.5, Toto 2 313M, and Moirai 2.0 small share a numerical
-request format, device-resident forecasting, and optional cross-request batching
-on vLLM 0.33 V1. Chronos-2 remains the default CLI selection and has a separate
-vLLM 0.16 environment for reproducing the [original baseline](docs/baselines/2026-10-20/README.md).
+> **Course:** COMS 6998 High Performance Machine Learning, Columbia University
+> **Semester:** Fall 2026
+> **Instructor:** Dr. Kaoutar El Maghraoui
+> **Mentor:** Dhaval Patel (IBM)
 
-| Adapter | Serving behavior on `main` |
+---
+
+## Team Information
+
+- **Team ID:** 15
+- **Team Name:** vTSFM
+- **Members:**
+  - Vincent Li ([UNI], GitHub: [@vinli0921](https://github.com/vinli0921)): [main contribution]
+  - Tony [Last name] ([UNI], GitHub: [@TonyChen06](https://github.com/TonyChen06)): [main contribution]
+  - Taylor [Last name] ([UNI], GitHub: [@tlelievre26](https://github.com/tlelievre26)): [main contribution]
+  - [Full Name] ([UNI], GitHub: [@zcjhao](https://github.com/zcjhao)): [main contribution]
+
+### Contribution Statements
+
+*Each member writes their own statement (2 to 4 sentences).*
+
+- **Vincent Li:** [statement]
+- **Tony [Last name]:** [statement]
+- **Taylor [Last name]:** [statement]
+- **[Full Name] (@zcjhao):** [statement]
+
+## Submission Links
+
+| Item | Link |
 | --- | --- |
-| `timesfm25` | Batches the normal and sign-flipped decodes together. Supports opt-in [forecast-block continuous batching](docs/continuous-batching.md) and a separate [fixed-shape CUDA graph mode](docs/timesfm-graph-serving.md). |
-| `toto2` | Uses the upstream 768-point decode block and bypasses unit-scaling autograd wrappers during inference. [Toto optimization and A100 results](https://github.com/vinli0921/vTSFM/pull/94) |
-| `moirai2` | Reuses forecast wrappers for the two most recent context-width and horizon pairs on the same model and device. Each request supplies fresh inputs. [Moirai optimization and A100 results](https://github.com/vinli0921/vTSFM/pull/93) |
+| GitHub repository | https://github.com/vinli0921/vTSFM |
+| Experiment-tracking dashboard | [W&B project `vtsfm-a100-final`](https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final) |
+| Final report | [`deliverables/Team15_HPML_Final_Report.pdf`](deliverables/) |
+| Final presentation | [`deliverables/Team15_HPML_Final_Presentation.pptx`](deliverables/) |
 
-The [feature tracker](https://github.com/vinli0921/vTSFM/issues/87) and
-[experiment tracker](https://github.com/vinli0921/vTSFM/issues/101) link to active work and measurements.
+The report and presentation in `deliverables/` are the same files uploaded to CourseWorks.
 
-## Get started on a CPU
+---
 
-Clone the repository and set up the CPU environment.
+## 1. Problem Statement
+
+[Team to write, 2 to 4 sentences: workload and system (inference serving of time-series foundation models in vLLM), why it matters, and the bottleneck targeted.]
+
+---
+
+## 2. Model and Setup
+
+- **Models:** TimesFM 2.5 200M (`google/timesfm-2.5-200m-pytorch`), Toto 2 313M
+  (`Datadog/Toto-2.0-313m`), Moirai 2.0 small (`Salesforce/moirai-2.0-R-small`).
+  Chronos-2 (`amazon/chronos-2`) is kept as the historical baseline.
+- **Framework:** vLLM 0.33.0 (V1 runner), PyTorch 2.14.0 (CUDA 13.0), Transformers 5.20.2.
+  The Chronos-2 baseline uses vLLM 0.16.0 and PyTorch 2.9.1 (CUDA 12.8).
+- **Dataset:** [IBM AssetOpsBench](https://github.com/IBM/AssetOpsBench) sensor data
+  (Apache-2.0): Chiller 6 supply temperature and the MetroPT-3 compressor fixture
+  ([UCI, CC BY 4.0](https://doi.org/10.24432/C5VW3R)). See
+  [third-party notices](THIRD_PARTY_NOTICES.md).
+- **Changes from the upstream implementation:** model-specific adapters under
+  `src/vtsfm/adapters/` that keep each model's pinned upstream forecast semantics
+  (normalization, quantile heads, masks) while running them as vLLM plugins.
+  Optional paths include fixed-shape CUDA graphs (TimesFM, Toto), fused univariate
+  SDPA attention (Moirai), Toto fast unit scaling, and TimesFM forecast-block
+  continuous batching.
+- **Hardware:** 1x NVIDIA A100-SXM4-40GB (GCP, driver 595.91.07) for the final
+  results; 1x NVIDIA RTX A6000 (Columbia Insomnia cluster) for earlier profiling.
+
+---
+
+## 3. Baseline, Bottleneck and Optimizations
+
+- **Baseline:** each model's native upstream forecast served by a single-worker
+  FastAPI server behind the same HTTP request format, FP32, one upstream call at a time.
+- **Bottleneck:** [Team to write.] Profiler evidence (Nsight Systems, A100, batch 1):
+  GPU busy 16 to 27% of each request; about 11,000 kernel launches per TimesFM
+  forecast, 3,200 for Toto and 1,200 for Moirai; at batch 64 over HTTP, request
+  parsing takes about 80 to 87 ms per request.
+  ([Nsight report](docs/baselines/2026-11-10-nsight-host-overhead/README.md))
+
+| Hypothesis | Optimization | Predicted effect | Measured effect (A100) |
+| --- | --- | --- | --- |
+| [Team to write] | vLLM scheduling with cross-request fusion (4 slots) | [Team to write] | 3.6x (TimesFM), 3.5x (Toto), 2.8x (Moirai) vs 1 slot at 80 req/s |
+| [Team to write] | Full-forecast CUDA graph replay (TimesFM B2/C512/H1024) | [Team to write] | 4.6x (dense), 5.4x (paged) |
+| [Team to write] | Toto fast unit scaling | [Team to write] | 1.64x to 1.74x |
+| [Team to write] | Moirai fused univariate SDPA | [Team to write] | 1.26x median (up to 1.74x), up to 7.3 GB less peak memory, avoids OOM at B256/C7168 |
+| [Team to write] | Batched Toto anomaly calibration | [Team to write] | 286.1 s to 61.0 s (4.69x), identical anomalies |
+| [Team to write] | TimesFM continuous block batching | [Team to write] | 1.75x on bursty load, 0.83x on saturated load vs whole-forecast |
+| [Team to write] | `torch.compile` | [Team to write] | 0.78x to 0.97x at B1/C512 (slower) |
+
+---
+
+## 4. Results Summary
+
+All rows are A100, FP32 unless noted, from the W&B round of December 2, 2026.
+
+| Metric | Baseline | Optimized | Change | Source (run or file) |
+| --- | --- | --- | --- | --- |
+| Throughput, TimesFM, one client at B1 (W1) | FastAPI: [req/s] | vTSFM whole: [req/s] | 1.8x | [W&B report][wandb-report] |
+| Throughput, TimesFM, 80 offered req/s (W3) | FastAPI: [req/s] | vTSFM whole: [req/s] | 7.2x | [W&B report][wandb-report] |
+| Throughput, Toto, B1 / 80 req/s | FastAPI | vTSFM whole | 1.6x / 6.2x | [W&B report][wandb-report] |
+| Throughput, Moirai, B1 / 80 req/s | FastAPI | vTSFM whole | 0.96x / 3.1x | [W&B report][wandb-report] |
+| Highest rate meeting p99 ≤ 500 ms SLO | FastAPI: none (TimesFM, Toto), 20 req/s (Moirai) | vTSFM: 40 (TimesFM), 40 (Toto), 80 req/s (Moirai) | | [W&B report][wandb-report] |
+| Latency, TimesFM fixed-shape forecast | eager | CUDA graph replay | 4.6x (dense) / 5.4x (paged) | [W&B report][wandb-report] |
+| Toto anomaly calibration time | 286.1 s | 61.0 s | 4.69x | [W&B report][wandb-report] |
+| Peak GPU memory, Toto anomaly calibration | serial | batched | +434 MiB | [W&B report][wandb-report] |
+| Peak GPU memory, Moirai long context | upstream attention | univariate SDPA | up to 7.3 GB less | [W&B report][wandb-report] |
+| Forecast quality | native upstream forecast | vTSFM forecast | matches at `atol=rtol=1e-4` (see Section 8) | [cross-engine report](docs/baselines/2026-11-29-cross-engine/report.md) |
+
+[wandb-report]: https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final/reports/vTSFM-on-A100-optimization-results-main-e3cef7c--VmlldzoxODM5Nzg5OQ
+
+**Measurement method:** one backend resident on an idle GPU at a time; warmed
+FP32 inference with TF32 off; three rounds of 100 requests per point; seeded
+Poisson arrivals for offered-load runs; startup, warm-ups and numerical checks
+are excluded from timed samples. Throughput is completed requests over wall time.
+
+**Headline result (one sentence):** [Team to write.]
+
+---
+
+## 5. Repository Structure
+
+```
+.
+├── README.md
+├── LICENSE, NOTICE, THIRD_PARTY_NOTICES.md
+├── pyproject.toml          # pinned dependencies per adapter (extras)
+├── src/vtsfm/              # serving engine: vLLM plugin, batching, scheduling
+│   └── adapters/           # chronos2/, timesfm25/, toto2/, moirai2/
+├── scripts/                # setup.sh, doctor.sh, serve.sh, request.sh, smoke.sh, test-models.sh
+├── benchmarks/             # benchmark drivers, engines/ (cross-engine), nsight/ (profiling)
+├── examples/               # example /pooling requests per model
+├── tests/                  # CPU and GPU tests
+├── docs/                   # usage guide, design notes, baselines/ (dated measurement reports)
+└── ci/                     # CI helpers
+```
+
+---
+
+## 6. How to Reproduce
+
+The [usage guide](docs/usage.md) has the full serving and benchmarking details.
+
+### 6.1 Environment
 
 ```bash
 git clone https://github.com/vinli0921/vTSFM.git
 cd vTSFM
-./scripts/setup.sh --cpu
+./scripts/setup.sh --cpu                  # CPU-only: tests and dry runs
 ./scripts/doctor.sh --cpu
-.venv/bin/python -m pytest -m 'not gpu'
+./scripts/setup.sh --adapter timesfm25    # GPU env; also toto2, moirai2
 ```
 
-Setup creates a `.venv` inside this checkout. It uses an existing `uv` or
-bootstraps a versioned copy into `.tools/`; it does not change shell profiles.
-CPU mode supports tests, data preparation, and report generation. It does not
-install Torch/vLLM or run model inference. Python CLI help is available without
-loading CUDA:
+Dependency versions for the reported results are pinned in `pyproject.toml` (one extra per adapter) and installed by `setup.sh`.
+
+**Requirements:** Linux, Python 3.11 or 3.12, an NVIDIA GPU with a CUDA 13
+driver (the reference is an A100 40 GB). On Insomnia, follow
+[docs/insomnia.md](docs/insomnia.md).
+
+### 6.2 Data
 
 ```bash
-.venv/bin/python -m vtsfm.cli --help
-.venv/bin/python -m vtsfm.cli adapters
-.venv/bin/python -m vtsfm.cli serve --adapter chronos2 --dry-run
-.venv/bin/python -m benchmarks.run --help
+.venv/bin/python -m benchmarks.prepare_data --output data
 ```
 
-`adapters` prints JSON metadata without loading Torch, vLLM, or model packages.
+The data is not committed. The script downloads the pinned AssetOpsBench
+MetroPT fixture into `data/` and records checksums and imputed rows.
 
-Optional [Modal GPU checks](docs/gpu-testing.md) run CUDA contract tests on relevant
-same-repository pull requests and on demand.
-Set up the documented credit/spend limits and repository secrets before enabling
-the workflow. Full-model validation and benchmarks remain manual.
-
-## Serve on a GPU
-
-Use a Linux machine with an NVIDIA GPU and a compatible NVIDIA driver. The
-reference machine has an A100-SXM4-40GB and driver 595.91.07. TimesFM, Toto, and
-Moirai use CUDA 13.0 Torch binaries; the Chronos baseline uses CUDA 12.8. Setup
-does not install or change drivers. Model downloads need network access and disk
-space; keep weights outside Git. On Columbia's Insomnia cluster, whose drivers
-predate CUDA 13, follow [the Insomnia setup guide](docs/insomnia.md).
-
-For TimesFM, Toto, or Moirai, use the [adapter-specific setup below](#timesfm-25-toto-2-and-moirai-20).
-
-### Chronos-2 baseline
+### 6.3 Baseline and Optimized Runs
 
 ```bash
-./scripts/setup.sh
-./scripts/doctor.sh
-./scripts/serve.sh --adapter chronos2 --backend vtsfm --port 8001
-```
-
-From another terminal in this checkout:
-
-```bash
-./scripts/request.sh http://127.0.0.1:8001
-```
-
-The [example request](examples/request.json) contains clearly identified
-synthetic numerical smoke-test inputs. It is separate from benchmark sensor
-data. Serving uses `POST /pooling` and binds to loopback by default.
-
-Choose one backend per server process:
-
-```bash
-./scripts/serve.sh --backend chronos2 --port 8001
-./scripts/serve.sh --backend native --port 8001
-```
-
-`--backend upstream` selects the chosen adapter's upstream plugin; `chronos2`
-remains an equivalent name for the first adapter's comparator.
-
-Stop the previous server before starting another. `vtsfm` selects this project's
-adapter, `chronos2` selects the pinned community adapter, and `native` uses the
-official Chronos pipeline behind the same HTTP request/response boundary.
-`--adapter` selects the model family independently of `--backend`; it defaults to
-`chronos2`, so existing commands keep their behavior. The additional adapters
-use the smaller numerical contract described below.
-
-## TimesFM 2.5, Toto 2, and Moirai 2.0
-
-Each adapter has its own Linux GPU environment. Start a TimesFM server in one
-terminal, then send the example forecast request from a second terminal.
-
-```bash
-./scripts/setup.sh --adapter timesfm25
 ./scripts/serve.sh --adapter timesfm25 --backend vtsfm --port 8001
-```
-
-```bash
 curl --fail-with-body -H 'Content-Type: application/json' \
   --data-binary @examples/timesfm25.json http://127.0.0.1:8001/pooling
 ```
 
-Replace `timesfm25` with `toto2` or `moirai2` for the other adapters. These use
-`--backend vtsfm`; the serving CLI's `--backend native` and the older
-`benchmarks.run` comparator remain Chronos-specific. The manual performance
-profile below provides a native HTTP baseline for these three adapters.
-
-Inputs are finite univariate `target` arrays with optional `item_id`; separate
-inputs are independent series. Parameters are `prediction_length` (1–1024) and
-`quantile_levels` (unique increasing tenths from 0.1 through 0.9). Responses contain
-the requested quantiles and item IDs, without a synthetic `mean` field. Covariates,
-cross-learning, and multivariate targets are rejected. Context limits are 8192 for
-TimesFM/Toto and 7168 for Moirai, reserving room for the prediction horizon.
-
-Equal-length series can instead be sent in one optional compact field, which
-avoids building one Python float per observation while the request is parsed
-([#73](https://github.com/vinli0921/vTSFM/issues/73)). JSON lists remain the
-default; send either `inputs` or `inputs_b64`, not both:
-
-```python
-import base64
-import numpy as np
-
-targets = np.asarray([[1.0, 2.5, 3.0], [4.0, 5.0, 6.0]], dtype='<f4')  # [rows, width]
-data = {'inputs_b64': {'data': base64.b64encode(targets.tobytes()).decode('ascii'),
-                       'shape': list(targets.shape), 'item_ids': ['a', 'b']},  # item_ids optional
-        'parameters': {'prediction_length': 96}}
-```
-
-`data` holds little-endian FP32 values in row-major order. Values must be finite
-(there is no missing-value encoding, as with JSON lists), and the same context,
-admission and error rules apply. Ragged series stay on JSON lists. Responses are
-unchanged. `vtsfm.adapters.forecast.encode_inputs_b64` builds this object from
-lists using the server's own FP32 cast.
-
-TimesFM keeps histories and forecast tensors on the model device and uses the
-pinned upstream decoder. It preserves the reference normalization, continuous
-quantile head, flip invariance, positivity, and crossing correction.
-Moirai calls the pinned upstream `Moirai2Forecast.forward`, including its
-recursive quantile forecast. Padding masks mark the start of each history
-when a request contains series of different lengths.
-
-Moirai has an experimental, opt-in attention path for long contexts:
-`VTSFM_MOIRAI_ATTENTION=univariate ./scripts/serve.sh --adapter moirai2`. It runs
-the pinned encoder's attention through fused 4-D SDPA without the per-layer dense
-variate bias, which is exact for univariate rows (all that this adapter serves) and
-cuts long-context memory and latency. Multivariate input raises an error in this
-mode. The default `upstream` uses pinned uni2ts attention. Univariate attention
-requires eager FP32. See #24 for measurements and [compiled execution](docs/compiled-execution.md#moirai-attention-and-precision)
-for the startup settings.
-
-The shared IO also supports sequential offline `LLM.encode({'data': payload},
-pooling_task='plugin')` calls. See [request lifecycle](docs/request-lifecycle.md)
-for supported inputs, concurrent serving, cancellation, and the manual TimesFM
-lifecycle suite. Response metadata travels with each result; IO keeps no pending
-request map.
-
-Whole-forecast serving defaults to one scheduled request. To enable
-cross-request fusion, start the server with `--max-num-seqs 4 --forecast-batch-rows 8`.
-The worker groups compatible series within each adapter’s row and work limits.
-The default admission profiles allow up to four scheduled requests. TimesFM and
-Toto allow 16 series per request and per model call, and Moirai allows eight.
-Use `--forecast-limits FILE` to tighten these limits. The A100 capacity probes
-establish the tested envelopes. [Admission policies and A100 measurements](docs/numerical-admission.md)
-
-Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
-For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
-with four slots and 846 ms with sixteen. See the
-[numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
-The wider TimesFM profile is tracked in [PR #102](https://github.com/vinli0921/vTSFM/pull/102).
-
-TimesFM also supports experimental forecast-block continuous batching:
+The native-vs-vTSFM performance profile:
 
 ```bash
-./scripts/serve.sh --adapter timesfm25 --continuous-batching --port 8001
-```
-
-Requests can join and finish between 128-point forecast blocks. The default is
-four slots, bounded active numerical work, and 16 waiting/running requests per
-API process (overflow: HTTP 503). Final responses are unchanged. See
-[continuous batching](docs/continuous-batching.md) for adapter-owned caches, the
-pinned V1 scheduler/worker hooks, parity tests, memory measurements and offered-load
-benchmarks. The stepper packs prefill and decode KV and assembles all nine
-quantiles once at completion. On the archived A100 H1024 burst, it served
-10.56 requests/s versus 10.40 for whole-forecast batching. [Workload and six paired runs](docs/baselines/2026-11-20-timesfm-quantile-assembly/README.md)
-
-An isolated [native-attention/KV feasibility experiment](docs/timesfm-native-kv.md)
-reuses vLLM's block allocator and Triton backend for TimesFM. It is a manual
-in-process prototype, separate from the serving paths above.
-The [complete-forecast CUDA graph experiment](docs/timesfm-full-graph.md) compares
-fixed-shape dense/paged forecasts with matched eager and captured execution.
-The [TimesFM HTTP graph mode](docs/timesfm-graph-serving.md) exposes this experiment
-through `/pooling` on a single scheduled slot at batch 2, context 512 and horizon
-1024.
-
-Toto also supports an experimental fixed-shape CUDA graph in its vLLM worker.
-
-```bash
-./scripts/serve.sh --adapter toto2 --toto-forecast-graph 5 512 96 --port 8001
-```
-
-The three values are the series count, context width, and forecast horizon.
-The worker captures one FP32 graph at startup and uses eager execution for other
-shapes. The same `/pooling` schema accepts ragged histories if the widest
-history still matches the captured width. The graph uses stride-aware unit
-scaling with TF32 disabled. Its private CUDA memory stays resident until
-worker shutdown, including during eager fallback. The graph uses the default
-numerical admission ceiling and supports tighter request limits.
-
-Toto uses Python 3.12.12 and a pinned upstream revision. Moirai keeps its
-NumPy 1.26 dependencies and explicitly overrides its Torch
-upper bound and vLLM's OpenCV requirement in `scripts/moirai2-overrides.txt`.
-These overrides apply only to `.venv-moirai2`; OpenCV vision processing is unused.
-
-If upgrading an existing CUDA 12 model environment, move it aside before
-running setup (for example, `mv .venv-timesfm25 .venv-timesfm25-cu128`), or use a
-fresh checkout. The CUDA 12 and CUDA 13 wheels can own overlapping files.
-
-Check checkpoint loading, multimodal IO, and parity against the official forecast
-on CPU inside a model environment (replace `timesfm25` for the other models):
-
-```bash
-CUDA_VISIBLE_DEVICES='' VTSFM_TEST_ADAPTER=timesfm25 \
-  .venv-timesfm25/bin/python -m pytest tests/test_forecast_runtime.py -q
-```
-
-This downloads the pinned checkpoint. On an idle GPU, the manual suite checks
-served forecasts against independent native forecasts on synthetic and pinned
-AssetOpsBench cases. Its performance profile measures matched native/vLLM HTTP
-throughput, p95 latency, and sampled GPU memory.
-
-```bash
-./scripts/test-models.sh --adapter timesfm25 --profile integration
 ./scripts/test-models.sh --adapter timesfm25 --profile performance --contexts 512 --batches 1 --clients 1,4
 ```
 
-Use `--profile accuracy` for forecast scoring. [Model integration guide](docs/model-integration.md) · [Multi-signal AssetOpsBench measurements](docs/baselines/2026-11-14-assetops-signal-accuracy/README.md)
+The cross-engine comparison (FastAPI, Ray Serve, Triton, vTSFM) is documented in
+[benchmarks/engines/README.md](benchmarks/engines/README.md).
 
-`--forecast-execution compile` opts TimesFM, Toto and Moirai into experimental
-neural compilation. Eager execution stays the default. See
-[compiled execution](docs/compiled-execution.md) for the native numerical
-boundaries, manual validation commands and remaining qualification work.
-
-## Reproduce the Chronos-2 comparison
-
-Benchmarks require exclusive access to the selected GPU and a free port. The
-runner refuses occupied resources, launches its own servers sequentially, and
-cleans up only children it owns. It never stops another person's service. Stop
-your manually launched server before starting the benchmark, or use a separate
-idle GPU machine.
-
-The standard input is the pinned AssetOpsBench MetroPT compressor fixture:
+### 6.4 Evaluation
 
 ```bash
-.venv/bin/python -m benchmarks.prepare_data --output data
-./scripts/smoke.sh --backends native vtsfm --port 8001 \
-  --data-dir data --output results/smoke-vtsfm
+./scripts/test-models.sh --adapter timesfm25 --profile integration   # served vs native parity
+./scripts/test-models.sh --adapter timesfm25 --profile accuracy      # forecast scoring
 ```
 
-Alternatively, `./scripts/smoke.sh --synthetic --output results/synthetic-smoke`
-checks the serving path without downloading sensor data. Synthetic inputs are
-permitted only for smoke tests and are labeled in run metadata.
-
-For the reference grid and sample counts:
+### 6.5 Profiling
 
 ```bash
-.venv/bin/python -m benchmarks.run \
-  --backends native vtsfm --port 8001 --data-dir data \
-  --batches 1 4 16 64 128 --contexts 128 512 2048 4096 \
-  --blocks 3 --repetitions 50 --warmups 10 \
-  --output results/native-vtsfm
-.venv/bin/python -m benchmarks.report \
-  --results results/native-vtsfm --output results/native-vtsfm/report
+benchmarks/nsight/run.sh results/nsight-NEW timesfm25 toto2 moirai2
 ```
 
-Replace `vtsfm` with `chronos2` to measure the community comparator. Each run
-compares native inference with one selected plugin. Save each run to a new output
-directory. Raw timing samples, payload hashes, configuration, numerical parity
-checks, summaries, and GPU memory measurements make comparisons auditable.
-Reports retain failed and incomplete configurations.
+See [benchmarks/nsight/README.md](benchmarks/nsight/README.md) for the required
+`NSYS`, `AOB_ROOT` and `HF_HOME` variables. Open the reports in Nsight Systems.
 
-The current runner sends sequential requests containing batches of univariate
-sensor/history windows, with `cross_learning=false`. It does not benchmark live
-cross-request batching, grouped or covariate workloads, or concurrent clients.
+### 6.6 Quickstart: Headline Result
 
-The fixture has seven analog channels over 5,116 hourly grid positions; 560 rows
-are wholly missing. Preparation causally forward-fills those rows, preserves
-observed values before conversion to FP32, and records source checksums and every
-imputed index. Windows overlap and share one compressor, so a batch of 128 means
-128 correlated sensor/history windows. These runs measure inference performance;
-they do not establish forecasting accuracy. Context 8,192 is unsupported by this
-fixture. See [data and measurement details](docs/architecture.md#benchmark-contract).
+The headline TimesFM throughput comparison comes from the cross-engine driver
+(about [XX] minutes on one A100):
 
-## Reproducible runtime pins
+```bash
+export PYTHONPATH="$PWD/src:$PWD/tests:$PWD"
+chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chiller_6.json
+.venv-timesfm25/bin/python -m benchmarks.engines.workloads --adapter timesfm25 \
+  --chiller-file "$chiller_file" --data-dir data --out results/engine-cases/timesfm25.json
+.venv-timesfm25/bin/python -m benchmarks.engines.run --adapter timesfm25 \
+  --cases results/engine-cases/timesfm25.json --output results/engine-runs/timesfm25 \
+  --engines fastapi vtsfm-whole --rounds 3 --requests 100
+```
 
-FP32 remains the default. Toto and Moirai support opt-in native BF16, and
-all three numerical adapters expose a TF32 option. In the five-signal A100
-parity run at `b3b74b0`, Moirai passed in all tested modes. Toto BF16 passed
-all five signals with `VTSFM_TOTO_FAST_UNIT_SCALING=0` and failed all five with
-fast scaling enabled. TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
+**Checkpoints:** not needed; pinned Hugging Face checkpoints download on first use.
 
-| Adapter | vLLM | Torch | Torch CUDA runtime | Transformers |
-| --- | --- | --- | --- | --- |
-| TimesFM 2.5, Toto 2, Moirai 2.0 | 0.33.0 (V1 runner) | 2.14.0 | 13.0 | 5.20.2 |
-| Chronos-2 baseline | 0.16.0 (V1 runner) | 2.9.1 | 12.8 | 4.57.6 |
+---
 
-The vLLM release determines the compatible Torch and CUDA binaries. The
-forecasting launcher selects V1 because the pinned releases require it for the `plugin` task.
-See the [runtime upgrade spike](docs/runtime-upgrade.md) for the A100 results.
+## 7. Experiment Tracking
 
-The remaining settings for the Chronos-2 baseline are:
+- **Dashboard:** https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final
+- **Platform:** Weights & Biases
+- **Run tags:** runs are grouped by optimization (10 groups); baseline and optimized arms are tagged per group.
+- **Report:** [vTSFM on A100: optimization results][wandb-report]
 
-| Component | Pin / setting |
-| --- | --- |
-| Python | 3.11.17 |
-| Chronos integration | PR [#473](https://github.com/amazon-science/chronos-forecasting/pull/473), commit `ba47d25a04aedac33af2fb9780609afd54744d5e` |
-| Model | `amazon/chronos-2`, revision `29ec3766d36d6f73f0696f85560a422f50e8498c` |
-| Execution | FP32, eager; `cross_learning=false`; one outstanding HTTP request |
+---
 
-These pins define a research baseline. A dependency or precision change requires
-a separate result set. CPU checks do not verify GPU compatibility or performance.
-See the [starter verification record](docs/verification.md) for the initial CPU
-and GPU checks.
+## 8. Correctness, Trade-offs and Observations
 
-## Extension boundaries
+**Correctness check:** every completed nine-quantile forecast is compared with an
+independent native FP32 forecast from the pinned upstream model at
+`atol=rtol=1e-4`. The November 29 cross-engine matrix passed 55,800 of 55,800
+timed requests ([report](docs/baselines/2026-11-29-cross-engine/report.md)).
+Batched anomaly calibration flagged the same 8 anomalies with bit-identical residuals.
 
-| Area | Entry points | Responsibility |
-| --- | --- | --- |
-| Adapter metadata and discovery | `src/vtsfm/adapters/base.py`, `src/vtsfm/adapters/registry.py` | Describe and resolve model families without importing runtimes |
-| Chronos-2 model and numerical IO | `src/vtsfm/adapters/chronos2/` | Own model pins, preparation, group semantics, native comparison, and numerical parity |
-| Shared batching | `src/vtsfm/batching.py` | Plan compatible prepared rows and route results within adapter-specific limits |
-| Forecast-block scheduling | `src/vtsfm/stepping.py`, `continuous_scheduler.py`, `block_worker.py`, `block_pooling.py` | Schedule resumable TimesFM forecasts with request-owned state and bounded intake |
-| Plugin integration | `src/vtsfm/plugin.py`, `src/vtsfm/cli.py` | Register lazy targets and select adapter/backend settings |
-| Numerical transport and output routing | `src/vtsfm/adapters/multimodal.py`, `transport.py`, `pooling.py`, `src/vtsfm/worker.py` | Preserve request identity and crop per-request forecasts in actual worker slot order |
-| Attention experiments | `src/vtsfm/adapters/moirai2/attention.py`, `src/vtsfm/adapters/timesfm25/native_stepping.py` | Opt-in univariate fused SDPA for Moirai and a TimesFM backend using vLLM’s paged attention |
-| Measurement | `benchmarks/`, `src/vtsfm/benchmark_memory.py` | Reproduce native/community/vTSFM comparisons and review raw samples |
+**Observations** *(team to write the explanations)*:
 
-The former model, IO, and native module paths remain compatibility shims. To add a
-model family, provide its metadata and implementations, register the descriptor,
-and validate its preparation and output contract; see
-[adding an adapter](CONTRIBUTING.md#adding-an-adapter).
+- **[Optimization 1]:** [measured effect] because [reason supported by profiling].
+- **[Optimization 2]:** [measured effect] because [reason].
+- **Trade-offs:** [team to write].
+- **What did not work:** [team to write]. Measured regressions to discuss: `torch.compile`
+  0.78x to 0.97x at B1/C512; continuous block batching 0.83x vs whole-forecast on
+  saturated load; packed flip decoding 1.97x but 69 of 4,320 parity misses;
+  Moirai vTSFM vs FastAPI 0.96x at B1; TimesFM TF32 and Toto BF16 failed parity.
 
-For serving or performance changes, run relevant CPU checks, reproduce the
-untouched GPU smoke comparison on an idle machine when available, and save a
-baseline before optimizing.
-Assign each proposed optimization a numerical check and a measurable target.
-Read [architecture](docs/architecture.md) and [contribution guidance](CONTRIBUTING.md)
-before changing plugin discovery or the serving contract.
-See [numerical transport](docs/numerical-transport.md) for the pinned vLLM worker
-boundary and the manual checkpoint-free multi-request probe.
+---
 
-Optional [conformal calibration batching](docs/calibration-batching.md) provides
-native Toto-2 batching plus an optional AssetOpsBench factory patch.
-The external patch must be applied separately; existing recipe calls keep their
-original estimator and behavior.
+## 9. AI Use Disclosure
 
-Agents should start with [AGENTS.md](AGENTS.md); `CLAUDE.md` imports the same
-conventions. GitHub Actions runs basic Python lint, CPU tests, shell syntax
-checks, and package build/install smoke checks.
-Full-model GPU validation, accuracy/performance benchmarks, and deployment remain manual.
+**Did your team use any AI tool in this project?**
 
-## License
+- [ ] No, we did not use any AI tool.
+- [x] Yes, as described below.
 
-Project code is licensed under [Apache-2.0](LICENSE). Upstream software and
-datasets retain their own terms and attribution; see
-[third-party notices](THIRD_PARTY_NOTICES.md). Downloaded sensor data, weights,
-virtual environments, and generated run artifacts are not committed.
+| Tool | What we used it for | Files or sections affected | How we checked the result |
+| --- | --- | --- | --- |
+| Claude Code | [e.g., profiling scripts, benchmark harness, PR review] | [files] | [e.g., re-ran experiments, parity checks, code review] |
+| [Tool] | [use] | [files] | [check] |
+
+By submitting, the team confirms that the analysis, interpretations, and conclusions are our own and that all AI assistance is disclosed above.
+
+---
+
+## 10. License and Citation
+
+Released under the Apache-2.0 License. See [`LICENSE`](LICENSE). Upstream software
+and datasets keep their own terms; see [third-party notices](THIRD_PARTY_NOTICES.md).
+
+```bibtex
+@misc{team15_2026hpml,
+  title  = {vTSFM: A vLLM-Style Serving Engine for Time-Series Foundation Models},
+  author = {[Last1, First1 and Last2, First2 and Last3, First3 and Last4, First4]},
+  year   = {2026},
+  note   = {HPML Fall 2026 Final Project, Columbia University},
+  url    = {https://github.com/vinli0921/vTSFM}
+}
+```
+
+**Contact:** open a GitHub Issue or email [team contact].
