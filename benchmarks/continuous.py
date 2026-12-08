@@ -331,7 +331,7 @@ def _cases(data_dir, count):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--adapter', choices=('timesfm25', 'moirai2'), default='timesfm25')
+    parser.add_argument('--adapter', choices=('timesfm25', 'toto2', 'moirai2'), default='timesfm25')
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--requests', type=int, default=100)
@@ -383,7 +383,8 @@ def main(argv=None):
     spec = get_adapter(args.adapter)
     metadata = {'model': spec.model_id, 'revision': spec.model_revision,
                 'gpu': monitor.metadata(), 'packages': {name: importlib.metadata.version(name)
-                    for name in ('torch', 'vllm', {'timesfm25': 'timesfm', 'moirai2': 'uni2ts'}[args.adapter])},
+                    for name in ('torch', 'vllm', {'timesfm25': 'timesfm', 'toto2': 'toto-2',
+                                                  'moirai2': 'uni2ts'}[args.adapter])},
                 'cases': cases, 'modes': modes, 'scenarios': scenarios, 'queue_limit': args.queue_limit,
                 'arrival_offsets_s': offsets_by_scenario,
                 'arrival_case_indices': indices_by_scenario,
