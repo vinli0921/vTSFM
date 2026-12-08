@@ -22,8 +22,10 @@ digest recorded here; otherwise it stays native and a warning names it.
 Numerics: a scale of exactly 1.0 returns the input tensor itself rather than
 ``1.0 * x``. Values are identical, but the result keeps the input's strides
 where the multiply could have produced a contiguous copy, so a later kernel may
-round differently. The stride-aware mode bypasses autograd without skipping
-multiplication on noncontiguous inputs or reading tensor scalars on the host.
+round differently. A native-layout evaluation retains the literal forward
+multiplication while bypassing autograd bookkeeping. The stride-aware option
+keeps the shortcut for contiguous inputs and Python scalar identity scales.
+Neither of these policies reads a tensor scale in a Python condition.
 """
 
 import contextlib
@@ -126,7 +128,7 @@ def uninstall():
 @contextlib.contextmanager
 def fast_unit_scaling(enabled=True, *, mode='1'):
     """Use the selected shim for calls in this inference-only block."""
-    if mode != 'stride-aware':
+    if mode not in ('native-layout', 'stride-aware'):
         mode = '1'
     token = _active.set(mode if enabled else False)
     try:
