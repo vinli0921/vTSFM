@@ -20,6 +20,7 @@ from .spec import (
 
 class TotoRuntime:
     def __init__(self, config):
+        self.unit_scaling_mode = unit_scaling_mode(os.environ)
         mode = execution_mode()
         scope = compile_scope(os.environ, mode, os.environ.get('VTSFM_PRECISION'))
         self.precision = configure_precision('toto2', 'fp32' if scope == 'whole' else None)
@@ -40,7 +41,6 @@ class TotoRuntime:
         # Inference-only unit-scaling shims (#74); set
         # VTSFM_TOTO_FAST_UNIT_SCALING=0 to keep the upstream autograd wrappers.
         self.fixed_forecast = None
-        self.unit_scaling_mode = unit_scaling_mode(os.environ)
         self.fast_unit_scaling = self.unit_scaling_mode != '0'
         if self.fast_unit_scaling:
             installed = fast_scaling.install()

@@ -21,9 +21,12 @@ UNIT_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
 
 
 def unit_scaling_mode(environment):
-    """Resolve the inference shim setting, including the historical fallback."""
+    """Resolve the inference shim setting and reject unknown overrides."""
     mode = environment.get(UNIT_SCALING_ENV, 'stride-aware')
-    return mode if mode in ('0', '1', 'native-layout', 'stride-aware') else '1'
+    supported = ('0', '1', 'native-layout', 'stride-aware')
+    if mode not in supported:
+        raise ValueError(f'{UNIT_SCALING_ENV} must be one of {", ".join(supported)}, got {mode!r}')
+    return mode
 
 
 def compile_scope(environment, execution, precision):

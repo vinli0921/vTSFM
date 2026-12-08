@@ -20,12 +20,14 @@ from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
     compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
 )
-from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
+from vtsfm.adapters.toto2.spec import (
+    UNIT_SCALING_ENV, compile_scope as toto_compile_scope, unit_scaling_mode as toto_unit_scaling_mode,
+)
 from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, validate_fixed_forecast_execution,
 )
 from vtsfm.adapters.toto2.graph_config import (
-    FAST_SCALING_ENV, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
+    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
     parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
@@ -131,8 +133,10 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     else:
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
         environment.pop(TIMESFM_FLIP_LAYOUT_ENV, None)
-    if selected.name == 'toto2' and toto_compile_scope(environment, mode, forecast_precision) == 'whole':
-        forecast_precision = 'fp32'
+    if selected.name == 'toto2':
+        toto_unit_scaling_mode(environment)
+        if toto_compile_scope(environment, mode, forecast_precision) == 'whole':
+            forecast_precision = 'fp32'
     if mode == 'compile':
         # Set before the child imports Torch/Triton, preserving native arithmetic.
         environment['TRITON_DEFAULT_FP_FUSION'] = '0'
@@ -160,7 +164,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         command += ['--no-async-scheduling', '--served-model-name', selected.model_id]
     if toto_graph_shape is not None:
         environment[GRAPH_SHAPE_ENV] = ','.join(map(str, toto_graph_shape))
-        environment[FAST_SCALING_ENV] = GRAPH_SCALING_MODE
+        environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
         command += ['--no-async-scheduling']
     if max_num_seqs is not None:
         if type(max_num_seqs) is not int or max_num_seqs < 1:
@@ -337,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
-                CONTINUOUS_ENV, FORECAST_MODE_ENV, GRAPH_SHAPE_ENV, FAST_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
+                CONTINUOUS_ENV, FORECAST_MODE_ENV, GRAPH_SHAPE_ENV, UNIT_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         print(json.dumps({'command': command, 'environment': {

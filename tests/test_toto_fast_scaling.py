@@ -12,13 +12,22 @@ TINY = dict(patch_size=16, d_model=32, num_heads=2, num_layers=2, layer_group_si
 
 @pytest.mark.parametrize(('override', 'expected'), [
     (None, 'stride-aware'), ('0', '0'), ('1', '1'), ('native-layout', 'native-layout'),
-    ('stride-aware', 'stride-aware'), ('unknown', '1'),
+    ('stride-aware', 'stride-aware'),
 ])
 def test_unit_scaling_mode_default_and_overrides(override, expected):
     from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV, unit_scaling_mode
 
     environment = {} if override is None else {UNIT_SCALING_ENV: override}
     assert unit_scaling_mode(environment) == expected
+
+
+@pytest.mark.parametrize('override', ['stride_aware', ''])
+def test_unit_scaling_mode_rejects_invalid_overrides(override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV, unit_scaling_mode
+
+    with pytest.raises(ValueError, match=UNIT_SCALING_ENV) as caught:
+        unit_scaling_mode({UNIT_SCALING_ENV: override})
+    assert repr(override) in str(caught.value)
 
 
 @pytest.fixture
