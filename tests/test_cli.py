@@ -245,10 +245,60 @@ def test_continuous_mode_selects_its_pinned_bridge_and_bounded_queue(monkeypatch
     assert 'vtsfm.continuous_scheduler.ForecastBlockScheduler' in moirai
     with pytest.raises(ValueError, match='Moirai block mode'):
         build_vllm_command(adapter='moirai2', continuous_batching=True, forecast_precision='bf16')
-    with pytest.raises(ValueError, match='only TimesFM'):
-        build_vllm_command(adapter='toto2', continuous_batching=True)
     with pytest.raises(ValueError, match='positive integer'):
         build_vllm_command(adapter='timesfm25', forecast_queue_limit=0)
+
+
+def test_toto_continuous_mode_is_opt_in_and_uses_native_block_markers(monkeypatch):
+    from vtsfm.cli import build_vllm_command
+    from vtsfm.stepping import forecast_blocks
+
+    monkeypatch.setenv('VTSFM_ADAPTER', 'toto2')
+    monkeypatch.delenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', raising=False)
+    with pytest.raises(ValueError, match='VTSFM_EXPERIMENTAL_TOTO_BLOCKS'):
+        build_vllm_command(adapter='toto2', continuous_batching=True)
+    with pytest.raises(ValueError, match='VTSFM_EXPERIMENTAL_TOTO_BLOCKS'):
+        forecast_blocks(769)
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    command, environment = build_vllm_command(adapter='toto2', continuous_batching=True)
+    assert 'vtsfm.block_worker.ForecastBlockWorker' in command
+    assert 'vtsfm.continuous_scheduler.ForecastBlockScheduler' in command
+    assert environment['VTSFM_CONTINUOUS_BATCHING'] == '1'
+    assert environment['VTSFM_PRECISION'] == 'fp32' and environment['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert json.loads(environment['VTSFM_FORECAST_LIMITS'])['max_execution_rows'] == 16
+    assert [forecast_blocks(horizon) for horizon in (1, 767, 768, 769, 1024)] == [1, 1, 1, 2, 2]
+
+    ordinary_command, ordinary_environment = build_vllm_command(adapter='toto2')
+    assert 'vtsfm.block_worker.ForecastBlockWorker' not in ordinary_command
+    assert 'VTSFM_CONTINUOUS_BATCHING' not in ordinary_environment
+
+
+@pytest.mark.parametrize('options', [
+    {'forecast_precision': 'bf16'},
+    {'forecast_precision': 'tf32'},
+    {'forecast_execution': 'compile'},
+])
+def test_toto_blocks_reject_unqualified_precision_or_compilation(monkeypatch, options):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    with pytest.raises(ValueError, match='Toto block mode requires eager FP32'):
+        build_vllm_command(adapter='toto2', continuous_batching=True, **options)
+
+
+def test_toto_blocks_reject_prefill_grouping_and_whole_forecast_ceiling(monkeypatch, tmp_path):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    monkeypatch.setenv('VTSFM_PREFILL_GROUP_STEPS', '1')
+    with pytest.raises(ValueError, match='without prefill grouping'):
+        build_vllm_command(adapter='toto2', continuous_batching=True)
+    monkeypatch.delenv('VTSFM_PREFILL_GROUP_STEPS')
+    limits = tmp_path / 'limits.json'
+    limits.write_text('{"max_scheduled_requests": 8}')
+    with pytest.raises(ValueError, match='exceeds validated ceiling 4'):
+        build_vllm_command(adapter='toto2', continuous_batching=True, forecast_limits=str(limits))
 
 
 @pytest.mark.parametrize('graph', [None, '1'])
@@ -371,3 +421,19 @@ def test_native_cli_rejects_forecast_mode_instead_of_ignoring_it():
     assert process.returncode == 2
     assert '--timesfm-forecast-mode applies to the vLLM backend' in process.stderr
     assert 'Traceback' not in process.stderr
+
+
+def test_toto_block_graph_selects_capture_safe_unit_scaling(monkeypatch):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH', '1')
+    monkeypatch.delenv('VTSFM_TOTO_FAST_UNIT_SCALING', raising=False)
+    _, environment = build_vllm_command(adapter='toto2', continuous_batching=True)
+    assert environment['VTSFM_TOTO_FAST_UNIT_SCALING'] == 'stride-aware'
+    assert environment['VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'] == '1'
+    _, whole = build_vllm_command(adapter='toto2')
+    assert 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH' not in whole
+    monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
+    with pytest.raises(ValueError, match='stride-aware'):
+        build_vllm_command(adapter='toto2', continuous_batching=True)
