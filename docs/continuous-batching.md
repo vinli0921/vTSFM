@@ -445,3 +445,44 @@ independent native CUDA parity at `atol=rtol=1e-4`. The 49 direct tests and two
 HTTP lifecycle tests passed, including interleaving, cancellation, changed
 histories, and replay after ragged fallback. These results cover runtime
 revision `7a5e8a67` on an A100-SXM4-40GB with vLLM 0.33.0 and Torch 2.14.0+cu130.
+
+### Matched Toto whole-forecast CUDA Graph control
+
+The follow-up at `d9f623cc` replayed the same four sensor cases and exact
+offer times using both graph implementations in one checkout. Each fresh
+HTTP server had four scheduling slots, queue limit 128, eager FP32, TF32 off,
+and stride-aware scaling. Each arm completed 20 offered warmups per workload
+before timing 100 requests. The second rotation reversed the server order.
+
+The historical fusion row cap was eight. The matching whole-forecast graph
+arm used `--toto-forecast-graph 2 512 1024` with that cap. Two additional
+whole-forecast arms used a two-row cap, one with replay and one with eager
+execution. A compatible B2 request can fill that cap on its own, so another
+B2 request cannot change the model-call shape. All other launch and workload
+settings are shared.
+
+Each cell pools 200 timed responses. Latency is measured from the scheduled
+offer through HTTP response decoding. NVML peaks are sampled device residency.
+
+| Toto serving mode | Fusion cap | Saturated H1024 req/s · p95 · peak NVML | Mixed burst req/s · p95 · peak NVML |
+|---|---:|---:|---:|
+| Whole fusion, eager | 8 rows | 26.68 · 3.48 s · 2,573 MiB | 13.02 · 6.19 s · 2,577 MiB |
+| Whole fusion, graph | 8 rows | 27.50 · 3.37 s · 2,667 MiB | 18.65 · 3.78 s · 2,667 MiB |
+| Block scheduling, graph | 8 rows | 37.22 · 2.51 s · 2,679 MiB | 17.00 · 4.40 s · 2,679 MiB |
+| Whole forecast, graph | 2 rows | 43.59 · 2.12 s · 2,539 MiB | 19.43 · 3.62 s · 2,539 MiB |
+| Whole forecast, eager | 2 rows | 7.31 · 13.18 s · 2,451 MiB | 12.17 · 6.66 s · 2,451 MiB |
+
+With an eight-row cap, larger fused calls often bypassed the fixed B2 graph.
+The whole-forecast graph ran twice in the saturated replay and 38 times for
+52 eligible requests in the mixed replay. Block replay ran both graph phases
+for all 200 and 52 eligible requests, respectively. The two-row whole-forecast
+graph also replayed every eligible request. It served 17.1% more requests/s on
+saturation and 14.3% more on mixed traffic than graph-backed blocks, with
+140 MiB less peak NVML residency on both replays. At the shared eight-row cap,
+blocks led saturation and whole-forecast replay led the mixed burst.
+
+All 2,000 timed requests and 400 warmups passed independent native parity at
+`atol=rtol=1e-4`. Each server drained before timing and released its owned
+processes afterward. The archive on the shared A100 is
+`~/vtsfm106-toto-matched.2Guiig` and includes the exact source, replay driver,
+per-request evidence and `verified-summary.json`.
