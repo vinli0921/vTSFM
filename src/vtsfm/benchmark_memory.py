@@ -71,6 +71,10 @@ class MemoryMetrics:
         stepper = getattr(self.model_runner.get_model(), 'stepper', None)
         return stepper.graph_snapshot() if stepper is not None else {}
 
+    def bench_toto_forecast(self):
+        """Experimental Toto CUDA graph counters from the model that serves /pooling."""
+        return self.model_runner.get_model().fixed_forecast_snapshot()
+
     def bench_toto_compile_scope(self):
         """Get the worker's actual Toto compile target for an untimed diagnostic."""
         import inspect

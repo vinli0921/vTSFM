@@ -403,7 +403,8 @@ worker. Eager FP32 and stride-aware unit scaling preserve the native operator
 sequence. The worker keeps one graph workspace and copies only the live KV
 prefix between that workspace and each request's private cache. Each request
 also owns its continuation validity mask. Shorter, ragged, and other shapes
-use the eager block implementation.
+use the eager block implementation. The `--toto-forecast-graph` option
+selects the whole-forecast worker and requires a separate launch.
 
 Run the direct checkpoint and HTTP lifecycle tests on the idle A100 in the
 pinned Linux Toto environment:
