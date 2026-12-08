@@ -240,7 +240,9 @@ and `VTSFM_RECIPE_RESULTS` changes the directory. If a model misses the 1e-4
 prefix tolerance, keep the cap off for that model rather than loosening it.
 Times are recorded, not a speedup claim.
 
-Results on an A100-SXM4-40GB (driver 595.91.07) at `2b298f5`, FP32:
+Earlier results on an A100-SXM4-40GB (driver 595.91.07), FP32, at `2b298f5`
+(before the rebase onto `main`); Toto was rerun at `d33167a` with the same
+result:
 
 | Model | Prefix max abs / rel difference (3 cutoffs) | Capped recipe | Labels vs uncapped |
 | --- | --- | --- | --- |
@@ -250,23 +252,25 @@ Results on an A100-SXM4-40GB (driver 595.91.07) at `2b298f5`, FP32:
 
 Every prefix check passed. Before the cap, TimesFM could not run this recipe
 and Moirai ran out of memory. Wall times are single runs and include model load.
-TimesFM and Moirai calibrate serially, one origin at a time; only Toto has a
-batch callback.
+TimesFM and Moirai calibrate serially; only Toto has a batch callback. Their
+rows predate the serial path's change to fit, score and release one origin at a
+time, so they are pending a rerun at `f62e42b`.
 
 ### VM runbook for the checkpoint checks
 
-On a fresh Linux VM with an idle CUDA 13 GPU, copy
-`issue19-conformal-cap.patch` to the home directory, then run:
+On a fresh Linux VM with an idle CUDA 13 GPU, check out the exact commit
+being validated and run:
 
 ```bash
-# 1. Code: draft #58's head (ec491d2) plus the #19 patch.
+# 1. Code: the PR #98 commit under validation. Each result file records the
+#    commit and dirty state, so keep the tree clean.
+COMMIT=f62e42b29e564889ff1febe7f2b83eea11cd0a74
 git clone https://github.com/vinli0921/vTSFM.git && cd vTSFM
-git fetch origin pull/58/head:pr58 && git checkout pr58
-git apply ~/issue19-conformal-cap.patch
+git fetch origin pull/98/head && git checkout --detach "$COMMIT"
 
-# 2. Environments. .venv-toto2 runs Toto and TimesFM, with #58's documented
-#    recipe install (it also provides sktime 1.2.0). .venv-recipes-moirai2
-#    runs Moirai's catalog card.
+# 2. Environments. .venv-toto2 runs Toto and TimesFM with the recipe install
+#    from "AssetOps integration" above (it also provides sktime 1.2.0).
+#    .venv-recipes-moirai2 runs Moirai's catalog card.
 ./scripts/setup.sh --adapter toto2
 ./scripts/setup.sh --recipes moirai2
 UV=.tools/uv/uv; [ -x "$UV" ] || UV=uv
