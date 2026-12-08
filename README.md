@@ -207,6 +207,13 @@ at a padded width of 2048 or 16 rows at a padded width of 7168. Other calls use
 the ordinary eager path. It works with whole-forecast cross-request batching.
 See the [A100 qualification](https://github.com/vinli0921/vTSFM/issues/111).
 
+Choose fused eager for traffic that includes B16/C7168/H96 (W5) or when startup
+capture and resident graph memory are impractical. For sustained C2048/H96
+traffic with one to four finite, equal-length histories per model call, the
+four-row dense CUDA Graph path in PR #113 captures at startup and replays a
+fixed forecast. Ragged and off-shape calls use eager execution while the graph
+stays resident. Enable one mode per worker. [PR #113 setup and A100 results](https://github.com/vinli0921/vTSFM/pull/113)
+
 Toto also supports an experimental fixed-shape CUDA graph in its vLLM worker.
 
 ```bash
