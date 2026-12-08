@@ -6,7 +6,7 @@ do not need an RFC, written plan, new abstraction, or an approval ceremony.
 
 ## Start here
 
-- Read [README.md](README.md) for setup and current support. Use
+- Read [README.md](README.md) for the project summary and [docs/usage.md](docs/usage.md) for setup and current support. Use
   [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/architecture.md](docs/architecture.md)
   when touching adapter interfaces, serving, or benchmarks.
 - Check the current branch, local changes, and nearby code before editing.
