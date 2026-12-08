@@ -240,21 +240,35 @@ and `VTSFM_RECIPE_RESULTS` changes the directory. If a model misses the 1e-4
 prefix tolerance, keep the cap off for that model rather than loosening it.
 Times are recorded, not a speedup claim.
 
-Earlier results on an A100-SXM4-40GB (driver 595.91.07), FP32, at `2b298f5`
-(before the rebase onto `main`); Toto was rerun at `d33167a` with the same
-result:
+Results at `77a685d` (the same code as `f62e42b`; that commit changed only this
+document), clean tree, A100-SXM4-40GB on the VM used for the earlier runs, FP32.
+Prefix differences are the maximum absolute difference at cutoffs 204 / 1,000 /
+2,048:
 
-| Model | Prefix max abs / rel difference (3 cutoffs) | Capped recipe | Labels vs uncapped |
+| Model | Prefix max abs difference | Capped recipe | Labels vs uncapped |
 | --- | --- | --- | --- |
-| TimesFM (97 vs 128) | 0 / 0; 1,024 rejected | 7 anomalies, 1,512 s | uncapped cannot run |
-| Toto (97 vs 1,024) | 2.3e-5 / 3.1e-7 | 8 anomalies, 53 s | identical 8 (uncapped 289 s) |
-| Moirai (97 vs 1,024) | 2.0e-4 / 3.1e-6 | 8 anomalies, 509 s | not run (optional) |
+| TimesFM (97 vs 128) | 0 / 0 / 0; 1,024 rejected | 7 anomalies, 1,530 s | uncapped cannot run |
+| Toto (97 vs 1,024) | 1.1e-5 / 2.3e-5 / 1.5e-5 | 8 anomalies, 52 s | identical (`labels_equal: true`) |
+| Moirai (97 vs 1,024) | 2.0e-4 / 1.6e-4 / 1.1e-4 | 8 anomalies, 505 s | not run (optional) |
 
-Every prefix check passed. Before the cap, TimesFM could not run this recipe
-and Moirai ran out of memory. Wall times are single runs and include model load.
-TimesFM and Moirai calibrate serially; only Toto has a batch callback. Their
-rows predate the serial path's change to fit, score and release one origin at a
-time, so they are pending a rerun at `f62e42b`.
+Capped anomaly indices:
+
+- TimesFM: 2048, 2052, 2073, 2077, 2096, 2101, 2109
+- Toto: 2048, 2052, 2073, 2077, 2095, 2096, 2101, 2140
+- Moirai: 2048, 2052, 2073, 2077, 2095, 2096, 2101, 2142
+
+Every prefix check passed. Moirai's absolute difference exceeds 1e-4 but is
+within `assert_allclose`'s combined bound (1e-4 + 1e-4 x |value|). Moirai's
+predictor ran on CUDA, which the test now checks. Before the cap, TimesFM could
+not run this recipe and Moirai ran out of memory. Wall times are single runs and
+include model load; they are not a speedup claim. TimesFM and Moirai calibrate
+serially, one origin at a time; only Toto has a batch callback. Peak GPU memory
+was not recorded.
+
+These match the earlier runs at `2b298f5` (before the rebase onto `main` and the
+serial-path change): the same prefix maxima, the same anomaly counts, and wall
+times within 2% (TimesFM 1,512 s, Toto 53 s, Moirai 509 s). Those runs recorded
+counts but not indices for TimesFM and Moirai.
 
 ### VM runbook for the checkpoint checks
 
