@@ -309,7 +309,7 @@ FP32 remains the default. Toto and Moirai support opt-in native BF16, and
 all three numerical adapters expose a TF32 option. In the five-signal A100
 parity run at `b3b74b0`, Moirai passed in all tested modes. Toto BF16 passed
 all five signals with `VTSFM_TOTO_FAST_UNIT_SCALING=0` and failed all five with
-fast scaling enabled. TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
+legacy fast scaling (`=1`). TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
 
 | Adapter | vLLM | Torch | Torch CUDA runtime | Transformers |
 | --- | --- | --- | --- | --- |
