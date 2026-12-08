@@ -13,7 +13,7 @@
 - **Team Name:** vTSFM
 - **Members:**
   - Vincent Li ([UNI], GitHub: [@vinli0921](https://github.com/vinli0921)): [main contribution]
-  - Tony [Last name] ([UNI], GitHub: [@TonyChen06](https://github.com/TonyChen06)): [main contribution]
+  - Tony Chen (tc3416, GitHub: [@TonyChen06](https://github.com/TonyChen06)): project conception, GPU compute and workspace management, initial TimesFM/Toto/Moirai adapters, reduced precision (TF32/BF16) and `torch.compile`, TimesFM shared continuous decode, batched conformal calibration, and 16-slot fusion qualification
   - Taylor [Last name] ([UNI], GitHub: [@tlelievre26](https://github.com/tlelievre26)): [main contribution]
   - Jiahao Chen Zhou (jc6980, GitHub: [@zcjhao](https://github.com/zcjhao)): profiling, model-specific optimizations and benchmarking
 
@@ -22,7 +22,7 @@
 *Each member writes their own statement (2 to 4 sentences).*
 
 - **Vincent Li:** [statement]
-- **Tony [Last name]:** [statement]
+- **Tony Chen:** Conceived the vTSFM project and provisioned and managed the shared GPU compute and workspace environment throughout the project. Built the initial vLLM pooling adapters for TimesFM 2.5, Toto 2, and Moirai 2.0, and implemented opt-in reduced precision (TF32/BF16, including split-flip TimesFM TF32) and guarded `torch.compile` execution across all three model families. Implemented shared autoregressive decode across KV-cache positions for TimesFM continuous batching (~2.5x saturated speedup), batched conformal calibration for the AssetOpsBench Toto anomaly recipe (4.69x speedup with identical anomalies), and A100 qualification of wider 16-slot eager FP32 fusion profiles across Toto, Moirai, and TimesFM.
 - **Taylor [Last name]:** [statement]
 - **Jiahao Chen Zhou:** I built the baseline profiling harness and led the measurement and bottleneck steps, including the Nsight Systems breakdown of per-request host overhead (`benchmarks/nsight/`) on the A6000 and A100. From those findings I implemented model-specific optimizations: batching TimesFM's normal and sign-flipped decodes in one call, bypassing Toto's unit-scaling autograd wrappers at inference, and fused univariate attention for Moirai (`src/vtsfm/adapters/`). I also worked on scheduler-level fusion of whole forecasts and on numerical parity with the native models. Finally, I ran the A100 re-measurement round and built the W&B dashboard and report that the results table comes from.
 
@@ -270,7 +270,7 @@ and datasets keep their own terms; see [third-party notices](THIRD_PARTY_NOTICES
 ```bibtex
 @misc{team15_2026hpml,
   title  = {vTSFM: A vLLM-Style Serving Engine for Time-Series Foundation Models},
-  author = {[Last1, First1 and Last2, First2 and Last3, First3 and Chen Zhou, Jiahao]},
+  author = {[Last1, First1 and Chen, Tony and Last3, First3 and Chen Zhou, Jiahao]},
   year   = {2026},
   note   = {HPML Fall 2026 Final Project, Columbia University},
   url    = {https://github.com/vinli0921/vTSFM}
