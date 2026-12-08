@@ -17,6 +17,10 @@ MIN_REPEATS = 3
 MIN_REQUESTS = 100
 HTTP_BASELINES = ("fastapi", "ray", "triton")
 COMPILED_ENGINE = "triton-compiled"
+MOIRAI_UNIVARIATE_ENGINE = "vtsfm-moirai-univariate"
+OPTIONAL_ENGINES = (COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE)
+BASE64_ENGINES = ("vtsfm-whole", "vtsfm-continuous", MOIRAI_UNIVARIATE_ENGINE, "fastapi")
+PAYLOAD_FORMS = ("json", "base64")
 MIB = 1024 ** 2
 
 
@@ -200,6 +204,13 @@ def _server_error(root, server, engine, manifest):
     cleanup = _read(root / server["directory"] / "cleanup.json")
     if not cleanup.get("all_stopped") or cleanup.get("errors"):
         return "Owned processes did not clean up"
+    expected_form = manifest["configuration"].get("payload_form", "json")
+    recorded_form = (server.get("settings") or {}).get("payload_form")
+    if engine != "native":
+        if expected_form == "base64":
+            _require(engine in BASE64_ENGINES, "Compact base64 payload requires FastAPI or vTSFM")
+        if recorded_form is not None:
+            _require(recorded_form == expected_form, "Server payload form differs from the run configuration")
     if engine.startswith("vtsfm-"):
         settings = server["settings"]
         metadata = server["metadata"]
@@ -208,6 +219,15 @@ def _server_error(root, server, engine, manifest):
                  and metadata["cuda_matmul_allow_tf32"] is False, "vTSFM precision differs from eager FP32")
         _require(bool(settings.get("continuous_batching")) == (engine == "vtsfm-continuous"),
                  "vTSFM execution mode differs from its label")
+        attention = settings.get("attention")
+        launch_attention = (settings.get("launch_environment") or {}).get("VTSFM_MOIRAI_ATTENTION")
+        if engine == MOIRAI_UNIVARIATE_ENGINE:
+            _require(manifest["adapter"] == "moirai2" and attention == "univariate"
+                     and launch_attention in (None, "univariate"),
+                     "Moirai univariate arm requires moirai2 with univariate attention")
+        else:
+            _require(attention in (None, "upstream") and launch_attention in (None, "upstream"),
+                     "vTSFM attention mode differs from upstream default")
         command = server["command"]
         _require(command[command.index("--revision") + 1] == manifest["model_revision"],
                  "vTSFM launched a different checkpoint")
@@ -256,7 +276,7 @@ def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
         "boundary": "direct FIFO scheduled offer-to-forecast" if native_fifo else
         "direct model-only" if engine == "native" else
         "HTTP submit-to-reply" if load == "sequential" else "HTTP scheduled offer-to-reply",
-        "status": status, "optional": engine == COMPILED_ENGINE, "qualified_rounds": len(accepted),
+        "status": status, "optional": engine in OPTIONAL_ENGINES, "qualified_rounds": len(accepted),
         "repeats": [{key: value for key, value in repeat.items() if not key.startswith("_")} for repeat in repeats],
     }
     if accepted:
@@ -288,7 +308,7 @@ def _gap_candidates(rows):
             groups[row["adapter"], row["workload"], row["case"], row["offered_rate"]][row["engine"]] = row
     candidates = []
     for group, engines in groups.items():
-        ours = [row for name, row in engines.items() if name.startswith("vtsfm-")]
+        ours = [row for name, row in engines.items() if name.startswith("vtsfm-") and name not in OPTIONAL_ENGINES]
         for baseline in (row for name, row in engines.items() if name in (*HTTP_BASELINES, COMPILED_ENGINE)):
             plans = {r["round"]: r["plan_sha256"] for r in baseline["repeats"]}
             matched = [row for row in ours if {r["round"]: r["plan_sha256"] for r in row["repeats"]} == plans]
@@ -313,17 +333,22 @@ def summarize(roots, revision):
     optional = set()
     native_fifo_w3 = False
     cohort = None
+    cohort_payload_form = None
     for root in roots:
         try:
             manifest, case_doc, reference = _source(root, revision)
             adapter = manifest["adapter"]
             gpu = manifest["gpu"]
+            payload_form = manifest["configuration"].get("payload_form", "json")
+            _require(payload_form in PAYLOAD_FORMS, f"Unsupported payload form: {payload_form!r}")
             common = (manifest["commit"], gpu["uuid"], gpu["driver"], manifest["packages"]["torch"],
                       manifest["packages"]["vllm"])
             current = (manifest["case_manifest_sha256"], manifest["model_id"], manifest["model_revision"],
                        manifest["packages"])
             forecasts = {name: _digest(_canonical(forecast)) for name, forecast in reference["forecasts"].items()}
             _require(cohort is None or common == cohort, "Revision, GPU, driver, or Torch/vLLM pins differ")
+            _require(cohort_payload_form is None or payload_form == cohort_payload_form,
+                     "Payload form differs across source runs")
             _require(adapter not in identity or current == identity[adapter],
                      "Shards differ in cases, checkpoint, or package pins")
             previous = reference_hashes[adapter]
@@ -333,6 +358,7 @@ def summarize(roots, revision):
             previous.update(forecasts)
             identity[adapter] = current
             cohort = common
+            cohort_payload_form = payload_form
         except (OSError, ValueError, TypeError, KeyError) as error:
             issues.append({"source": str(root), "error": str(error)})
             continue
@@ -344,12 +370,17 @@ def summarize(roots, revision):
                 (adapter, COMPILED_ENGINE, _point_key(point)) for point in config["expected_points"]
                 if point["workload"] in ("W1", "W3")
             )
+        if MOIRAI_UNIVARIATE_ENGINE in config.get("engines", ()):
+            optional.update(
+                (adapter, MOIRAI_UNIVARIATE_ENGINE, _point_key(point))
+                for point in config.get("expected_points", ())
+            )
         sources.append({
             "path": str(root), "adapter": adapter, "commit": manifest["commit"], "gpu": gpu,
             "packages": manifest["packages"], "model": manifest["model_id"], "checkpoint": manifest["model_revision"],
             "case_sha256": current[0], "reference_sha256": manifest["native_reference_sha256"],
             "omitted_workloads": case_doc.get("omitted_workloads", {}), "status": manifest["status"],
-            "configuration": manifest["configuration"],
+            "payload_form": payload_form, "configuration": manifest["configuration"],
         })
         native_startup = (reference["metadata"] or {}).get("model_startup_s")
         if native_startup is not None:
@@ -368,7 +399,8 @@ def summarize(roots, revision):
             except (OSError, ValueError, TypeError, KeyError) as error:
                 server_error = str(error)
             if server_error:
-                issues.append({"source": str(directory), "error": server_error, "optional": engine == COMPILED_ENGINE})
+                issues.append({"source": str(directory), "error": server_error,
+                               "optional": engine in OPTIONAL_ENGINES})
             if engine != "native":
                 startup.append(dict(adapter=adapter, engine=engine, round=round_id, source=str(directory),
                                     ready_s=server.get("ready_s"), first_success_s=server.get("first_success_s"),
@@ -417,7 +449,8 @@ def summarize(roots, revision):
             if row.get("slo_met"):
                 highest_rates[key] = max(previous or 0, row["offered_rate"])
     return {
-        "target_revision": revision, "sources": sources, "issues": issues, "startup": startup,
+        "target_revision": revision, "payload_form": cohort_payload_form, "sources": sources, "issues": issues,
+        "startup": startup,
         "w3_highest_passing_rate": [dict(adapter=key[0], engine=key[1], rate=rate)
                                     for key, rate in sorted(highest_rates.items())],
         "cells": rows, "coverage_complete": not any(not issue.get("optional") for issue in issues) and all(
@@ -433,14 +466,18 @@ def _value(value):
 
 
 def markdown(report):
+    header = f"Target runtime revision `{report['target_revision']}`."
+    if report.get("payload_form"):
+        header += f" Payload form: `{report['payload_form']}`."
     lines = [
         "# #51 cross-engine benchmark", "",
-        f"Target runtime revision `{report['target_revision']}`.", "",
+        header, "",
         "Three or more distinct 100-request parity-qualified repeats are required for complete cells.",
         "Native W3 uses direct FIFO offer-to-forecast timing. Its per-call execution time is in the JSON report.",
         "Historical datasets without direct FIFO W3 show N/A. W1 remains the unloaded model-only reference.",
         "W2/W5 use the largest admitted batch per model (TimesFM/Toto B16, Moirai B8).",
-        "Toto W4/W5 are outside the mandatory matrix. Triton TorchScript is optional at B1/C2048/H96.",
+        "Toto W4/W5 are outside the mandatory matrix. Triton TorchScript is optional at B1/C2048/H96."
+        " Moirai univariate attention is optional on Moirai.",
         "Warmed NVML is sampled after warmup and before timed requests. Peak NVML is sampled device residency.",
         "Ranges show repeat-to-repeat variation, not confidence intervals.", "",
     ]
@@ -478,7 +515,7 @@ def markdown(report):
                   ("adapter", "engine", "round", "ready_s", "first_success_s", "model_construction_s")]
         lines.append("| " + " | ".join([*values, _value(loaded / MIB if _finite(loaded) else None)]) + " |")
     lines += ["", "## Candidate gaps for attribution", "",
-              "A baseline must beat the best matched vTSFM mode by at least 10% in one metric. These candidates still need"
+              "A baseline must beat the best matched non-optional vTSFM mode by at least 10% in one metric. These candidates still need"
               " profiling and issue links. Comparison uses fully completed HTTP cells with identical repeat plans and"
               " at least three distinct launch positions per engine.", ""]
     for gap in report["gap_candidates"]:
@@ -498,8 +535,9 @@ def markdown(report):
     for run in report["sources"]:
         packages = ", ".join(f"{name} {version}" for name, version in run["packages"].items())
         gpu = run["gpu"]
+        payload = f" · payload `{run['payload_form']}`" if run.get("payload_form") else ""
         lines.append(f"- `{run['path']}` · {run['adapter']} · `{run['commit']}` · {gpu['name']} · driver "
-                     f"{gpu['driver']} · {packages} · checkpoint `{run['checkpoint']}`.")
+                     f"{gpu['driver']} · {packages} · checkpoint `{run['checkpoint']}`{payload}.")
     return "\n".join(lines) + "\n"
 
 
