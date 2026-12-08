@@ -206,7 +206,7 @@ def test_model_capabilities_match_existing_supported_io_and_gate_future_batching
         capabilities.validate_key(replace(key, dtype='bfloat16'))
     # Only Moirai has GPU ragged parity evidence (tests/test_moirai_runtime.py).
     assert capabilities.supports_ragged_batching == (name == 'moirai2')
-    assert capabilities.supports_block_stepping is (name == 'timesfm25')
+    assert capabilities.supports_block_stepping is (name in ('timesfm25', 'moirai2'))
 
 
 def test_import_and_capability_discovery_do_not_load_gpu_or_model_packages():
