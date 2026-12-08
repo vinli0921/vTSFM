@@ -80,6 +80,11 @@ work or row limit can also reject a request within the context and horizon limit
 
 ## Wider eager FP32 profile
 
+The wider profile applies to whole-forecast serving in eager FP32 with TF32
+disabled. Forecast-block scheduling, including CUDA Graph replay of blocks,
+uses each adapter's [default ceilings](#default-envelope). Block launches
+can tighten those limits with `--forecast-limits`.
+
 Use the following `--forecast-limits` file for Toto on the reference A100:
 
 ```json
