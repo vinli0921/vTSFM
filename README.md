@@ -95,10 +95,10 @@ All rows are A100, FP32 unless noted, from the W&B round of December 2, 2026.
 
 | Metric | Baseline | Optimized | Change | Source (run or file) |
 | --- | --- | --- | --- | --- |
-| Throughput, TimesFM, one client at B1 (W1) | FastAPI: [req/s] | vTSFM whole: [req/s] | 1.8x | [W&B report][wandb-report] |
-| Throughput, TimesFM, 80 offered req/s (W3) | FastAPI: [req/s] | vTSFM whole: [req/s] | 7.2x | [W&B report][wandb-report] |
+| Throughput, TimesFM, one client at B1 (W1) | FastAPI: 5.86 req/s | vTSFM whole: 10.59 req/s | 1.8x | [W&B report][wandb-report] |
+| Throughput, TimesFM, 80 offered req/s (W3) | FastAPI: 5.90 req/s | vTSFM whole: 42.10 req/s | 7.1x | [W&B report][wandb-report] |
 | Throughput, Toto, B1 / 80 req/s | FastAPI | vTSFM whole | 1.6x / 6.2x | [W&B report][wandb-report] |
-| Throughput, Moirai, B1 / 80 req/s | FastAPI | vTSFM whole | 0.96x / 3.1x | [W&B report][wandb-report] |
+| Throughput, Moirai, B1 / 80 req/s | FastAPI | vTSFM whole | 0.97x / 3.1x | [W&B report][wandb-report] |
 | Highest rate meeting p99 ≤ 500 ms SLO | FastAPI: none (TimesFM, Toto), 20 req/s (Moirai) | vTSFM: 40 (TimesFM), 40 (Toto), 80 req/s (Moirai) | | [W&B report][wandb-report] |
 | Latency, TimesFM fixed-shape forecast | eager | CUDA graph replay | 4.6x (dense) / 5.4x (paged) | [W&B report][wandb-report] |
 | Toto anomaly calibration time | 286.1 s | 61.0 s | 4.69x | [W&B report][wandb-report] |
@@ -111,7 +111,7 @@ All rows are A100, FP32 unless noted, from the W&B round of December 2, 2026.
 **Measurement method:** one backend resident on an idle GPU at a time; warmed
 FP32 inference with TF32 off; three rounds of 100 requests per point; seeded
 Poisson arrivals for offered-load runs; startup, warm-ups and numerical checks
-are excluded from timed samples. Throughput is completed requests over wall time.
+are excluded from timed samples. Throughput is completed requests over wall time; reported throughput is the median over the three rounds.
 
 **Headline result (one sentence):** [Team to write.]
 
@@ -242,7 +242,7 @@ Batched anomaly calibration flagged the same 8 anomalies with bit-identical resi
 - **What did not work:** [team to write]. Measured regressions to discuss: `torch.compile`
   0.78x to 0.97x at B1/C512; continuous block batching 0.83x vs whole-forecast on
   saturated load; packed flip decoding 1.97x but 69 of 4,320 parity misses;
-  Moirai vTSFM vs FastAPI 0.96x at B1; TimesFM TF32 and Toto BF16 failed parity.
+  Moirai vTSFM vs FastAPI 0.97x at B1; TimesFM TF32 and Toto BF16 failed parity.
 
 ---
 
