@@ -120,6 +120,27 @@ the requested quantiles and item IDs, without a synthetic `mean` field. Covariat
 cross-learning, and multivariate targets are rejected. Context limits are 8192 for
 TimesFM/Toto and 7168 for Moirai, reserving room for the prediction horizon.
 
+Equal-length series can instead be sent in one optional compact field, which
+avoids building one Python float per observation while the request is parsed
+([#73](https://github.com/vinli0921/vTSFM/issues/73)). JSON lists remain the
+default; send either `inputs` or `inputs_b64`, not both:
+
+```python
+import base64
+import numpy as np
+
+targets = np.asarray([[1.0, 2.5, 3.0], [4.0, 5.0, 6.0]], dtype='<f4')  # [rows, width]
+data = {'inputs_b64': {'data': base64.b64encode(targets.tobytes()).decode('ascii'),
+                       'shape': list(targets.shape), 'item_ids': ['a', 'b']},  # item_ids optional
+        'parameters': {'prediction_length': 96}}
+```
+
+`data` holds little-endian FP32 values in row-major order. Values must be finite
+(there is no missing-value encoding, as with JSON lists), and the same context,
+admission and error rules apply. Ragged series stay on JSON lists. Responses are
+unchanged. `vtsfm.adapters.forecast.encode_inputs_b64` builds this object from
+lists using the server's own FP32 cast.
+
 TimesFM keeps histories and forecast tensors on the model device and uses the
 pinned upstream decoder. It preserves the reference normalization, continuous
 quantile head, flip invariance, positivity, and crossing correction.
@@ -145,11 +166,16 @@ request map.
 Whole-forecast serving defaults to one scheduled request. To enable
 cross-request fusion, start the server with `--max-num-seqs 4 --forecast-batch-rows 8`.
 The worker groups compatible series within each adapter’s row and work limits.
-On `main`, all three adapters admit up to four scheduled requests. TimesFM and
+The default admission profiles allow up to four scheduled requests. TimesFM and
 Toto allow 16 series per request and per model call, and Moirai allows eight.
-Use `--forecast-limits FILE` to tighten these limits. The proposed 16-slot
-profiles are tracked separately for [Toto and Moirai](https://github.com/vinli0921/vTSFM/pull/99)
-and [TimesFM](https://github.com/vinli0921/vTSFM/pull/102). [Admission policies and A100 measurements](docs/numerical-admission.md)
+Use `--forecast-limits FILE` to tighten these limits. The A100 capacity probes
+establish the tested envelopes. [Admission policies and A100 measurements](docs/numerical-admission.md)
+
+Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
+with four slots and 846 ms with sixteen. See the
+[numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
+The wider TimesFM profile is tracked in [PR #102](https://github.com/vinli0921/vTSFM/pull/102).
 
 TimesFM also supports experimental forecast-block continuous batching:
 
