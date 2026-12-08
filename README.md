@@ -41,7 +41,13 @@ The report and presentation in `deliverables/` are the same files uploaded to Co
 
 ## 1. Problem Statement
 
-[Team to write, 2 to 4 sentences: workload and system (inference serving of time-series foundation models in vLLM), why it matters, and the bottleneck targeted.]
+We optimize **inference** serving of three pretrained time-series foundation
+models (TimesFM 2.5, Toto 2 and Moirai 2.0 small) behind a vLLM-based HTTP server
+on one A100. Industrial monitoring sends bursts of small forecast requests, and
+the stock way to serve these models runs one request per model call. At batch
+size 1 the GPU is busy for only 16 to 27% of each request, because Python
+dispatch and thousands of kernel launches dominate. Our target is that
+host-side overhead.
 
 ---
 
@@ -71,21 +77,23 @@ The report and presentation in `deliverables/` are the same files uploaded to Co
 
 - **Baseline:** each model's native upstream forecast served by a single-worker
   FastAPI server behind the same HTTP request format, FP32, one upstream call at a time.
-- **Bottleneck:** [Team to write.] Profiler evidence (Nsight Systems, A100, batch 1):
-  GPU busy 16 to 27% of each request; about 11,000 kernel launches per TimesFM
-  forecast, 3,200 for Toto and 1,200 for Moirai; at batch 64 over HTTP, request
-  parsing takes about 80 to 87 ms per request.
+- **Bottleneck:** host-side compute. Nsight Systems shows the GPU busy for only
+  16 to 27% of a batch-1 request. The rest is Python and PyTorch dispatch plus
+  about 11,000 (TimesFM), 3,200 (Toto) and 1,200 (Moirai) small kernel launches
+  per forecast. Serving is therefore host-bound: each model call pays a fixed
+  CPU cost, which caps throughput near 1/latency while the GPU idles. At batch 64
+  over HTTP, request parsing adds about 80 to 87 ms per request.
   ([Nsight report](docs/baselines/2026-11-10-nsight-host-overhead/README.md))
 
 | Hypothesis | Optimization | Predicted effect | Measured effect (A100) |
 | --- | --- | --- | --- |
-| [Team to write] | vLLM scheduling with cross-request fusion (4 slots) | [Team to write] | 3.6x (TimesFM), 3.5x (Toto), 2.8x (Moirai) vs 1 slot at 80 req/s |
-| [Team to write] | Full-forecast CUDA graph replay (TimesFM B2/C512/H1024) | [Team to write] | 4.6x (dense), 5.4x (paged) |
-| [Team to write] | Toto fast unit scaling | [Team to write] | 1.64x to 1.74x |
-| [Team to write] | Moirai fused univariate SDPA | [Team to write] | 1.26x median (up to 1.74x), up to 7.3 GB less peak memory, avoids OOM at B256/C7168 |
-| [Team to write] | Batched Toto anomaly calibration | [Team to write] | 286.1 s to 61.0 s (4.69x), identical anomalies |
-| [Team to write] | TimesFM continuous block batching | [Team to write] | 1.75x on bursty load, 0.83x on saturated load vs whole-forecast |
-| [Team to write] | `torch.compile` | [Team to write] | 0.78x to 0.97x at B1/C512 (slower) |
+| Host cost is per model call, not per series, so fusing ready requests into one call shares that cost; batch-64 profiling showed spare GPU capacity | vLLM scheduling with cross-request fusion (4 slots) | Close to 4x throughput at saturation with 4 slots, smaller when arrivals are sparse or shapes mismatch | 3.6x (TimesFM), 3.5x (Toto), 2.8x (Moirai) vs 1 slot at 80 req/s |
+| Replaying a captured graph replaces about 11,000 launches with one, so latency should fall toward GPU-busy time | Full-forecast CUDA graph replay (TimesFM B2/C512/H1024) | Several times lower latency at a fixed shape, for a small amount of extra graph memory | 4.6x (dense), 5.4x (paged) |
+| cProfile showed most of Toto's 72 ms batch-1 wall time in unit-scaling autograd wrappers, with only 9.7 ms of kernels | Toto fast unit scaling | Batch-1 latency down by at least about 30 ms, about 1.7x | 1.64x to 1.74x |
+| For univariate rows the variate bias is constant per head, so the dense attention path and its quadratic bias tensor can be dropped for fused SDPA | Moirai fused univariate SDPA | Large peak-memory cut at long context, modest latency gain | 1.26x median (up to 1.74x), up to 7.3 GB less peak memory, avoids OOM at B256/C7168 |
+| Conformal calibration runs many growing-origin forecasts one at a time with the GPU mostly idle, so batching them amortizes the per-call cost | Batched Toto anomaly calibration | Several times lower wall time, with some extra memory | 286.1 s to 61.0 s (4.69x), identical anomalies |
+| Yielding at decode-block boundaries lets short and late requests join without waiting for long ones | TimesFM continuous block batching | Wins on bursty or mixed-horizon traffic; about break-even or worse when saturated with same-shape requests | 1.75x on bursty load, 0.83x on saturated load vs whole-forecast |
+| Inductor fuses elementwise kernels, which should reduce the launch count | `torch.compile` | Modest gain, about 10% | 0.78x to 0.97x at B1/C512 (slower) |
 
 ---
 
@@ -113,7 +121,9 @@ FP32 inference with TF32 off; three rounds of 100 requests per point; seeded
 Poisson arrivals for offered-load runs; startup, warm-ups and numerical checks
 are excluded from timed samples. Throughput is completed requests over wall time; reported throughput is the median over the three rounds.
 
-**Headline result (one sentence):** [Team to write.]
+**Headline result:** on one A100-40GB, vTSFM's cross-request fusion serves TimesFM
+at 42.1 req/s at 80 req/s offered load, 7.1x a FastAPI server running the upstream
+model (5.9 req/s), and every response matches the native model within 1e-4.
 
 ---
 
@@ -234,15 +244,29 @@ independent native FP32 forecast from the pinned upstream model at
 timed requests ([report](docs/baselines/2026-11-29-cross-engine/report.md)).
 Batched anomaly calibration flagged the same 8 anomalies with bit-identical residuals.
 
-**Observations** *(team to write the explanations)*:
+**Observations:**
 
-- **[Optimization 1]:** [measured effect] because [reason supported by profiling].
-- **[Optimization 2]:** [measured effect] because [reason].
-- **Trade-offs:** [team to write].
-- **What did not work:** [team to write]. Measured regressions to discuss: `torch.compile`
-  0.78x to 0.97x at B1/C512; continuous block batching 0.83x vs whole-forecast on
-  saturated load; packed flip decoding 1.97x but 69 of 4,320 parity misses;
-  Moirai vTSFM vs FastAPI 0.97x at B1; TimesFM TF32 and Toto BF16 failed parity.
+- **Fusion (3.6x TimesFM, 3.5x Toto, 2.8x Moirai, 4 slots vs 1 at 80 req/s):** it
+  works because host overhead is per call; at batch 1 the GPU was 16 to 27% busy,
+  and batching shifts work onto the idle GPU. Gains shrink to 5 to 17% on
+  mixed-size traffic, where fewer requests share a shape.
+- **CUDA graph replay (4.6x dense, 5.4x paged):** it removes the roughly 11,000
+  per-forecast launches that Nsight identified. Paged KV went from slower than
+  dense in eager mode to faster under graphs, which shows host dispatch had been
+  hiding its kernel efficiency.
+- **Toto fast unit scaling (1.64x to 1.74x):** it removes Python autograd wrapper
+  overhead that cProfile identified as the main cost; outputs are bit-identical.
+- **Trade-offs:** batched calibration uses 434 MiB more peak memory. CUDA graphs
+  only apply to the captured shape and hold private graph memory. Fused Moirai
+  attention cuts memory but must stay opt-in. Reduced precision is not free:
+  TimesFM TF32 and Toto BF16 failed parity.
+- **What did not work:** `torch.compile` was 0.78x to 0.97x at B1/C512, because
+  compiling only the inner modules leaves outer dispatch eager and adds guard
+  transitions. Continuous block batching was 0.83x on saturated load, since
+  unshared per-block steps add overhead when whole forecasts already batch fully.
+  Packed flip decoding gave 1.97x but had 69 of 4,320 parity misses, so it is not
+  safe by default. Moirai was 0.97x vs FastAPI at B1, because it is already the
+  cheapest model with the least overhead to remove at batch 1.
 
 ---
 
@@ -255,7 +279,7 @@ Batched anomaly calibration flagged the same 8 anomalies with bit-identical resi
 
 | Tool | What we used it for | Files or sections affected | How we checked the result |
 | --- | --- | --- | --- |
-| Claude Code, Codex | Information sourcing, debugging and polishing | Implementation code, benchmark scripts, docs and this README | Structure and design were human-generated; implementation was AI-assisted and reviewed by humans |
+| Claude Code, Codex | Information sourcing, debugging and polishing; Claude Code also wrote first drafts of the README analysis text, which team members reviewed and approved | Implementation code, benchmark scripts, docs and this README | Structure and design were human-generated; implementation was AI-assisted and reviewed by humans |
 | Antigravity | Porting the slide template to our presentation slides | Presentation slides | Structure and design were human-generated; slide formatting was AI-assisted and visually reviewed by humans |
 
 By submitting, the team confirms that the analysis, interpretations, and conclusions are our own and that all AI assistance is disclosed above.
