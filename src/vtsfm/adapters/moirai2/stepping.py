@@ -13,10 +13,10 @@ import torch
 from uni2ts.model.moirai2 import Moirai2Forecast
 
 from .admission import DEFAULT_LIMITS, OUTPUT_BLOCK_SIZE, PATCH_SIZE
+from .spec import BLOCK_GRAPH_ENV
 
 # Pinned uni2ts cfd46d45. Its forward defines the quantile recurrence reproduced here.
 _FORWARD_SHA256 = 'eb826593fd54756927e4e15a5bab8dce97c43e905ca8dc2ce8520bea82d2a086'
-BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
 
 
 @dataclass

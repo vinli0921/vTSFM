@@ -301,6 +301,30 @@ def test_toto_blocks_reject_prefill_grouping_and_whole_forecast_ceiling(monkeypa
         build_vllm_command(adapter='toto2', continuous_batching=True, forecast_limits=str(limits))
 
 
+@pytest.mark.parametrize('graph', [None, '1'])
+def test_moirai_block_dry_run_shows_opt_ins_without_loading_runtime(monkeypatch, graph):
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'upstream')
+    monkeypatch.delenv('VTSFM_PREFILL_GROUP_STEPS', raising=False)
+    graph_key = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
+    if graph is None:
+        monkeypatch.delenv(graph_key, raising=False)
+    else:
+        monkeypatch.setenv(graph_key, graph)
+    script = '''
+import sys
+from vtsfm.cli import main
+main(['serve', '--adapter', 'moirai2', '--continuous-batching',
+      '--forecast-execution', 'eager', '--forecast-precision', 'fp32', '--dry-run'])
+assert not {'torch', 'vllm', 'uni2ts'} & sys.modules.keys()
+assert 'vtsfm.adapters.moirai2.stepping' not in sys.modules
+'''
+    process = subprocess.run([sys.executable, '-c', script], check=True, capture_output=True, text=True)
+    environment = json.loads(process.stdout)['environment']
+    assert environment['VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS'] == '1'
+    assert environment.get(graph_key) == graph
+
+
 @pytest.mark.parametrize('mode,triton_precision', [
     ('dense-graph', None), ('paged-graph', 'ieee'),
     ('dense-eager', None), ('paged-eager', 'ieee'),

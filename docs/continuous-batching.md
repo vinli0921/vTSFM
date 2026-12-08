@@ -112,8 +112,18 @@ select both `vtsfm.block_worker.ForecastBlockWorker` and
 `vtsfm.continuous_scheduler.ForecastBlockScheduler`, enable chunked prefill,
 disable async scheduling and consistently set `VTSFM_CONTINUOUS_BATCHING=1`.
 HTTP is the primary validated block interface; default offline calls retain
-whole forecasts. Only TimesFM advertises block capability. Toto/Moirai retain
-their existing whole-forecast paths.
+whole forecasts. TimesFM and Moirai advertise block capability. Toto serves
+whole forecasts.
+
+### Moirai 2 opt-in
+
+Moirai's experimental block path uses the same scheduler and worker with its
+own 64-point forecast rounds and request-local geometry. Enable it with
+`VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=1` and `--continuous-batching`. Set
+`VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH=1` to replay eligible recursive rounds.
+Direct launches also need the blocks opt-in. The
+[Moirai A100 results](baselines/2026-11-25-moirai-forecast-blocks/README.md)
+document the geometry, guards, and validation commands.
 
 ## Budgets and fairness
 

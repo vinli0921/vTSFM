@@ -119,7 +119,7 @@ def test_native_parity_staggered_arrivals_cancellation_and_capacity(gpu, tmp_pat
 
 @pytest.mark.skipif(os.environ.get('VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH') != '1',
                     reason='Enable the experimental Moirai recursive graph')
-def test_moirai_graph_replays_changed_histories_and_recovers_after_fallback(gpu, tmp_path, monkeypatch):
+def test_moirai_graph_replay_cancellation_and_max_fallback(gpu, tmp_path, monkeypatch):
     from model_integration_support import compare_response
 
     monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
@@ -128,6 +128,7 @@ def test_moirai_graph_replays_changed_histories_and_recovers_after_fallback(gpu,
         'first': _case('first', (512, 512), -1., horizon=1024, quantiles=levels),
         'changed': _case('changed', (512, 512), 3., horizon=1024, quantiles=levels),
         'fallback': _case('fallback', (1536,), 1., horizon=129, quantiles=levels),
+        'max': _case('max', (7168,) * 8, -0.5, horizon=1024, quantiles=levels),
     }
     cases, native = tmp_path / 'cases.json', tmp_path / 'native.json'
     cases.write_text(json.dumps([{'name': label, 'data': request} for label, request in data.items()]))
@@ -136,12 +137,63 @@ def test_moirai_graph_replays_changed_histories_and_recovers_after_fallback(gpu,
                    env={**os.environ, 'VTSFM_TEST_PRECISION': 'fp32', 'NVIDIA_TF32_OVERRIDE': '0'})
     expected = {r['case']['name']: r['expected'] for r in json.loads(native.read_text())['cases']}
     assert expected['first'] != expected['changed']
+    checks = []
 
     with _server(tmp_path / 'worker', gpu, adapter='moirai2') as server:
+        def check(label, request_id):
+            observed = _post(server['url'], server['model'], request_id, data[label])
+            checks.append(compare_response({'data': {'predictions': observed}},
+                                           {'name': label, 'data': data[label]}, expected[label],
+                                           atol=1e-4, rtol=1e-4))
+            assert _empty(server)['tensor_bytes'] == 0
+
         assert _rpc(server, 'moirai_block_graph_replays')['replays'] == 0
         for i, (label, replays) in enumerate((('first', 15), ('changed', 30), ('fallback', 30), ('first', 45))):
-            observed = _post(server['url'], server['model'], f'graph-{i}', data[label])
-            compare_response({'data': {'predictions': observed}}, {'name': label, 'data': data[label]},
-                             expected[label], atol=1e-4, rtol=1e-4)
+            check(label, f'graph-{i}')
             assert _rpc(server, 'moirai_block_graph_replays')['replays'] == replays
-            assert _empty(server)['tensor_bytes'] == 0
+
+        before_cancel = _rpc(server, 'bench_memory_stats')
+        # The probe pauses after advance returns, after it submits the first graph replay.
+        _arm(server, 'decode')
+        connection = _disconnectable(server['url'], server['model'], 'cancel-graph', data['changed'])
+        try:
+            _wait(lambda: (server['gate'] / 'decode-entered').exists(), 'Graph decode gate was not reached')
+            connection.shutdown(socket.SHUT_RDWR)
+            connection.close()
+            _wait(lambda: 'Aborted request(s) pooling-cancel-graph-' in server['log'].read_text(errors='replace'),
+                  'Client disconnect did not abort the graph request')
+        finally:
+            _release(server)
+            connection.close()
+
+        canceled_state = _empty(server)
+        assert canceled_state['tensor_bytes'] == 0
+        events = _events(server['trace'])
+        assert any(e.get('reason') == 'cancel' and 'pooling-cancel-graph' in e['request_ids'] for e in events)
+        assert all('pooling-cancel-graph' not in e.get('finished_ids', []) for e in events)
+        canceled_replays = _rpc(server, 'moirai_block_graph_replays')['replays']
+        assert 45 < canceled_replays < 60
+        after_cancel = _rpc(server, 'bench_memory_stats')
+        assert after_cancel['allocated_bytes'] == before_cancel['allocated_bytes']
+
+        # Exercise the maximum eager fallback while the worker still owns the graph.
+        maximum_waves = []
+        for i in range(3):
+            _rpc(server, 'bench_memory_reset')
+            check('max', f'graph-resident-max-{i}')
+            assert _rpc(server, 'moirai_block_graph_replays')['replays'] == canceled_replays
+            maximum_waves.append(_rpc(server, 'bench_memory_stats'))
+        assert len({wave['allocated_bytes'] for wave in maximum_waves}) == 1
+
+        check('first', 'graph-after-max')
+        final_replays = _rpc(server, 'moirai_block_graph_replays')['replays']
+        assert final_replays == canceled_replays + 15
+        after_recovery = _rpc(server, 'bench_memory_stats')
+        assert after_recovery['allocated_bytes'] == maximum_waves[-1]['allocated_bytes']
+
+    (tmp_path / 'moirai-graph-evidence.json').write_text(json.dumps({
+        'native_parity': checks, 'replays_after_cancel': canceled_replays,
+        'canceled_state': canceled_state, 'allocator_before_cancel': before_cancel,
+        'allocator_after_cancel': after_cancel, 'maximum_wave_allocator': maximum_waves,
+        'replays_after_recovery': final_replays, 'allocator_after_recovery': after_recovery,
+    }, indent=2))

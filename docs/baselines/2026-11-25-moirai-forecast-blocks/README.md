@@ -76,6 +76,23 @@ The worker captures on the first matching recursive round and retains one
 fixed graph for subsequent matching requests. Warmup excludes capture from the
 timed comparison. Ordinary Moirai serving continues to use whole forecasts.
 
+### Same-worker cancellation and maximum fallback
+
+Both HTTP lifecycle tests passed on the A100 at `32820c69`. In the graph
+test, the client disconnected after one recursive replay, and the worker
+released all request tensors, cache bytes and scheduler slots. The same
+worker kept its graph resident through three eager B8/C7168/H1024 fallbacks.
+Those forecasts exactly matched all 221,184 native values at `atol=rtol=1e-4`
+and added zero replays. A subsequent request with a different history matched
+native and executed all 15 graph replays.
+
+Live Torch allocation returned to 67,082,240 bytes after cancellation,
+each fallback and the last replay. Peak allocation per maximum wave was
+1,964,952,576 bytes. Torch reserved 2,302,672,896 bytes after the first maximum
+wave and held that amount through the remaining waves and the last replay.
+The GPU process check found no foreign work and no remaining processes at exit.
+The team evidence is under `hpml:~/vtsfm-final-20261125/blocks/optimization-106/graph-cancel-max.46tdBQ`.
+
 ## Reproduce on an idle Linux A100
 
 From the repository root, reserve the GPU with the other users of the node. Use the pinned model environment and choose a new output directory for each run.
@@ -95,7 +112,7 @@ export VTSFM_PRECISION=fp32 VTSFM_TEST_PRECISION=fp32 VTSFM_FORECAST_EXECUTION=e
 export VTSFM_MOIRAI_ATTENTION=upstream OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 VTSFM_TEST_ADAPTER=moirai2 VTSFM_MOIRAI_BLOCK_CHECKPOINT=cuda \
   "$py" -m pytest -q tests/test_moirai_stepping.py
-VTSFM_RUN_MOIRAI_CONTINUOUS=1 \
+VTSFM_RUN_MOIRAI_CONTINUOUS=1 VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH=1 \
   "$py" -m pytest -q tests/test_moirai_continuous.py
 "$py" "$qual" oracle "$fixture" "$out/native.json"
 "$py" "$qual" replay "$fixture" "$out/native.json" "$out/ab" --modes whole,continuous
