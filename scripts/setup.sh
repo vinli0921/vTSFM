@@ -36,7 +36,11 @@ while [[ $# -gt 0 ]]; do
     --adapter) adapter="${2:?--adapter requires a value}"; shift ;;
     --adapter=*) adapter="${1#*=}" ;;
     --recipes) recipes="${2:?--recipes requires a value}"; shift ;;
-    --recipes=*) recipes="${1#*=}" ;;
+    --recipes=*)
+      recipes="${1#*=}"
+      # An empty value would silently fall back to the default Chronos setup.
+      if [[ -z "$recipes" ]]; then printf -- '--recipes requires a value\n' >&2; usage >&2; exit 2; fi
+      ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown setup option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
