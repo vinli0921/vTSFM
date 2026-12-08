@@ -24,7 +24,7 @@
 - **Vincent Li:** [statement]
 - **Tony [Last name]:** [statement]
 - **Taylor [Last name]:** [statement]
-- **Jiahao Chen Zhou:** [statement]
+- **Jiahao Chen Zhou:** I built the baseline profiling harness and led the measurement and bottleneck steps, including the Nsight Systems breakdown of per-request host overhead (`benchmarks/nsight/`) on the A6000 and A100. From those findings I implemented model-specific optimizations: batching TimesFM’s normal and sign-flipped decodes in one call, bypassing Toto’s unit-scaling autograd wrappers at inference, and fused univariate attention for Moirai (`src/vtsfm/adapters/`). I also worked on scheduler-level fusion of whole forecasts and on numerical parity with the native models. Finally, I ran the A100 re-measurement round and built the W&B dashboard and report that the results table comes from.
 
 ## Submission Links
 
