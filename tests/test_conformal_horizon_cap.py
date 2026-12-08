@@ -1,5 +1,8 @@
 """Capped calibration (#19) must keep every residual sktime's intervals read."""
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
@@ -151,3 +154,53 @@ def test_capped_fit_keeps_no_origin_forecasters(with_callback):
     uncapped = BatchedConformalIntervals(ContextForecaster(), initial_window=5,
                                          batch_predict=RecordingBatch()).fit(y, fh=[1, 2])
     assert len(uncapped.forecasters_) == 25
+
+
+class LiveCounter(ContextForecaster):
+    """Tracks how many fitted instances are still reachable when each fit starts."""
+
+    live = peak = 0
+
+    def _fit(self, y, X=None, fh=None):
+        gc.collect()  # Count reachable forecasters, not uncollected garbage.
+        LiveCounter.live += 1
+        LiveCounter.peak = max(LiveCounter.peak, LiveCounter.live)
+        weakref.finalize(self, LiveCounter._release)
+        return super()._fit(y, X, fh)
+
+    @staticmethod
+    def _release():
+        LiveCounter.live -= 1
+
+
+def test_serial_capped_calibration_holds_one_origin_forecaster():
+    """Wrappers that load weights per fit must not hold a batch of origin copies."""
+    y = pd.Series(np.arange(30, dtype=float) ** 1.1, name='sensor')
+    LiveCounter.live = LiveCounter.peak = 0
+    BatchedConformalIntervals(LiveCounter(), initial_window=5, batch_size=7,
+                              cap_calibration_horizon=True).fit(y, fh=[1, 2])
+    # The full-history forecaster plus the current calibration origin.
+    assert LiveCounter.peak == 2
+
+
+class DrawingForecaster(ContextForecaster):
+    """Draws one random number per fit and one per predict call."""
+
+    def _fit(self, y, X=None, fh=None):
+        self.shift = np.random.normal()
+        return super()._fit(y, X, fh)
+
+    def _predict(self, fh, X=None):
+        return super()._predict(fh, X) + self.shift + np.random.normal()
+
+
+def test_serial_capped_calibration_keeps_native_random_draw_order():
+    y = pd.Series(np.arange(30, dtype=float) ** 1.1, name='sensor')
+    np.random.seed(3)
+    original = ConformalIntervals(DrawingForecaster(), initial_window=5).fit(y, fh=[1, 2])
+    np.random.seed(3)
+    capped = BatchedConformalIntervals(DrawingForecaster(), initial_window=5, batch_size=7,
+                                       cap_calibration_horizon=True).fit(y, fh=[1, 2])
+    full, short = original.residuals_matrix_.to_numpy(), capped.residuals_matrix_.to_numpy()
+    for offset in [1, 2]:
+        np.testing.assert_array_equal(np.diagonal(short, offset), np.diagonal(full, offset))

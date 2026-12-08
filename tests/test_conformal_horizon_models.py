@@ -86,9 +86,17 @@ def build(spec):
     return getattr(importlib.import_module(module), name)(**spec['params'])
 
 
+# Devices Moirai's predictors actually ran on, one entry per predictor created.
+PREDICTION_DEVICES = []
+
+
 def forecast(context, steps):
+    created = len(PREDICTION_DEVICES)
     fitted = build(card()).fit(context, fh=list(range(1, steps + 1)))
-    return fitted.predict().to_numpy(dtype=float)
+    values = fitted.predict().to_numpy(dtype=float)
+    if ADAPTER == 'moirai2':
+        assert len(PREDICTION_DEVICES) > created, 'Moirai prediction bypassed the device check'
+    return values
 
 
 def _git(*arguments):
@@ -129,6 +137,39 @@ def results_file():
     path = RESULTS / f'{ADAPTER}{suffix}.json'
     path.write_text(json.dumps(RECORD, indent=2, default=str) + '\n')
     print(f'wrote {path}')
+
+
+@pytest.fixture(scope='module', autouse=True)
+def moirai_prediction_device():
+    """Run Moirai's predictor on DEVICE and fail if it runs anywhere else.
+
+    sktime 1.2.0's wrapper never applies ``map_location`` to ``Salesforce/...``
+    checkpoints, and its predictor uses gluonts' ``device="auto"``, which picks CUDA
+    whenever it is visible. Without this, a CPU run on a GPU host would predict on
+    the GPU and record the timing as CPU.
+    """
+    if ADAPTER != 'moirai2':
+        yield
+        return
+    from sktime.libs.uni2ts.moirai2_forecast import Moirai2Forecast
+
+    original = Moirai2Forecast.create_predictor
+    expected = torch.device(DEVICE).type
+
+    def create_predictor(self, batch_size, device='auto'):
+        predictor = original(self, batch_size, device=DEVICE if device == 'auto' else device)
+        actual = next(predictor.prediction_net.parameters()).device.type
+        PREDICTION_DEVICES.append(actual)
+        RECORD['prediction_devices'] = sorted(set(PREDICTION_DEVICES))
+        if actual != expected:
+            raise RuntimeError(f'Moirai predicts on {actual}, but VTSFM_RECIPE_DEVICE={DEVICE}')
+        return predictor
+
+    Moirai2Forecast.create_predictor = create_predictor
+    try:
+        yield
+    finally:
+        Moirai2Forecast.create_predictor = original
 
 
 @pytest.mark.parametrize('cutoff', CUTOFFS)
@@ -214,7 +255,10 @@ def test_capped_chiller6_recipe_labels(composition):
         callback = TotoCalibrationBatcher()
     RECORD['recipe']['capped_batch_callback'] = type(callback).__name__ if callback else None
     factory = partial(BatchedConformalIntervals, cap_calibration_horizon=True, batch_predict=callback)
+    created = len(PREDICTION_DEVICES)
     capped = _run(composition, recipe, 'capped', conformal_factory=factory)
+    if ADAPTER == 'moirai2':
+        assert len(PREDICTION_DEVICES) > created, 'Moirai recipe bypassed the device check'
     print(f'{ADAPTER} capped recipe: {RECORD["recipe"]["capped"]}')
     assert capped['n_observations'] == HORIZON + 2048
     # The uncapped recipe asks TimesFM for 1,844 steps (above its 128-point head)

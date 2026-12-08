@@ -66,7 +66,10 @@ class BatchedConformalIntervals(ConformalIntervals):
     reads, instead of the whole remaining history. Residual-matrix entries
     beyond that lead stay NaN. The cap works with or without a callback; it
     requires a known positive horizon, and a later interval request that needs a
-    longer lead raises instead of reading the missing residuals.
+    longer lead raises instead of reading the missing residuals. Without a
+    callback, each origin is fitted, scored and released before the next fit, so
+    at most one calibration forecaster is alive at a time; ``batch_size`` bounds
+    only callback batches.
 
     With no callback and no cap, or with covariates, origin sampling, explicit
     ``n_jobs``, updates or a multi-index series, sktime's original uncapped
@@ -116,6 +119,19 @@ class BatchedConformalIntervals(ConformalIntervals):
         index = y.iloc[first:].index
         residuals = pd.DataFrame(index=index, columns=index, dtype=float)
 
+        if batch_predict is None:
+            # Serial capped calibration (horizon is set here): fit, score and release
+            # each origin before fitting the next, as sktime's native loop does. A
+            # wrapper that loads weights on every fit (sktime's Moirai 2) then holds
+            # one calibration copy beside the full-history model, and forecasters that
+            # draw random numbers in both fit and predict keep sktime's draw order.
+            for origin in range(first, len(y)):
+                target = y.iloc[origin:origin + horizon]
+                fitted = forecaster.clone().fit(y.iloc[:origin], fh=target.index)
+                residuals.loc[y.index[origin]] = fitted.predict_residuals(target)
+                del fitted  # Otherwise it stays alive through the next origin's fit.
+            return residuals
+
         for start in range(first, len(y), self.batch_size):
             origins = range(start, min(start + self.batch_size, len(y)))
             clones, targets = [], []
@@ -124,17 +140,13 @@ class BatchedConformalIntervals(ConformalIntervals):
                 fitted = forecaster.clone().fit(y.iloc[:origin], fh=target.index)
                 clones.append(fitted)
                 targets.append(target)
-            if batch_predict is None:
-                # Serial capped calibration: sktime's own fit/predict_residuals per origin.
-                predictions = (None,) * len(clones)
+            result = batch_predict(tuple(clones), tuple(target.index for target in targets))
+            try:
+                iterator = iter(result)
+            except TypeError:
+                predictions = ()
             else:
-                result = batch_predict(tuple(clones), tuple(target.index for target in targets))
-                try:
-                    iterator = iter(result)
-                except TypeError:
-                    predictions = ()
-                else:
-                    predictions = tuple(iterator)
+                predictions = tuple(iterator)
             if len(predictions) != len(clones):
                 predictions = (None,) * len(clones)
             for origin, fitted, target, prediction in zip(origins, clones, targets, predictions):
