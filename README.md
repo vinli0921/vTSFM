@@ -277,4 +277,4 @@ and datasets keep their own terms; see [third-party notices](THIRD_PARTY_NOTICES
 }
 ```
 
-**Contact:** open a GitHub Issue or email [team contact].
+**Contact:** open a GitHub Issue or email jc6980@columbia.edu.
