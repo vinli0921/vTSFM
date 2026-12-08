@@ -172,6 +172,9 @@ def _supports_split_linear(context, observed, horizon):
 
 def _install_split_linear(model):
     """Keep each Linear's native per-sign GEMM geometry inside a packed decode."""
+    # Keep these per-instance forward overrides eager-only. They read a ContextVar
+    # set for each decode. Compilation can specialize the Python branch, and
+    # CUDA Graph replay runs the kernels selected during capture.
     active_rows = ContextVar('timesfm_split_linear_rows', default=0)
 
     def wrap(linear):
