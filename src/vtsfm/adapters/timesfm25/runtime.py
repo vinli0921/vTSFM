@@ -97,7 +97,8 @@ class TimesFMRuntime:
         if policy is not None:
             quantiles = policy.try_forecast(context, key.prediction_length, prevalidated=True)
         if quantiles is None:
-            quantiles = self._forecast(context, observed, key.prediction_length)
+            split_flips = True if policy is not None and policy.split_flips else None
+            quantiles = self._forecast(context, observed, key.prediction_length, split_flips=split_flips)
         return ExecutionResult(batch, torch.stack([
             quantiles[:, FORECAST_SETTINGS.quantiles.index(level)] for level in key.quantile_levels
         ], dim=1))
