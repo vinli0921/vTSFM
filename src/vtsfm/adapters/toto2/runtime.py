@@ -12,6 +12,7 @@ from vtsfm.precision import configure_precision
 from vtsfm.compilation import compile_core, compile_method, execution_mode
 
 from . import fast_scaling
+from .graph_config import GRAPH_SHAPE_ENV
 from .spec import (
     DECODE_BLOCK_SIZE, FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TOTO2, compile_scope, unit_scaling_mode,
 )
@@ -38,10 +39,14 @@ class TotoRuntime:
             prepare_native_rotary_tables(self.model, RotaryProjection)
         # Inference-only unit-scaling shims (#74); set
         # VTSFM_TOTO_FAST_UNIT_SCALING=0 to keep the upstream autograd wrappers.
+        self.fixed_forecast = None
         self.unit_scaling_mode = unit_scaling_mode(os.environ)
         self.fast_unit_scaling = self.unit_scaling_mode != '0'
         if self.fast_unit_scaling:
-            fast_scaling.install()
+            installed = fast_scaling.install()
+            if (GRAPH_SHAPE_ENV in os.environ
+                    and set(installed) != set(fast_scaling.PINNED_SCALE_SOURCES)):
+                raise ValueError('Toto CUDA graphs require both pinned unit-scaling sources')
         if scope == 'whole':
             # Both single-request forecast() and cross-request execute() call this
             # tensor boundary, including mask preparation and recursive decoding.
@@ -52,7 +57,7 @@ class TotoRuntime:
     @torch.inference_mode()
     def forecast(self, context, horizon):
         context = context.to(device=next(self.model.parameters()).device, dtype=torch.float32)
-        return self._forecast(context, torch.isfinite(context), horizon)
+        return self._run_forecast(context, torch.isfinite(context), horizon)
 
     @torch.inference_mode()
     def execute(self, batch: PreparedBatch) -> ExecutionResult:
@@ -77,9 +82,16 @@ class TotoRuntime:
         if not torch.isfinite(context[observed]).all():
             raise ValueError('Observed Toto history values must be finite')
 
-        quantiles = self._forecast(context, observed, key.prediction_length)
+        quantiles = self._run_forecast(context, observed, key.prediction_length)
         channels = [FORECAST_SETTINGS.quantiles.index(level) for level in key.quantile_levels]
         return ExecutionResult(batch, quantiles[:, channels])
+
+    def _run_forecast(self, context, observed, horizon):
+        if self.fixed_forecast is not None:
+            output = self.fixed_forecast.try_forecast(context, observed, horizon)
+            if output is not None:
+                return output
+        return self._forecast(context, observed, horizon)
 
     def _forecast(self, context, observed, horizon):
         """[rows, width] values and mask on the model device -> [rows, 9, horizon]."""
