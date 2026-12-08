@@ -1,6 +1,8 @@
 """CPU-safe opt-in settings for Toto's fixed-shape CUDA graph."""
 
-from .admission import forecast_cost
+from dataclasses import fields
+
+from .admission import DEFAULT_LIMITS, forecast_cost
 
 GRAPH_SHAPE_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_SHAPE'
 FAST_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
@@ -22,6 +24,10 @@ def parse_graph_shape(value):
 
 
 def validate_graph_shape(shape, limits):
+    # The wider eager envelope was measured without a resident graph pool.
+    for field in fields(DEFAULT_LIMITS):
+        if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
+            raise ValueError(f'Toto CUDA graphs require the default numerical admission ceiling ({field.name})')
     rows, width, horizon = shape
     if rows > limits.max_request_rows or width > limits.max_context or horizon > limits.max_horizon:
         raise ValueError('Toto graph shape exceeds the numerical admission limits')

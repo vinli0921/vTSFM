@@ -114,6 +114,27 @@ the requested quantiles and item IDs, without a synthetic `mean` field. Covariat
 cross-learning, and multivariate targets are rejected. Context limits are 8192 for
 TimesFM/Toto and 7168 for Moirai, reserving room for the prediction horizon.
 
+Equal-length series can instead be sent in one optional compact field, which
+avoids building one Python float per observation while the request is parsed
+([#73](https://github.com/vinli0921/vTSFM/issues/73)). JSON lists remain the
+default; send either `inputs` or `inputs_b64`, not both:
+
+```python
+import base64
+import numpy as np
+
+targets = np.asarray([[1.0, 2.5, 3.0], [4.0, 5.0, 6.0]], dtype='<f4')  # [rows, width]
+data = {'inputs_b64': {'data': base64.b64encode(targets.tobytes()).decode('ascii'),
+                       'shape': list(targets.shape), 'item_ids': ['a', 'b']},  # item_ids optional
+        'parameters': {'prediction_length': 96}}
+```
+
+`data` holds little-endian FP32 values in row-major order. Values must be finite
+(there is no missing-value encoding, as with JSON lists), and the same context,
+admission and error rules apply. Ragged series stay on JSON lists. Responses are
+unchanged. `vtsfm.adapters.forecast.encode_inputs_b64` builds this object from
+lists using the server's own FP32 cast.
+
 TimesFM keeps histories and forecast tensors on the model device and uses the
 pinned upstream decoder. It preserves the reference normalization, continuous
 quantile head, flip invariance, positivity, and crossing correction.
@@ -144,8 +165,13 @@ to tighten the policy; see [numerical admission](docs/numerical-admission.md) fo
 defaults, errors, memory measurements, and the manual GPU suite. Toto and Moirai
 also have model-specific policies and bounded whole-forecast batching, qualified
 on the reference A100. Request caps are 16 series for Toto and eight for Moirai,
-with at most four scheduled requests. These finite probes establish the tested
+with a default ceiling of four scheduled requests. These finite probes establish the tested
 envelope; they do not establish a throughput speedup.
+
+Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
+with four slots and 846 ms with sixteen. See the
+[numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
 
 TimesFM also supports experimental forecast-block continuous batching:
 
@@ -180,7 +206,8 @@ The worker captures one FP32 graph at startup and uses eager execution for other
 shapes. The same `/pooling` schema accepts ragged histories if the widest
 history still matches the captured width. The graph uses stride-aware unit
 scaling with TF32 disabled. Its private CUDA memory stays resident until
-worker shutdown, including during eager fallback.
+worker shutdown, including during eager fallback. The graph uses the default
+numerical admission ceiling and supports tighter request limits.
 
 Toto uses Python 3.12.12 and a pinned upstream revision. Moirai keeps its
 NumPy 1.26 dependencies and explicitly overrides its Torch
