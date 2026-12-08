@@ -255,8 +255,8 @@ Batched anomaly calibration flagged the same 8 anomalies with bit-identical resi
 
 | Tool | What we used it for | Files or sections affected | How we checked the result |
 | --- | --- | --- | --- |
-| Claude Code | Information sourcing, debugging and polishing | Implementation code, benchmark scripts, docs and this README | Structure and design were human-generated; implementation was AI-assisted and reviewed by humans |
-| [Tool] | [use] | [files] | [check] |
+| Claude Code, Codex | Information sourcing, debugging and polishing | Implementation code, benchmark scripts, docs and this README | Structure and design were human-generated; implementation was AI-assisted and reviewed by humans |
+| Antigravity | Porting the slide template to our presentation slides | Presentation slides | Structure and design were human-generated; slide formatting was AI-assisted and visually reviewed by humans |
 
 By submitting, the team confirms that the analysis, interpretations, and conclusions are our own and that all AI assistance is disclosed above.
 
