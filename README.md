@@ -15,7 +15,7 @@
   - Vincent Li ([UNI], GitHub: [@vinli0921](https://github.com/vinli0921)): [main contribution]
   - Tony [Last name] ([UNI], GitHub: [@TonyChen06](https://github.com/TonyChen06)): [main contribution]
   - Taylor [Last name] ([UNI], GitHub: [@tlelievre26](https://github.com/tlelievre26)): [main contribution]
-  - [Full Name] ([UNI], GitHub: [@zcjhao](https://github.com/zcjhao)): [main contribution]
+  - Jiahao Chen Zhou (jc6980, GitHub: [@zcjhao](https://github.com/zcjhao)): profiling, model-specific optimizations and benchmarking
 
 ### Contribution Statements
 
@@ -24,7 +24,7 @@
 - **Vincent Li:** [statement]
 - **Tony [Last name]:** [statement]
 - **Taylor [Last name]:** [statement]
-- **[Full Name] (@zcjhao):** [statement]
+- **Jiahao Chen Zhou:** [statement]
 
 ## Submission Links
 
@@ -255,7 +255,7 @@ Batched anomaly calibration flagged the same 8 anomalies with bit-identical resi
 
 | Tool | What we used it for | Files or sections affected | How we checked the result |
 | --- | --- | --- | --- |
-| Claude Code | [e.g., profiling scripts, benchmark harness, PR review] | [files] | [e.g., re-ran experiments, parity checks, code review] |
+| Claude Code | Information sourcing, debugging and polishing | [files] | AI was used as an aid; team members were involved in and reviewed all AI-generated content |
 | [Tool] | [use] | [files] | [check] |
 
 By submitting, the team confirms that the analysis, interpretations, and conclusions are our own and that all AI assistance is disclosed above.
@@ -270,7 +270,7 @@ and datasets keep their own terms; see [third-party notices](THIRD_PARTY_NOTICES
 ```bibtex
 @misc{team15_2026hpml,
   title  = {vTSFM: A vLLM-Style Serving Engine for Time-Series Foundation Models},
-  author = {[Last1, First1 and Last2, First2 and Last3, First3 and Last4, First4]},
+  author = {[Last1, First1 and Last2, First2 and Last3, First3 and Chen Zhou, Jiahao]},
   year   = {2026},
   note   = {HPML Fall 2026 Final Project, Columbia University},
   url    = {https://github.com/vinli0921/vTSFM}
