@@ -9,15 +9,18 @@ replays the W1 shapes with seeded Poisson arrivals at 80 offered requests/s.
 ## Reproduction
 
 Use the pinned Moirai environment on an idle A100. These commands prepare the
-workload manifest from the pinned Chiller 6 file and compare whole-forecast
-vTSFM with the independent native FastAPI service. Both vTSFM HTTP arms use
-four active slots and whole-forecast fusion. The additional Moirai arm opts into
-the adapter's existing eager FP32 univariate attention.
+workload manifest from AssetOpsBench's pinned
+`src/couchdb/scenarios_data/shared/iot/chiller_6.json` file (see
+[the cross-engine benchmark guide](../../../benchmarks/engines/README.md)) and
+compare whole-forecast vTSFM with the independent native FastAPI service. Both
+vTSFM HTTP arms use four active slots and whole-forecast fusion. The additional
+Moirai arm opts into the adapter's existing eager FP32 univariate attention.
 
 ```bash
 export PYTHONPATH=src:tests:.
 .venv-moirai2/bin/python -m benchmarks.engines.workloads --adapter moirai2 \
-  --chiller-file data/chiller_6.json --out results/moirai-w1-cases.json
+  --chiller-file "$AOB_ROOT/src/couchdb/scenarios_data/shared/iot/chiller_6.json" \
+  --out results/moirai-w1-cases.json
 .venv-moirai2/bin/python -m benchmarks.engines.run --adapter moirai2 \
   --cases results/moirai-w1-cases.json --output results/moirai-w1-json \
   --engines fastapi vtsfm-whole vtsfm-moirai-univariate \
@@ -97,8 +100,11 @@ rounds per workload. Entries are medians of per-round results.
 | W3 at 80 offered req/s | 23.92 | 77.85 | 76.54 | 153.12 ms | 108.94 ms |
 
 Univariate led FastAPI by 6.0% on W1 and led the upstream vTSFM arm by
-8.6%. It was ahead of both controls in every W1 rotation. FastAPI's W1
-p95 was 42.93 ms. On W2, univariate improved vTSFM throughput by 10.6%.
+8.6%. FastAPI ran upstream attention, so only `vtsfm-whole` versus FastAPI
+is a matched-kernel server comparison; the univariate arm changes the
+attention kernel in addition to the server. Univariate was ahead of both
+controls in every W1 rotation. FastAPI's W1 p95 was 42.93 ms. On W2,
+univariate improved vTSFM throughput by 10.6%.
 On W3, it reduced p95 by 28.9%, completed every request, and met the
 500 ms p99 SLO in every round. The finite-burst throughput median was
 1.7% lower. In these points throughput depends on the drain after the last
@@ -106,11 +112,14 @@ scheduled request, which varied across replays. The sampled vTSFM peak fell
 84 MiB in each workload.
 
 Two longer W3 replays used 200 requests per point and reversed the engine
-order. At 80 offered requests/s the two paths delivered effectively the
-same throughput, with lower tail latency under univariate attention. At 160
-offered requests/s, univariate delivered 10.2% more throughput and 21.8%
-lower p95. Both arms missed the 500 ms p99 SLO at 160. All 1,600 requests
-across both rates passed native parity at the unchanged tolerance.
+order. As above, table entries summarize the two per-round measurements by
+their median (their two-round mean; two rounds are supplementary and below
+the three-round threshold for complete report cells). At 80 offered requests/s
+the two paths delivered effectively the same throughput, with lower tail
+latency under univariate attention. At 160 offered requests/s, univariate
+delivered 10.2% more throughput and 21.8% lower p95. Both arms missed the
+500 ms p99 SLO at 160. All 1,600 requests across both rates passed native
+parity at the unchanged tolerance.
 
 | W3 offer rate | Upstream req/s | Univariate req/s | Upstream p95 | Univariate p95 |
 | --- | ---: | ---: | ---: | ---: |

@@ -55,7 +55,14 @@ def _bytes(payload):
 
 
 def _forecast_body(model, case, payload_form):
-    data, _ = wire_data(case['data'], 'b64' if payload_form == 'base64' else 'json')
+    if payload_form == 'base64':
+        data, sent = wire_data(case['data'], 'b64')
+        if sent != 'b64':
+            raise ValueError('Compact base64 payload requires equal-length finite series with item_ids')
+    elif payload_form == 'json':
+        data, _ = wire_data(case['data'], 'json')
+    else:
+        raise ValueError(f'Unsupported payload form: {payload_form!r}')
     return _bytes({'model': model, 'task': 'plugin', 'data': data})
 
 
@@ -488,7 +495,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         command += ['--gpu-memory-utilization', '.35', '--mm-processor-cache-gb', '0']
         launch_keys = ('VTSFM_CONTINUOUS_BATCHING', 'VTSFM_FORECAST_EXECUTION', 'VTSFM_PRECISION',
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
-                       'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE')
+                       'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
+                       'VTSFM_MOIRAI_ATTENTION')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')

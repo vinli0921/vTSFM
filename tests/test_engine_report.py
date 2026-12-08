@@ -3,7 +3,9 @@
 import hashlib
 import json
 
-from benchmarks.engines.report import QUANTILES, markdown, summarize
+import pytest
+
+from benchmarks.engines.report import QUANTILES, _server_error, markdown, summarize
 
 
 def _save(path, data):
@@ -13,7 +15,8 @@ def _save(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _run(root, *, change_plan=False, change_tolerance=False, adapter="moirai2"):
+def _run(root, *, change_plan=False, change_tolerance=False, adapter="moirai2",
+         engines=("vtsfm-whole", "fastapi", "ray"), durations=None, payload_form=None):
     root.mkdir()
     revision = "2e13348" + "b" * 33
     gpu = {"name": "NVIDIA A100", "uuid": "GPU-test", "driver": "595.91.07"}
@@ -24,24 +27,32 @@ def _run(root, *, change_plan=False, change_tolerance=False, adapter="moirai2"):
     }}
     cases = [{"name": "case", "data": {"inputs": [{"target": [0] * 2048}], "parameters": {"prediction_length": 96}}}]
     reference = {"metadata": native, "forecasts": {"case": []}, "errors": {}}
+    configuration = {}
+    if payload_form is not None:
+        configuration["payload_form"] = payload_form
     manifest = {
         **model, "commit": revision, "gpu": gpu, "adapter": adapter, "status": "passed",
         "case_manifest_sha256": _save(root / "cases.json", {"cases": cases}),
         "native_reference_sha256": _save(root / "native-reference.json", reference),
-        "packages": {"torch": "2.14.0+cu130", "vllm": "0.33.0"}, "configuration": {}, "servers": [],
+        "packages": {"torch": "2.14.0+cu130", "vllm": "0.33.0"}, "configuration": configuration, "servers": [],
     }
     entry = {"workload": "W1", "case_group": "W1", "load": "sequential", "names": ["case"], "directory": "W1"}
-    engines = ("vtsfm-whole", "fastapi", "ray")
     quantile_check = {"series": 1, "prediction_length": 96, "quantile_levels": QUANTILES, "compared_values": 864,
                       "max_abs_error": 0, "atol": 1e-4, "rtol": 1e-4}
     for round_id in range(1, 4):
-        shift = round_id - 1
+        shift = (round_id - 1) % len(engines)
         for engine in engines[shift:] + engines[:shift]:
-            our_engine = engine == "vtsfm-whole"
+            our_engine = engine.startswith("vtsfm-")
+            settings = {"precision": "fp32", "execution": "eager", "TF32_override": "0"}
+            if engine == "vtsfm-moirai-univariate":
+                settings["attention"] = "univariate"
+                settings["launch_environment"] = {"VTSFM_MOIRAI_ATTENTION": "univariate"}
+            if payload_form is not None and (our_engine or engine == "fastapi"):
+                settings["payload_form"] = payload_form
             server = {
                 "engine": engine, "round": round_id, "directory": f"round-{round_id}-{engine}", "status": "passed",
                 "points": [entry], "ownership": {"checks": 2, "foreign_processes": []},
-                "settings": {"precision": "fp32", "execution": "eager", "TF32_override": "0"},
+                "settings": settings,
                 "command": ["--revision", model["model_revision"]],
                 "metadata": {"float32_matmul_precision": "highest", "cuda_matmul_allow_tf32": False, "gpu": gpu}
                 if our_engine else native,
@@ -53,7 +64,7 @@ def _run(root, *, change_plan=False, change_tolerance=False, adapter="moirai2"):
             parity = {**quantile_check}
             if change_tolerance and engine == "ray" and round_id == 1:
                 parity["atol"] = 1e-3
-            duration = .1 if our_engine or engine == "ray" else .07
+            duration = durations[engine] if durations is not None else (.1 if our_engine or engine == "ray" else .07)
             samples = [
                 {"index": index, "case": "case", "series": 1, "status": "passed", "http_status": 200,
                  "response_item_ids": ids, "latency_s": duration, "sojourn_s": None, "untimed_parity": parity}
@@ -176,3 +187,91 @@ def test_report_allows_shards_with_compatible_reference_subsets(tmp_path):
     report = summarize([first, second], "2e13348")
     assert len(report["sources"]) == 1
     assert "overlapping native forecast" in report["issues"][0]["error"]
+
+
+def test_moirai_univariate_is_optional_and_does_not_mask_vtsfm_whole_gap(tmp_path):
+    root = tmp_path / "run"
+    # Univariate (50 ms) beats FastAPI (70 ms), but must not hide the 30% gap vs vtsfm-whole (100 ms).
+    _run(root, engines=("vtsfm-whole", "vtsfm-moirai-univariate", "fastapi"),
+         durations={"vtsfm-whole": .1, "fastapi": .07, "vtsfm-moirai-univariate": .05})
+    report = summarize([root], "2e13348")
+    rows = {(cell["adapter"], cell["workload"], cell["engine"]): cell for cell in report["cells"]}
+    univariate = rows["moirai2", "W1", "vtsfm-moirai-univariate"]
+    assert univariate["optional"] is True
+    assert univariate["status"] == "complete"
+    assert univariate["completed"] == 300
+    assert "vtsfm-moirai-univariate (optional)" in markdown(report)
+    assert {gap["metric"] for gap in report["gap_candidates"]} == {"p95_ms", "p99_ms", "request_s"}
+    assert all(gap["engine"] == "fastapi" and gap["vtsfm"] == "vtsfm-whole" for gap in report["gap_candidates"])
+
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["configuration"]["engines"] = ["vtsfm-whole", "vtsfm-moirai-univariate", "fastapi"]
+    manifest["configuration"]["expected_points"] = [
+        {"workload": "W1", "case_group": "W1", "load": "sequential"},
+        {"workload": "W2", "case_group": "W2", "load": "sequential"},
+    ]
+    _save(manifest_path, manifest)
+    report = summarize([root], "2e13348")
+    rows = {(cell["adapter"], cell["workload"], cell["engine"]): cell for cell in report["cells"]}
+    assert rows["moirai2", "W2", "vtsfm-moirai-univariate"]["optional"] is True
+    assert rows["moirai2", "W2", "vtsfm-moirai-univariate"]["status"] == "missing"
+
+
+def test_server_error_rejects_mismatched_moirai_attention(tmp_path):
+    root = tmp_path / "run"
+    _run(root, engines=("vtsfm-whole", "vtsfm-moirai-univariate", "fastapi"))
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+
+    univariate_server = next(server for server in manifest["servers"]
+                             if server["engine"] == "vtsfm-moirai-univariate")
+    univariate_server["settings"]["attention"] = "upstream"
+    with pytest.raises(ValueError, match="univariate attention"):
+        _server_error(root, univariate_server, "vtsfm-moirai-univariate", manifest)
+
+    whole_server = next(server for server in manifest["servers"] if server["engine"] == "vtsfm-whole")
+    whole_server["settings"]["attention"] = "univariate"
+    with pytest.raises(ValueError, match="upstream default"):
+        _server_error(root, whole_server, "vtsfm-whole", manifest)
+
+    _save(manifest_path, manifest)
+    report = summarize([root], "2e13348")
+    assert any(issue["optional"] and "univariate attention" in issue["error"] for issue in report["issues"])
+    assert any(not issue["optional"] and "upstream default" in issue["error"] for issue in report["issues"])
+
+    whole_server["settings"]["attention"] = "upstream"
+    whole_server["settings"]["launch_environment"] = {"VTSFM_MOIRAI_ATTENTION": "univariate"}
+    with pytest.raises(ValueError, match="upstream default"):
+        _server_error(root, whole_server, "vtsfm-whole", manifest)
+
+
+def test_report_rejects_mixed_payload_forms_and_accepts_matched_base64(tmp_path):
+    first_b64, second_b64, json_root = tmp_path / "b64-1", tmp_path / "b64-2", tmp_path / "json"
+    _run(first_b64, engines=("vtsfm-whole", "fastapi"), payload_form="base64")
+    _run(second_b64, engines=("vtsfm-whole", "fastapi"), payload_form="base64")
+    _run(json_root, engines=("vtsfm-whole", "fastapi"))
+
+    path = second_b64 / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["servers"] = []
+    _save(path, manifest)
+
+    report = summarize([first_b64, second_b64], "2e13348")
+    assert len(report["sources"]) == 2
+    assert not report["issues"]
+    assert report["payload_form"] == "base64"
+    rendered = markdown(report)
+    assert "Payload form: `base64`." in rendered
+    assert "payload `base64`" in rendered
+
+    mixed = summarize([json_root, first_b64], "2e13348")
+    assert len(mixed["sources"]) == 1
+    assert len(mixed["issues"]) == 1
+    assert "Payload form differs" in mixed["issues"][0]["error"]
+    assert not mixed["issues"][0].get("optional")
+    assert not mixed["coverage_complete"]
+
+    mixed_reverse = summarize([first_b64, json_root], "2e13348")
+    assert len(mixed_reverse["sources"]) == 1
+    assert "Payload form differs" in mixed_reverse["issues"][0]["error"]
