@@ -14,7 +14,7 @@
 - **Members:**
   - Vincent Li ([UNI], GitHub: [@vinli0921](https://github.com/vinli0921)): [main contribution]
   - Tony Chen (tc3416, GitHub: [@TonyChen06](https://github.com/TonyChen06)): project conception, GPU compute and workspace management, initial TimesFM/Toto/Moirai adapters, reduced precision (TF32/BF16) and `torch.compile`, TimesFM shared continuous decode, batched conformal calibration, and 16-slot fusion qualification
-  - Taylor [Last name] ([UNI], GitHub: [@tlelievre26](https://github.com/tlelievre26)): [main contribution]
+  - Taylor Le Lievre (tjl2152, GitHub: [@tlelievre26](https://github.com/tlelievre26)): Toto2 and Moirai integration, preprocessing and conformal anamoly detection optimizations, model benchmarking and testing code, project management during team meetings
   - Jiahao Chen Zhou (jc6980, GitHub: [@zcjhao](https://github.com/zcjhao)): profiling, model-specific optimizations and benchmarking
 
 ### Contribution Statements
@@ -23,7 +23,7 @@
 
 - **Vincent Li:** [statement]
 - **Tony Chen:** Conceived the vTSFM project and provisioned and managed the shared GPU compute and workspace environment throughout the project. Built the initial vLLM pooling adapters for TimesFM 2.5, Toto 2, and Moirai 2.0, and implemented opt-in reduced precision (TF32/BF16, including split-flip TimesFM TF32) and guarded `torch.compile` execution across all three model families. Implemented shared autoregressive decode across KV-cache positions for TimesFM continuous batching (~2.5x saturated speedup), batched conformal calibration for the AssetOpsBench Toto anomaly recipe (4.69x speedup with identical anomalies), and A100 qualification of wider 16-slot eager FP32 fusion profiles across Toto, Moirai, and TimesFM.
-- **Taylor [Last name]:** [statement]
+- **Taylor Le Lievre:** I integrated the Toto and Moirai adaptors to our shared execution contract, which enabled requests to run as a single batched GPU call without the adaptor adding an additional round trip through the CPU, and enabled mixed-length batches for Moirai. I also optimized the preprocessing of incoming HTTP requests to use vectorized validation and allow base64 inputs to reduce payload size, and optimized a conformal-anamoly detection workflow (used by AssetOpsBench) to cut out a large volume of redundant forecasting steps. Finally, I expanded the suite of AssetOpsBench signals we evaluate on to include 5 new signals across the Chiller 6 and MetroPT set, and reworked the accuracy comparison, parity tests, and MASE/SQL scaling in our test workflow to be more robust to outliers and more informative during failures. I also took on the role of coordinating objectives and an agenda for team meetings, and lead project management discussions around which issues and goals we should prioritize.
 - **Jiahao Chen Zhou:** I built the baseline profiling harness and led the measurement and bottleneck steps, including the Nsight Systems breakdown of per-request host overhead (`benchmarks/nsight/`) on the A6000 and A100. From those findings I implemented model-specific optimizations: batching TimesFM's normal and sign-flipped decodes in one call, bypassing Toto's unit-scaling autograd wrappers at inference, and fused univariate attention for Moirai (`src/vtsfm/adapters/`). I also worked on scheduler-level fusion of whole forecasts and on numerical parity with the native models. Finally, I ran the A100 re-measurement round and built the W&B dashboard and report that the results table comes from.
 
 ## Submission Links
