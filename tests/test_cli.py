@@ -345,6 +345,7 @@ def test_toto_graph_is_opt_in_and_configures_the_existing_worker(monkeypatch):
     from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
 
     monkeypatch.delenv(GRAPH_SHAPE_ENV, raising=False)
+    monkeypatch.delenv(UNIT_SCALING_ENV, raising=False)
     _, eager = build_vllm_command(adapter='toto2')
     assert GRAPH_SHAPE_ENV not in eager
 
@@ -371,6 +372,39 @@ def test_toto_cli_rejects_invalid_unit_scaling(monkeypatch, shape):
     monkeypatch.setenv(UNIT_SCALING_ENV, 'stride_aware')
     with pytest.raises(ValueError, match=UNIT_SCALING_ENV):
         build_vllm_command(adapter='toto2', toto_forecast_graph=shape)
+
+
+@pytest.mark.parametrize('override', [None, 'stride-aware'])
+def test_toto_graph_accepts_unset_or_stride_aware_scaling(monkeypatch, override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    if override is None:
+        monkeypatch.delenv(UNIT_SCALING_ENV, raising=False)
+    else:
+        monkeypatch.setenv(UNIT_SCALING_ENV, override)
+    _, environment = build_vllm_command(adapter='toto2', toto_forecast_graph=(5, 512, 96))
+    assert environment[UNIT_SCALING_ENV] == 'stride-aware'
+
+
+@pytest.mark.parametrize('override', ['0', '1', 'native-layout'])
+def test_toto_graph_rejects_incompatible_unit_scaling(monkeypatch, override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(UNIT_SCALING_ENV, override)
+    with pytest.raises(ValueError, match='stride-aware scaling'):
+        build_vllm_command(adapter='toto2', toto_forecast_graph=(5, 512, 96))
+
+
+@pytest.mark.parametrize('adapter', ['chronos2', 'timesfm25', 'moirai2'])
+def test_non_toto_adapters_drop_toto_unit_scaling_env(monkeypatch, adapter):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(UNIT_SCALING_ENV, '0')
+    _, environment = build_vllm_command(adapter=adapter)
+    assert UNIT_SCALING_ENV not in environment
 
 
 @pytest.mark.parametrize('settings, reason', [

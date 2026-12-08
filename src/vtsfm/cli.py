@@ -134,9 +134,13 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
         environment.pop(TIMESFM_FLIP_LAYOUT_ENV, None)
     if selected.name == 'toto2':
-        toto_unit_scaling_mode(environment)
+        scaling_mode = toto_unit_scaling_mode(environment)
+        if toto_graph_shape is not None and scaling_mode != GRAPH_SCALING_MODE:
+            raise ValueError('Toto CUDA graphs require stride-aware scaling')
         if toto_compile_scope(environment, mode, forecast_precision) == 'whole':
             forecast_precision = 'fp32'
+    else:
+        environment.pop(UNIT_SCALING_ENV, None)
     if mode == 'compile':
         # Set before the child imports Torch/Triton, preserving native arithmetic.
         environment['TRITON_DEFAULT_FP_FUSION'] = '0'

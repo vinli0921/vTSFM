@@ -36,7 +36,9 @@ for the legacy inference shim. The legacy shim skips identity multiplication
 on strided inputs too, which can change a subsequent kernel's rounding. The
 A100 eager FP32 study reproduced this on the Chiller 6 condenser-flow signal
 and found bitwise parity with stride-aware scaling across all five tested
-signals and the integration suite. [Toto A100 study](baselines/2026-11-25-toto-native-layout/README.md)
+signals and the integration suite. Under the `stride-aware` default, eager
+BF16 parity was qualified on the MetroPT B4/C2048/H96 HTTP check (3,456
+values); five-signal BF16 parity remains to be re-run. [Toto A100 study](baselines/2026-11-25-toto-native-layout/README.md)
 
 ## Native BF16
 

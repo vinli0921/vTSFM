@@ -58,8 +58,8 @@ def _fast(input, fwd_scale, bwd_scale):
         return None
     if mode == '1':
         return input if fwd_scale == 1.0 else fwd_scale * input
-    if (mode == 'stride-aware' and not isinstance(fwd_scale, torch.Tensor)
-            and fwd_scale == 1.0 and input.is_contiguous()):
+    if (mode == 'stride-aware' and type(fwd_scale) in (int, float)
+            and fwd_scale == 1.0 and input.is_floating_point() and input.is_contiguous()):
         return input
     return fwd_scale * input
 
@@ -126,10 +126,10 @@ def uninstall():
 
 
 @contextlib.contextmanager
-def fast_unit_scaling(enabled=True, *, mode='1'):
+def fast_unit_scaling(enabled: bool = True, *, mode: str = 'stride-aware'):
     """Use the selected shim for calls in this inference-only block."""
-    if mode not in ('native-layout', 'stride-aware'):
-        mode = '1'
+    if enabled and mode not in ('1', 'native-layout', 'stride-aware'):
+        raise ValueError(f'Unsupported Toto unit scaling mode: {mode}')
     token = _active.set(mode if enabled else False)
     try:
         yield
