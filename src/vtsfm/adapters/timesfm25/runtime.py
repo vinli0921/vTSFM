@@ -92,7 +92,13 @@ class TimesFMRuntime:
         observed = torch.cat([request.observed_mask[:, -length:] for request in batch.requests])
         if not (observed & torch.isfinite(context)).all():
             raise ValueError('Prepared TimesFM histories must be finite and fully observed after left padding')
-        quantiles = self._forecast(context, observed, key.prediction_length)
+        policy = getattr(self, 'fixed_forecast', None)
+        quantiles = None
+        if policy is not None:
+            quantiles = policy.try_forecast(context, key.prediction_length, prevalidated=True)
+        if quantiles is None:
+            split_flips = True if policy is not None and policy.split_flips else None
+            quantiles = self._forecast(context, observed, key.prediction_length, split_flips=split_flips)
         return ExecutionResult(batch, torch.stack([
             quantiles[:, FORECAST_SETTINGS.quantiles.index(level)] for level in key.quantile_levels
         ], dim=1))
