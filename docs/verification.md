@@ -1,7 +1,7 @@
 # Starter verification — 2026-10-20
 
 The initial starter was checked before publication with the pinned dependencies
-in [the README](../README.md#reproducible-baseline).
+in [the usage guide](usage.md#reproducible-runtime-pins).
 
 - CPU tests: 34 passed. Coverage includes lazy plugin discovery, command
   construction, script boundaries, data provenance, numerical validation,
