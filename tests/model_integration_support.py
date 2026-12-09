@@ -154,6 +154,22 @@ def compare_response(response, case, expected, rtol=1e-4, atol=1e-4):
             'rtol': rtol, 'atol': atol}
 
 
+PERF_PARITY_ENV = 'VTSFM_PERF_PARITY'
+
+
+def compare_or_record(response, case, expected, environment=os.environ):
+    """compare_response(), except that VTSFM_PERF_PARITY=record keeps a reduced-precision arm
+    running: a miss is returned with status 'failed' and its true maximum error instead of raising."""
+    try:
+        return compare_response(response, case, expected)
+    except AssertionError as error:
+        if environment.get(PERF_PARITY_ENV) != 'record':
+            raise
+        result = compare_response(response, case, expected, rtol=1e9, atol=1e9)
+        result.update(status='failed', error=str(error)[:400], rtol=1e-4, atol=1e-4)
+        return result
+
+
 def forecast_settings(adapter):
     """Resolve only the CPU-safe numerical contract for an integration adapter."""
     if adapter not in ADAPTERS:

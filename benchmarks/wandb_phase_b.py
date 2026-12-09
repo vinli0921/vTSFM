@@ -15,7 +15,7 @@ import re
 import statistics
 import subprocess
 
-from benchmarks.wandb_upload import POINT_METRICS, log_summary, parity_tag
+from benchmarks.wandb_upload import POINT_METRICS, delta, log_summary, mib, parity_tag
 
 MEASURE_METRICS = ('request_per_s', 'series_per_s', 'mean_ms', 'p50_ms', 'p95_ms', 'p99_ms', 'elapsed_wall_s',
                    'completed', 'failed', 'cancelled', 'rejected', 'warmed_resident_gpu_bytes',
@@ -25,7 +25,8 @@ MEASURE_METRICS = ('request_per_s', 'series_per_s', 'mean_ms', 'p50_ms', 'p95_ms
 ROLES = {
     'cuda-graph-replay': {'dense-eager': 'baseline', 'dense-graph': 'optimized'},
     'whole-fusion': {'1-slot': 'baseline', '4-slot': 'optimized'},
-    'toto-unit-scaling': {'upstream-scaling': 'baseline', 'fast-scaling': 'optimized'},
+    'toto-unit-scaling': {'upstream-scaling': 'baseline', 'fast-scaling': 'optimized',
+                          'stride-aware-scaling': 'optimized'},
     'compile': {'eager': 'baseline', 'compile': 'optimized'},
     'precision': {'fp32': 'baseline'},
     'moirai-fused-attention': {'unpatched': 'baseline', 'patched': 'optimized'},
@@ -37,7 +38,8 @@ ROLES = {
 PAIRS = {
     'cuda-graph-replay': [('dense-eager', 'dense-graph'), ('paged-eager', 'paged-graph')],
     'whole-fusion': [('1-slot', '4-slot')],
-    'toto-unit-scaling': [('upstream-scaling', 'fast-scaling')],
+    'toto-unit-scaling': [('upstream-scaling', 'fast-scaling'), ('upstream-scaling', 'stride-aware-scaling'),
+                          ('upstream-scaling', 'native-layout-scaling')],
     'compile': [('eager', 'compile')],
     'precision': [('fp32', 'tf32'), ('fp32', 'bf16')],
     'moirai-fused-attention': [('unpatched', 'patched')],
@@ -81,11 +83,23 @@ def _max_error(entries):
     return max(values) if values else None
 
 
+def _parity_ok(entries):
+    """Harness parity records -> True/False, or None when nothing was checked.
+
+    compare_response() raises on a miss, so a record without a status passed. Recording
+    harnesses (VTSFM_PERF_PARITY=record, the compile gate) mark misses with a status.
+    """
+    records = [e for e in entries if isinstance(e, dict)]
+    if not records:
+        return None
+    return all(e.get('status', 'passed') == 'passed' for e in records)
+
+
 def _point(group, adapter, arm, shape, rep, metrics, *, clients=None, rate=None, workload=None, config=None,
-           max_abs_error=None, tags=(), source=None):
+           max_abs_error=None, parity_ok=None, tags=(), source=None):
     return dict(group=group, adapter=adapter, arm=arm, shape=shape, rep=rep, clients=clients, rate=rate,
                 workload=workload or shape, metrics=metrics, config=config or {}, max_abs_error=max_abs_error,
-                tags=list(tags), source=str(source) if source else None)
+                parity_ok=parity_ok, tags=list(tags), source=str(source) if source else None)
 
 
 def cuda_graph_replay(root):
@@ -106,7 +120,8 @@ def cuda_graph_replay(root):
                                  execution='cuda-graph' if 'graph' in p['mode'] else 'eager',
                                  attention=p['mode'].split('-')[0], harness='benchmarks.timesfm_graph_http',
                                  graph_replays=(p.get('route_delta_trials') or {}).get('graph_replays')),
-                     max_abs_error=_max_error(p.get('parity') or []), source=path)
+                     max_abs_error=_max_error(p.get('parity') or []), parity_ok=_parity_ok(p.get('parity') or []),
+                     source=path)
 
 
 def whole_fusion(root, revision):
@@ -127,7 +142,10 @@ def whole_fusion(root, revision):
                              repeat['round'], metrics, rate=cell['offered_rate'], workload=cell['workload'],
                              config=dict(slots=slots, boundary=cell['boundary'], requests=repeat.get('offered'),
                                          harness='benchmarks.engines.run', **_geometry(cell['case'])),
-                             max_abs_error=repeat.get('max_abs_error'), source=repeat.get('source'))
+                             max_abs_error=repeat.get('max_abs_error'),
+                             # summarize() drops any repeat whose requests missed the parity gate.
+                             parity_ok=True if repeat.get('max_abs_error') is not None else None,
+                             source=repeat.get('source'))
     # TimesFM offered-arrival scenarios: single (1 slot) vs whole (4 slots) from the continuous harness.
     for point in continuous_batching(root, modes=('single', 'whole')):
         point.update(group='whole-fusion', arm={'single': '1-slot', 'whole': '4-slot'}[point['arm']])
@@ -136,8 +154,11 @@ def whole_fusion(root, revision):
 
 
 def toto_unit_scaling(root):
-    names = {'0': 'upstream-scaling', '1': 'fast-scaling'}
+    names = {'0': 'upstream-scaling', '1': 'fast-scaling', 'stride-aware': 'stride-aware-scaling',
+             'native-layout': 'native-layout-scaling'}
     for run_dir in sorted((root / 'toto-unit-scaling').glob('block*-scaling*')):
+        if not (run_dir / 'run.json').exists():
+            continue
         run = _json(run_dir / 'run.json')
         block = int(re.search(r'block(\d+)', run_dir.name)[1])
         arm = names.get(run.get('arithmetic'), f"scaling-{run.get('arithmetic')}")
@@ -149,13 +170,14 @@ def toto_unit_scaling(root):
                                 if timing.get(k) is not None})
                 if point.get('first_request_s') is not None:
                     metrics['first_request_s'] = point['first_request_s']
-                error = _max_error([point.get('parity'), timing.get('post_parity')])
+                checks = [point.get('parity'), timing.get('post_parity')]
+                error = _max_error(checks)
                 yield _point('toto-unit-scaling', 'toto2', arm, point['case'], block, metrics,
                              clients=timing['clients'],
                              config=dict(unit_scaling=run.get('arithmetic'), status=run.get('status'),
                                          start_to_ready_s=run.get('start_to_ready_s'),
                                          harness='benchmarks.toto_compile', **_geometry(point['case'])),
-                             max_abs_error=error, source=raw or run_dir)
+                             max_abs_error=error, parity_ok=_parity_ok(checks), source=raw or run_dir)
 
 
 def _test_models(root, group, label_of):
@@ -187,7 +209,8 @@ def _test_models(root, group, label_of):
                                      precision=doc.get('precision') or (label if group == 'precision' else 'fp32'),
                                      payload=p.get('payload_form'), requests=p.get('requests'), warmups=p.get('warmups'),
                                      harness='scripts/test-models.sh --profile performance', **_geometry(p['case'])),
-                         max_abs_error=_max_error(p.get('parity') or []), source=path)
+                         max_abs_error=_max_error(p.get('parity') or []), parity_ok=_parity_ok(p.get('parity') or []),
+                         source=path)
 
 
 def compile_group(root):
@@ -234,7 +257,7 @@ def continuous_batching(root, modes=('whole', 'continuous')):
             yield _point('continuous-batching', 'timesfm25', mode, scenario, rep, metrics, workload=scenario,
                          config=dict(slots=1 if mode == 'single' else 4, forecast_mode='block' if mode == 'continuous'
                                      else 'whole', requests=result.get('offered'), harness='benchmarks.continuous'),
-                         tags=['parity-asserted'], source=path)
+                         parity_ok=True, tags=['parity-asserted'], source=path)
 
 
 def timesfm_flip_decode(root):
@@ -254,7 +277,8 @@ def timesfm_flip_decode(root):
                      {k: v for k, v in metrics.items() if v is not None},
                      config=dict(batch_rows=b, context=c, horizon=h, case=doc.get('case'), boundary='direct runtime call',
                                  harness='benchmarks.timesfm_flip_ablation', parity_status=parity.get('status')),
-                     max_abs_error=parity.get('max_abs_error'), source=path)
+                     max_abs_error=parity.get('max_abs_error'),
+                     parity_ok=None if 'status' not in parity else parity['status'] == 'passed', source=path)
 
 
 def anomaly_calibration(root):
@@ -278,6 +302,8 @@ def anomaly_calibration(root):
                                  harness='benchmarks.wandb_calibration', status=r.get('status')),
                      # the serial arm is the reference; the batched arm carries the residual/interval parity
                      max_abs_error=None if arm == 'serial' else parity.get('max_abs_error'),
+                     # compare() decides on labels, NaN masks and its own 1e-5 tolerance.
+                     parity_ok=None if arm == 'serial' or 'parity' not in parity else parity['parity'] == 'pass',
                      tags=tags + (['reference'] if arm == 'serial' else []), source=path)
 
 
@@ -332,7 +358,7 @@ def upload(args, init):
                   'clients': p['clients'], 'offered_rps': p['rate'], 'workload': p['workload'], 'repeat': p['rep'],
                   'precision': 'fp32', 'execution': 'eager', 'commit': args.revision, 'source': p['source'],
                   **environment, **{k: v for k, v in p['config'].items() if v is not None}}
-        tags = [p['group'], p['adapter'], job_type, 'main', 'phase-b', parity_tag(p['max_abs_error']), *p['tags']]
+        tags = [p['group'], p['adapter'], job_type, 'main', 'phase-b', parity_tag(p['parity_ok']), *p['tags']]
         metrics = dict(p['metrics'])
         if p['max_abs_error'] is not None:
             metrics['max_abs_error'] = p['max_abs_error']
@@ -355,7 +381,7 @@ def _median(values):
 def upload_summaries(args, init, points):
     columns = ['adapter', 'workload', 'shape', 'clients', 'offered_rps', 'baseline_arm', 'optimized_arm',
                'baseline_req_s', 'optimized_req_s', 'speedup', 'baseline_p50_ms', 'optimized_p50_ms',
-               'baseline_p99_ms', 'optimized_p99_ms', 'peak_mem_delta_bytes', 'repeats']
+               'baseline_p99_ms', 'optimized_p99_ms', 'peak_mem_delta_mib', 'repeats']
     cells = {}
     for p in points:
         cells.setdefault((p['group'], p['adapter'], p['shape'], p['clients'], p['rate'], p['arm']), []).append(p)
@@ -378,12 +404,16 @@ def upload_summaries(args, init, points):
                     speedup = med(bases, 'wall_s') / med(opts, 'wall_s')  # whole-recipe wall time
                 if speedup is None:
                     continue
-                mem = 'peak_resident_gpu_bytes' if med(opts, 'peak_resident_gpu_bytes') else 'peak_alloc_mib'
-                delta = (med(opts, mem) or 0) - (med(bases, mem) or 0)
-                if mem == 'peak_alloc_mib':
-                    delta *= 2**20
+                # None unless both arms recorded the same kind of memory telemetry.
+                memory = None
+                for key in ('peak_resident_gpu_bytes', 'peak_nvml_mib', 'peak_alloc_mib'):
+                    b_mem, o_mem = med(bases, key), med(opts, key)
+                    if b_mem is not None or o_mem is not None:
+                        memory = delta(mib({key: o_mem}) if o_mem is not None else None,
+                                       mib({key: b_mem}) if b_mem is not None else None)
+                        break
                 rows.append([adapter, opts[0]['workload'], shape, clients, rate, base_arm, opt_arm, b_tp, o_tp, speedup,
-                             b50, o50, med(bases, 'p99_ms'), med(opts, 'p99_ms'), delta, min(len(bases), len(opts))])
+                             b50, o50, med(bases, 'p99_ms'), med(opts, 'p99_ms'), memory, min(len(bases), len(opts))])
         if not rows:
             continue
         out[group] = len(rows)

@@ -152,6 +152,18 @@ def configurations(workloads, native=False, *, rates=RATES):
                        load='burst' if workload == 'w4' and not native else 'sequential')
 
 
+def engine_slots(environment):
+    """Slot count for the vTSFM engines; the 1-vs-4 whole-fusion comparison sets 1 (default 4)."""
+    value = environment.get('VTSFM_ENGINE_SLOTS', '4')
+    try:
+        slots = int(value)
+    except ValueError:
+        slots = 0
+    if not 1 <= slots <= 4:
+        raise ValueError(f'VTSFM_ENGINE_SLOTS must be 1-4, got {value!r}')
+    return slots
+
+
 def trace(point, cases, model, requests_count, round_index, seed):
     names = point['names']
     rng = random.Random(seed + 1_000_003 * round_index)
@@ -455,10 +467,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         workloads = {name: names for name, names in workloads.items() if name in ('w1', 'w3')}
         cases = {name: cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
     cap = get_adapter(args.adapter).admission_limits.max_execution_rows
-    # Slot count for the vTSFM engines; the 1-vs-4 whole-fusion comparison sets 1 (default 4).
-    slots = int(os.environ.get('VTSFM_ENGINE_SLOTS', '4'))
-    if not 1 <= slots <= 4:
-        raise ValueError('VTSFM_ENGINE_SLOTS must be 1-4')
+    slots = engine_slots(os.environ)
     settings = dict(precision='fp32', execution='eager', TF32_override='0', attention='upstream',
                     max_active_slots=1, max_model_rows=cap, benchmark_gpu_uuid=monitor.uuid)
     ray_runtime = None

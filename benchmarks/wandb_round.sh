@@ -5,6 +5,8 @@
 #        benchmarks/wandb_round.sh upload RESULTS_DIR
 # Expects: ~/wandb-round/vTSFM checkout with .venv-<adapter>, data/ fixture, AssetOpsBench clone
 # (AOB_ROOT, default ~/vtsfm-prof/AssetOpsBench) and a W&B login in ~/.netrc.
+# Upload settings: REVISION (default: the commit recorded in the results' manifests),
+# UPLOAD_PYTHON (default .venv-timesfm25/bin/python), WANDB_DIR, DRY_RUN=1.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
@@ -14,6 +16,25 @@ chiller="$aob/src/couchdb/scenarios_data/shared/iot/chiller_6.json"
 gpu="${GPU:-0}"
 results="${RESULTS:-$root/results/wandb-round/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD)}"
 command="${1:?phase-a or upload}"; shift || true
+upload_python="${UPLOAD_PYTHON:-.venv-timesfm25/bin/python}"
+
+# The measured commit, not the checkout's HEAD at upload time.
+recorded_revision() {
+  [[ -n "${REVISION:-}" ]] && { echo "$REVISION"; return; }
+  "$upload_python" - "$@" <<'PY'
+import json, sys
+from pathlib import Path
+commits = {json.loads(p.read_text())['commit'][:12] for root in sys.argv[1:] for p in Path(root).rglob('manifest.json')
+           if 'commit' in json.loads(p.read_text())}
+if len(commits) != 1:
+    sys.exit(f'Expected one recorded commit, found {sorted(commits)}; set REVISION')
+print(commits.pop())
+PY
+}
+upload_env() {
+  export WANDB_DIR="${WANDB_DIR:-$HOME/wandb-round}"  # keep wandb/ run files out of the checkout
+  mkdir -p "$WANDB_DIR"
+}
 
 case "$command" in
   phase-a)
@@ -40,18 +61,23 @@ case "$command" in
     ;;
   upload)
     dir="${1:?results directory}"
-    export WANDB_DIR="${WANDB_DIR:-$HOME/wandb-round}"  # keep wandb/ run files out of the checkout
-    revision="$(git rev-parse --short=12 HEAD)"
+    upload_env
+    shopt -s nullglob
+    runs=("$dir"/engine-runs/*)
+    (( ${#runs[@]} )) || { echo "No engine runs under $dir/engine-runs" >&2; exit 2; }
+    revision="$(recorded_revision "${runs[@]}")"
     flags=(); [[ -n "${DRY_RUN:-}" ]] && flags+=(--dry-run)
-    .venv-timesfm25/bin/python -m benchmarks.wandb_upload "${flags[@]}" engines "$dir"/engine-runs/* \
+    "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" engines "${runs[@]}" \
       --revision "$revision" --report-json "$dir/engines-report.json"
     ;;
   phase-b) exec benchmarks/wandb_phase_b.sh "$@" ;;
   upload-b)
     dir="${1:?phase B results directory}"
-    export WANDB_DIR="${WANDB_DIR:-$HOME/wandb-round}"
+    upload_env
+    if [[ -d "$dir/whole-fusion" ]]; then revision="$(recorded_revision "$dir/whole-fusion")"
+    else revision="${REVISION:-$(basename "$dir")}"; revision="${revision##*-}"; fi  # .../phase-b-<time>-<rev12>
     flags=(); [[ -n "${DRY_RUN:-}" ]] && flags+=(--dry-run)
-    .venv-timesfm25/bin/python -m benchmarks.wandb_upload "${flags[@]}" phase-b "$dir" --revision "$(git rev-parse --short=12 HEAD)"
+    "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" phase-b "$dir" --revision "$revision"
     ;;
   *) echo "Unknown command: $command" >&2; exit 2 ;;
 esac

@@ -43,6 +43,13 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
 
 
+def toto_scaling_matches(scope, mode):
+    """'0' keeps upstream wrappers (no shims); every other mode installs both pinned shims."""
+    upstream = mode == '0'
+    return (scope['unit_scaling_mode'] == mode and scope['fast_unit_scaling'] == (not upstream)
+            and len(scope['installed_shims']) == (0 if upstream else 2))
+
+
 def serve(args, monitor, owner, native, common, record, cache):
     import requests
     sys.path.insert(0, str(ROOT / 'tests'))
@@ -79,11 +86,7 @@ def serve(args, monitor, owner, native, common, record, cache):
                 raise AssertionError(f'Unexpected TimesFM scope: {scope}')
             if args.adapter == 'timesfm25' and scope['flip_layout'] != args.timesfm_flip_layout:
                 raise AssertionError(f'Unexpected TimesFM flip layout: {scope}')
-            if args.adapter == 'toto2' and (
-                scope['unit_scaling_mode'] != args.toto_unit_scaling
-                or scope['fast_unit_scaling'] != (args.toto_unit_scaling != '0')
-                or len(scope['installed_shims']) != (0 if args.toto_unit_scaling == '0' else 2)
-            ):
+            if args.adapter == 'toto2' and not toto_scaling_matches(scope, args.toto_unit_scaling):
                 raise AssertionError(f'Unexpected Toto scaling path: {scope}')
             if Path(scope['runtime_file']).resolve() != ROOT / f'src/vtsfm/adapters/{args.adapter}/runtime.py':
                 raise AssertionError(f'Worker imported a different checkout: {scope}')

@@ -89,8 +89,8 @@ class _NvmlPeak:
         self._thread.join()
 
 
-def _assert_gpu_idle():
-    pids = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'],
+def _assert_gpu_idle(index):
+    pids = subprocess.check_output(['nvidia-smi', '-i', str(index), '--query-compute-apps=pid', '--format=csv,noheader'],
                                    text=True).split()
     if pids:
         raise RuntimeError(f'Selected GPU is occupied by processes {pids}; use an idle GPU')
@@ -111,7 +111,7 @@ def run(args):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.cuda.set_per_process_memory_fraction(0.18, 0)
-    _assert_gpu_idle()
+    _assert_gpu_idle(args.gpu)
     y, values_sha, fixture_sha = load_series(aob)
     recipe = {'task': 'tsfm_anomaly_detection', 'method': 'conformal',
               'estimator': {'sktime_class': 'sktime.forecasting.toto2.Toto2Forecaster',
@@ -136,7 +136,7 @@ def run(args):
     records = []
     store = type('Store', (), {'put': staticmethod(lambda collection, value: records.append(collection))})()
     torch.cuda.synchronize()
-    with _NvmlPeak() as nvml:
+    with _NvmlPeak(args.gpu) as nvml:
         started = time.perf_counter()
         result = composition.run_recipe(store, y, recipe, conformal_factory=factory)
         torch.cuda.synchronize()
@@ -170,6 +170,29 @@ def run(args):
     print(json.dumps({k: record[k] for k in ('arm', 'wall_s', 'n_anomalies', 'values_match_doc', 'peak_nvml_mib')}))
 
 
+def compare_arrays(a, b, tolerance=TOLERANCE):
+    """Serial vs batched values: NaN positions must match and every other entry must be finite."""
+    import numpy as np
+
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    result = {'shape_equal': a.shape == b.shape, 'nan_mask_equal': False, 'nonfinite': None,
+              'max_abs_error': None, 'exact': False, 'allclose': False}
+    if not result['shape_equal']:
+        return result
+    nan = np.isnan(a)
+    result['nan_mask_equal'] = bool((nan == np.isnan(b)).all())
+    compared = ~(nan | np.isnan(b))
+    finite = np.isfinite(a[compared]) & np.isfinite(b[compared])
+    result['nonfinite'] = int((~finite).sum())
+    if not result['nan_mask_equal'] or result['nonfinite']:
+        return result
+    diff = np.abs(a[compared] - b[compared])
+    result['max_abs_error'] = float(diff.max()) if diff.size else 0.0
+    result['exact'] = bool((diff == 0).all())
+    result['allclose'] = bool(np.allclose(a[compared], b[compared], rtol=tolerance, atol=tolerance))
+    return result
+
+
 def compare(args):
     import numpy as np
 
@@ -180,15 +203,10 @@ def compare(args):
               'speedup': arms['serial']['wall_s'] / arms['batched']['wall_s'], 'tolerance': TOLERANCE}
     for name in ('residuals', 'intervals'):
         a, b = (np.load(out / f'{arm}-{name}.npy') for arm in ('serial', 'batched'))
-        same_shape = a.shape == b.shape
-        nan_equal = same_shape and bool((np.isnan(a) == np.isnan(b)).all())
-        diff = np.abs(np.nan_to_num(a) - np.nan_to_num(b)) if same_shape else None
-        report[name] = {'shape_equal': same_shape, 'nan_mask_equal': nan_equal,
-                        'max_abs_error': float(diff.max()) if diff is not None and diff.size else None,
-                        'exact': same_shape and nan_equal and bool((diff == 0).all()),
-                        'allclose': same_shape and nan_equal and bool(np.allclose(np.nan_to_num(a), np.nan_to_num(b),
-                                                                                   rtol=TOLERANCE, atol=TOLERANCE))}
-    report['max_abs_error'] = max(report[n]['max_abs_error'] or 0 for n in ('residuals', 'intervals'))
+        report[name] = compare_arrays(a, b)
+    errors = [report[n]['max_abs_error'] for n in ('residuals', 'intervals')]
+    # None (not 0) when either array could not be compared, so a broken run never looks exact.
+    report['max_abs_error'] = None if None in errors else max(errors)
     report['parity'] = 'pass' if report['labels_equal'] and all(report[n]['allclose'] for n in ('residuals', 'intervals')) \
         else 'fail'
     (out / 'parity.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -201,6 +219,8 @@ def main():
     r = sub.add_parser('run')
     r.add_argument('--arm', choices=('serial', 'batched'), required=True)
     r.add_argument('--output', required=True)
+    r.add_argument('--gpu', type=int, default=0,
+                   help='Physical GPU index for NVML and the idle check; set CUDA_VISIBLE_DEVICES to match')
     r.set_defaults(func=run)
     c = sub.add_parser('compare')
     c.add_argument('output')
