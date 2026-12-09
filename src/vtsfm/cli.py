@@ -25,6 +25,7 @@ from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
     resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
 )
+from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.adapters.toto2.graph_config import (
     FAST_SCALING_ENV, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
     parse_graph_shape, validate_graph_execution, validate_graph_shape,
@@ -51,6 +52,7 @@ def _environment(benchmark: bool = False) -> dict[str, str]:
     environment.pop('VLLM_SERVER_DEV_MODE', None)
     environment.pop(FORECAST_MODE_ENV, None)
     environment.pop(FORECAST_SHAPE_ENV, None)
+    environment.pop(EAGER_PATCH_STATS_ENV, None)
     environment.pop(GRAPH_SHAPE_ENV, None)
     return environment
 
@@ -66,6 +68,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        forecast_execution: str | None = None,
                        timesfm_forecast_mode: str | None = None,
                        timesfm_forecast_shape: tuple[int, int, int] | None = None,
+                       timesfm_eager_patch_stats: bool = False,
                        toto_forecast_graph: tuple[int, int, int] | None = None,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
@@ -107,6 +110,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     mode = execution_mode(forecast_execution)
     if timesfm_forecast_mode is not None:
         validate_fixed_forecast_execution(forecast_precision, mode)
+    if timesfm_eager_patch_stats and (selected.name != 'timesfm25' or backend != 'vtsfm'):
+        raise ValueError('--timesfm-eager-patch-stats supports only TimesFM through the vtsfm backend')
     if toto_graph_shape is not None:
         validate_graph_execution(forecast_precision, mode)
         forecast_precision = 'fp32'
@@ -131,6 +136,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             timesfm_forecast_mode is None and not continuous_batching and forecast_batch_rows is None
             and scope not in ('positioned', 'positioned-eager')
         ))
+        if timesfm_eager_patch_stats:
+            validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
+                                       graph=timesfm_forecast_mode is not None, scope=scope, layout=layout)
+            environment[EAGER_PATCH_STATS_ENV] = '1'
+            forecast_precision = 'fp32'
         if scope != 'core':
             if timesfm_forecast_mode is not None:
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
@@ -292,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
                        help=f'Experimental TimesFM/vtsfm whole forecast (default: B{rows}/C{context}/H{horizon})')
     serve.add_argument('--timesfm-forecast-shape', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
                        help='Dense modes also support 5 512 96 and 4 2048 96 (up to four scheduled requests)')
+    serve.add_argument('--timesfm-eager-patch-stats', action='store_true',
+                       help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--toto-forecast-graph', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
                        help='Opt in to one Toto/vtsfm CUDA graph; other forecast shapes run eager')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
@@ -327,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             kwargs['forecast_queue_limit'] = args.forecast_queue_limit
             kwargs['timesfm_forecast_mode'] = args.timesfm_forecast_mode
             kwargs['timesfm_forecast_shape'] = args.timesfm_forecast_shape
+            kwargs['timesfm_eager_patch_stats'] = args.timesfm_eager_patch_stats
             kwargs['toto_forecast_graph'] = args.toto_forecast_graph
             kwargs['forecast_precision'] = args.forecast_precision
             kwargs['forecast_execution'] = args.forecast_execution
@@ -336,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError('--toto-forecast-graph applies to the vLLM backend')
         elif args.timesfm_forecast_mode is not None:
             raise ValueError('--timesfm-forecast-mode applies to the vLLM backend')
+        elif args.timesfm_eager_patch_stats:
+            raise ValueError('--timesfm-eager-patch-stats applies to the vLLM backend')
         elif args.max_num_seqs is not None:
             raise ValueError('--max-num-seqs applies to the vLLM backend')
         elif args.forecast_batch_rows is not None:
@@ -354,7 +369,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
-                CONTINUOUS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, GRAPH_SHAPE_ENV, FAST_SCALING_ENV,
+                CONTINUOUS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, EAGER_PATCH_STATS_ENV,
+                GRAPH_SHAPE_ENV, FAST_SCALING_ENV,
                 PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
