@@ -246,6 +246,7 @@ shared block decoding. Throughput was measured separately below.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0 TRITON_DEFAULT_FP_FUSION=0 \
+  VTSFM_PREFILL_GROUP_STEPS=1 \
   PYTHONPATH=src:tests:. \
   .venv-timesfm25/bin/python -m benchmarks.continuous \
   --data-dir data --output results/continuous-NEW --requests 100 \
@@ -261,6 +262,12 @@ C512/H1024 requests; bursts interleave context/horizon/series-count workloads.
 AssetOpsBench MetroPT histories retain documented causal fills. Queries repeat
 correlated windows; no future labels or accuracy scores are fabricated.
 
+The command selects the tuned one-step prefill grouping policy. Set
+`VTSFM_PREFILL_GROUP_STEPS=0` to measure the default block scheduler. The
+cross-engine comparison clears inherited `VTSFM_` overrides and uses the
+default policy for its continuous arm. Benchmark manifests record the
+grouping setting.
+
 Primary timing runs disable scheduler/worker trace writes. Separate diagnostic
 servers replay a prefix to measure **engine enqueue to first scheduled block**.
 That diagnostic excludes API preprocessing/IPC time before engine enqueue and
@@ -274,6 +281,43 @@ requests per point, then paired repeats/reversed mode orders before interpreting
 small differences. Repeated runner iterations and unequal-capacity attention
 calls add overhead. Evaluate the measured tradeoffs against tuned whole batching;
 block scheduling alone establishes no speedup.
+
+### Saturated W4 follow-up
+
+The [W4 follow-up](https://github.com/vinli0921/vTSFM/issues/121) replayed the
+archived MetroPT trace on one A100-SXM4-40GB at `e3cef7c8`. It offered 100
+two-series C512/H1024 requests at 1 ms intervals. Each mode used a fresh server
+with four slots, a 16-row cap and a 128-request queue, vLLM 0.33.0, Torch
+2.14.0+cu130, eager FP32 and TF32 off. Each server completed 100 untimed W4
+warmup requests and drained before timing. The second rotation reversed the
+first. This table pools the two timed runs per mode. Latency runs from the
+scheduled arrival through HTTP response decoding, including client dispatch lag.
+
+| Serving mode | Requests/s | p95 offered latency | p99 offered latency | NVML sampled peak |
+| --- | ---: | ---: | ---: | ---: |
+| Whole forecast | 10.024 | 9.359 s | 10.028 s | 2,236.56 MiB |
+| Continuous, grouping off | 8.360 | 11.597 s | 12.010 s | 2,292.56 MiB |
+| Continuous, one-step grouping | 10.440 | 9.194 s | 9.564 s | 2,364.56 MiB |
+
+Grouping lifted continuous throughput 24.9% and finished 4.2% above whole
+forecasting, with 128 MiB more sampled residency than whole forecasting.
+Repeating the whole-versus-grouped comparison with three sequential W4 warmups
+per server, as in the original quantile-assembly run, gave 10.077 versus
+10.463 requests/s across two reversed runs (+3.8% for grouping). All 1,000
+timed requests completed with all nine quantiles within `atol=rtol=1e-4` of
+independent native; the maximum absolute error was `1.67e-6`. Grouping remains
+opt-in. A single run of the separate `benchmarks.continuous` harness with
+100 warmups gave 10.271 requests/s for whole forecasting and 10.211 for
+grouped continuous. The roughly even result limits the W4 lead above to
+the matched archived-plan runs. Whole-forecast batching was faster in the
+separately measured mixed H96/H1024 workload.
+
+Separate traced replays explain the throughput difference. One-step grouping
+held admission once and reduced prefill calls from 50 to 26 and decode calls
+from 200 to 176. Average owners per prefill rose from 2.00 to 3.85.
+Mixed-position decode calls fell from 150 to 6. The grouped call counts match
+the earlier quantile-assembly benchmark. The block scheduler and stepper
+sources are unchanged between that benchmark and this replay.
 
 ### Matched eager results
 

@@ -32,7 +32,7 @@ from vtsfm.adapters.toto2.graph_config import (
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
-from vtsfm.stepping import CONTINUOUS_ENV
+from vtsfm.stepping import CONTINUOUS_ENV, PREFILL_GROUP_STEPS_ENV
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
 
 
@@ -132,7 +132,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             mode, forecast_precision, environment)
     if selected.name == 'timesfm25':
         scope = timesfm_compile_scope(environment, mode, forecast_precision, continuous=continuous_batching)
-        layout = timesfm_flip_layout(environment, forecast_precision, independent_whole_forecast=(
+        layout = timesfm_flip_layout(environment, forecast_precision, execution=mode, independent_whole_forecast=(
             timesfm_forecast_mode is None and not continuous_batching and forecast_batch_rows is None
             and scope not in ('positioned', 'positioned-eager')
         ))
@@ -145,7 +145,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             if timesfm_forecast_mode is not None:
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
             forecast_precision = 'fp32'
-        if layout == 'split':
+        if layout != 'packed':
             forecast_precision = 'fp32'
     else:
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
@@ -374,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
                 PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
+        if args.continuous_batching:
+            keys += (PREFILL_GROUP_STEPS_ENV,)
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
         return 0
