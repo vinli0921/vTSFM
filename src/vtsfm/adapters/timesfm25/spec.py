@@ -30,13 +30,17 @@ def compile_scope(environment, execution, precision, *, continuous=False):
     return scope
 
 
-def flip_layout(environment, precision, *, independent_whole_forecast):
-    """Select the experimental upstream flip geometry for independent FP32 requests."""
+def flip_layout(environment, precision, *, execution, independent_whole_forecast):
+    """Select TimesFM's flip geometry without loading the numerical runtime."""
     layout = environment.get(FLIP_LAYOUT_ENV, 'packed')
-    if layout not in ('packed', 'split'):
-        raise ValueError(f"{FLIP_LAYOUT_ENV} must be 'packed' or 'split', got {layout!r}")
-    if layout == 'split' and (precision not in (None, 'fp32') or not independent_whole_forecast):
+    layouts = ('packed', 'split', 'split-linear')
+    if layout not in layouts:
+        raise ValueError(f'{FLIP_LAYOUT_ENV} must be one of {layouts}, got {layout!r}')
+    independent_fp32 = precision in (None, 'fp32') and independent_whole_forecast
+    if layout == 'split' and not independent_fp32:
         raise ValueError('TimesFM split flips require independent whole-forecast serving in FP32')
+    if layout == 'split-linear' and (not independent_fp32 or execution != 'eager'):
+        raise ValueError('TimesFM split-linear flips require independent eager whole-forecast serving in FP32')
     return layout
 
 
