@@ -72,6 +72,8 @@ class TimesFMRuntime:
             output = policy.try_forecast(context, horizon)
             if output is not None:
                 return output
+            if policy.split_flips:
+                return self._forecast(context, torch.isfinite(context), horizon, split_flips=True)
         return self._forecast(context, torch.isfinite(context), horizon)
 
     @torch.inference_mode()
@@ -99,7 +101,13 @@ class TimesFMRuntime:
         observed = torch.cat([request.observed_mask[:, -length:] for request in batch.requests])
         if not (observed & torch.isfinite(context)).all():
             raise ValueError('Prepared TimesFM histories must be finite and fully observed after left padding')
-        quantiles = self._forecast(context, observed, key.prediction_length)
+        policy = getattr(self, 'fixed_forecast', None)
+        quantiles = None
+        if policy is not None:
+            quantiles = policy.try_forecast(context, key.prediction_length, prevalidated=True)
+        if quantiles is None:
+            split_flips = True if policy is not None and policy.split_flips else None
+            quantiles = self._forecast(context, observed, key.prediction_length, split_flips=split_flips)
         return ExecutionResult(batch, torch.stack([
             quantiles[:, FORECAST_SETTINGS.quantiles.index(level)] for level in key.quantile_levels
         ], dim=1))
@@ -118,7 +126,7 @@ class TimesFMRuntime:
         # Channel zero is the point head. The public API returns quantiles 1–9.
         return torch.cat(blocks, dim=1)[:, :horizon, 1:], spread[:, :horizon, 1:]
 
-    def _forecast(self, context, observed, horizon):
+    def _forecast(self, context, observed, horizon, *, split_flips=None, decode_quantiles=None):
         if getattr(self.model, '_vtsfm_paged_stepper_mode', None) == 'patched':
             raise ValueError('TimesFM model is owned by a paged stepper. Close it before running a whole forecast.')
         if not 1 <= horizon <= self.model.os:
@@ -136,11 +144,14 @@ class TimesFMRuntime:
         std = values.std(dim=-1, keepdim=True)
         normalized = revin(values, mean, std, reverse=False)
 
-        if getattr(self, 'flip_layout', 'packed') == 'split':
-            # Use the same batch size as upstream for both x and -x. Packing
-            # the passes can change FP32 reductions in geometry-sensitive GEMMs.
-            forecast, spread = self._decode_quantiles(normalized, padding, horizon)
-            flipped_forecast, flipped_spread = self._decode_quantiles(-normalized, padding, horizon)
+        # Keep native GEMM batch geometry when strict parity requires separate
+        # sign passes. A fixed graph can select it independently of the runtime.
+        if split_flips is None:
+            split_flips = getattr(self, 'flip_layout', 'packed') == 'split'
+        if split_flips:
+            decode = self._decode_quantiles if decode_quantiles is None else decode_quantiles
+            forecast, spread = decode(normalized, padding, horizon)
+            flipped_forecast, flipped_spread = decode(-normalized, padding, horizon)
         else:
             rows = normalized.shape[0]
             both, both_spread = self._decode_quantiles(
