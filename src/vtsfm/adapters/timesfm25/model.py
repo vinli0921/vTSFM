@@ -9,7 +9,8 @@ from .runtime import TimesFMRuntime
 from .spec import FORECAST_SETTINGS, TIMESFM25
 from .admission import forecast_cost
 from .graph_config import (
-    FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, resolve_fixed_forecast_shape,
+    FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE, resolve_fixed_forecast_shape,
+    validate_fixed_forecast_admission,
 )
 from vtsfm.stepping import CONTINUOUS_ENV, validate_block_configuration
 
@@ -29,24 +30,27 @@ class VTSFMTimesFMForForecasting(ForecastModel):
         if continuous:
             validate_block_configuration(vllm_config)
         if mode is not None:
+            if mode not in FORECAST_MODES:
+                raise ValueError('TimesFM forecast mode requires a known mode')
+            shape = resolve_fixed_forecast_shape(mode, os.environ.get(FORECAST_SHAPE_ENV))
             scheduler = vllm_config.scheduler_config
             model_config = vllm_config.model_config
-            if (mode not in FORECAST_MODES or continuous or scheduler.max_num_seqs != 1
+            max_slots = shape[0] if shape == FUSED_GRAPH_SHAPE else 1
+            if (continuous or not 1 <= scheduler.max_num_seqs <= max_slots
                     or scheduler.async_scheduling or not model_config.enforce_eager
                     or model_config.enable_sleep_mode or vllm_config.use_v2_model_runner
                     or vllm_config.parallel_config.data_parallel_size != 1
                     or vllm_config.lora_config is not None
                     or vllm_config.weight_transfer_config is not None):
-                raise ValueError('TimesFM forecast mode requires a known mode and synchronous '
-                                 'single-slot V1 pooling with eager runner, fixed weights and no sleep mode')
+                raise ValueError(f'TimesFM forecast mode requires synchronous V1 pooling with at most '
+                                 f'{max_slots} slot(s), eager runner, fixed weights and no sleep mode')
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if mode is not None:
-            if self.forecast_batch_rows:
+            if self.forecast_batch_rows and shape != FUSED_GRAPH_SHAPE:
                 raise ValueError('TimesFM forecast mode requires whole forecasts in one slot')
             from .graph_serving import ServingFixedForecast
 
-            shape = resolve_fixed_forecast_shape(mode, os.environ.get(FORECAST_SHAPE_ENV))
-            self.forecast_limits.validate_request(forecast_cost(*shape))
+            validate_fixed_forecast_admission(self.forecast_limits, shape)
             self.runtime.fixed_forecast = ServingFixedForecast(mode, shape)
         if continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
