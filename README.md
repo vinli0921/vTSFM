@@ -198,8 +198,9 @@ in-process prototype, separate from the serving paths above.
 The [complete-forecast CUDA graph experiment](docs/timesfm-full-graph.md) compares
 fixed-shape dense/paged forecasts with matched eager and captured execution.
 The [TimesFM HTTP graph mode](docs/timesfm-graph-serving.md) exposes this experiment
-through `/pooling` on a single scheduled slot at batch 2, context 512 and horizon
-1024.
+through `/pooling` on a single scheduled slot. The default shape is B2/C512/H1024.
+Dense modes also support B5/C512/H96 with separate flip passes through
+`--timesfm-forecast-shape 5 512 96`.
 
 `--timesfm-eager-patch-stats` enables experimental fused FP32 prefill statistics
 for TimesFM whole forecasts on CUDA SM80. It covers horizon 96 with 1–4 rows
