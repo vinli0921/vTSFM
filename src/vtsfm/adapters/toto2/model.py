@@ -7,13 +7,13 @@ from vtsfm.adapters.multimodal import ForecastInputBuilder, ForecastMultiModalPr
 from vtsfm.adapters.pooling import ForecastModel
 from vtsfm.compilation import execution_mode
 from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
-from vtsfm.stepping import CONTINUOUS_ENV, validate_block_configuration
+from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_configuration
 
 from .graph_config import (
     GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV, parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from .runtime import TotoRuntime
-from .spec import FAST_SCALING_ENV, FORECAST_SETTINGS, TOTO2
+from .spec import BLOCK_GRAPH_ENV, FAST_SCALING_ENV, FORECAST_SETTINGS, TOTO2
 from .admission import forecast_cost
 
 
@@ -33,6 +33,11 @@ class VTSFMTotoForForecasting(ForecastModel):
             if shape is not None:
                 raise ValueError('Toto whole-forecast CUDA graphs cannot be combined with forecast-block scheduling')
             validate_block_configuration(vllm_config)
+            if block_graph_enabled(BLOCK_GRAPH_ENV) and (
+                    vllm_config.model_config.enable_sleep_mode
+                    or vllm_config.lora_config is not None
+                    or vllm_config.weight_transfer_config is not None):
+                raise ValueError('Toto block CUDA graphs require fixed weights and no sleep mode')
         if shape is not None:
             validate_graph_execution(os.environ.get(PRECISION_ENV), execution_mode())
             model_config = vllm_config.model_config
@@ -65,8 +70,13 @@ class VTSFMTotoForForecasting(ForecastModel):
             self.runtime.fixed_forecast.warm(self.runtime)
 
     def close_fixed_forecast(self):
-        if self.runtime.fixed_forecast is not None:
-            self.runtime.fixed_forecast.close()
+        try:
+            if self.runtime.fixed_forecast is not None:
+                self.runtime.fixed_forecast.close()
+        finally:
+            stepper = getattr(self, 'stepper', None)
+            if stepper is not None:
+                stepper.close()
 
     def fixed_forecast_snapshot(self):
         owner = self.runtime.fixed_forecast

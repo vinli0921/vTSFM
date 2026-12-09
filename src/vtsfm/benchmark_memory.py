@@ -69,7 +69,8 @@ class MemoryMetrics:
     def bench_toto_block_graph_stats(self):
         """Untimed routing counters for the experimental Toto block owner."""
         stepper = getattr(self.model_runner.get_model(), 'stepper', None)
-        return stepper.graph_snapshot() if stepper is not None else {}
+        snapshot = getattr(stepper, 'graph_snapshot', None)
+        return snapshot() if snapshot is not None else {}
 
     def bench_toto_forecast(self):
         """Experimental Toto CUDA graph counters from the model that serves /pooling."""

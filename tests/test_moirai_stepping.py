@@ -161,11 +161,17 @@ def test_recursive_graph_reuses_buffers_across_native_geometry_owners(model, mon
     expected = [model.forecast(rows, 1024) for rows in inputs]
     stepper = MoiraiStepper(model)
     states = [stepper.initialize(rows, 1024, context_lengths=(512,) * rows.shape[0]) for rows in inputs]
-    stepper.prefill(states)
-    for _ in range(15):
-        stepper.advance(states)
-    assert stepper.block_graph.replays == 30
-    for state, reference in zip(states, expected, strict=True):
-        torch.testing.assert_close(stepper.finalize(state), reference, atol=1e-4, rtol=1e-4)
-        stepper.release(state)
-        assert state.tensor_bytes == 0
+    try:
+        stepper.prefill(states)
+        for _ in range(15):
+            stepper.advance(states)
+        assert stepper.block_graph.replays == 30
+        for state, reference in zip(states, expected, strict=True):
+            torch.testing.assert_close(stepper.finalize(state), reference, atol=1e-4, rtol=1e-4)
+    finally:
+        for state in states:
+            stepper.release(state)
+        stepper.close()
+        stepper.close()
+    assert stepper.block_graph is None
+    assert all(state.tensor_bytes == 0 for state in states)

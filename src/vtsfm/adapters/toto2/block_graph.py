@@ -54,7 +54,8 @@ class TotoBlockGraph:
         return self.prefill_replays + self.continuation_replays
 
     def supports(self, decode):
-        return (self.signature == self._signature(decode)
+        return (self.prefill_graph is not None and self.continuation_graph is not None
+                and self.signature == self._signature(decode)
                 and self.caller == torch.cuda.current_stream(self.device))
 
     def _copy_inputs(self, decode):
@@ -100,3 +101,15 @@ class TotoBlockGraph:
         # Only the final block from this graph replay is used.
         decode.quantiles[..., self.block_patches:, :].copy_(self._static.quantiles[..., self.block_patches:, :])
         self.continuation_replays += 1
+
+    def close(self):
+        if self.continuation_graph is not None or self.prefill_graph is not None:
+            self.caller.synchronize()
+            stream = getattr(self, 'stream', None)
+            if stream is not None and stream != self.caller:
+                stream.synchronize()
+            if self.continuation_graph is not None:
+                self.continuation_graph.reset()
+            if self.prefill_graph is not None:
+                self.prefill_graph.reset()
+        self.prefill_graph = self.continuation_graph = self._static = None

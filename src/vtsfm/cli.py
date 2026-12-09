@@ -33,7 +33,8 @@ from vtsfm.adapters.toto2.graph_config import (
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
 from vtsfm.stepping import (
-    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, require_block_opt_in,
+    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, TOTO_BLOCKS_ENV,
+    block_graph_enabled, require_block_opt_in,
 )
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
 
@@ -131,9 +132,14 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         forecast_batch_rows = selected.admission_limits.max_execution_rows if forecast_batch_rows is None else forecast_batch_rows
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
-    if selected.name == 'toto2' and continuous_batching and environment.get(TOTO_BLOCK_GRAPH_ENV) == '1':
-        if environment.setdefault(FAST_SCALING_ENV, 'stride-aware') != 'stride-aware':
-            raise ValueError('Toto block graph replay requires stride-aware unit scaling')
+    if selected.name == 'moirai2' and continuous_batching:
+        block_graph_enabled(MOIRAI_BLOCK_GRAPH_ENV, environment)
+    else:
+        environment.pop(MOIRAI_BLOCK_GRAPH_ENV, None)
+    if selected.name == 'toto2' and continuous_batching:
+        if block_graph_enabled(TOTO_BLOCK_GRAPH_ENV, environment):
+            if environment.setdefault(FAST_SCALING_ENV, 'stride-aware') != 'stride-aware':
+                raise ValueError('Toto block graph replay requires stride-aware unit scaling')
     else:
         environment.pop(TOTO_BLOCK_GRAPH_ENV, None)
     environment[EXECUTION_ENV] = mode
@@ -364,10 +370,11 @@ def main(argv: list[str] | None = None) -> int:
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, GRAPH_SHAPE_ENV, FAST_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
-                TOTO_BLOCK_GRAPH_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         if args.continuous_batching and args.adapter == 'moirai2':
             keys += (MOIRAI_BLOCKS_ENV, MOIRAI_BLOCK_GRAPH_ENV)
+        if args.continuous_batching and args.adapter == 'toto2':
+            keys += (TOTO_BLOCKS_ENV, TOTO_BLOCK_GRAPH_ENV)
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
         return 0

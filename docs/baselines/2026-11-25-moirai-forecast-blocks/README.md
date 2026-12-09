@@ -114,6 +114,7 @@ VTSFM_TEST_ADAPTER=moirai2 VTSFM_MOIRAI_BLOCK_CHECKPOINT=cuda \
   "$py" -m pytest -q tests/test_moirai_stepping.py
 VTSFM_RUN_MOIRAI_CONTINUOUS=1 VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH=1 \
   "$py" -m pytest -q tests/test_moirai_continuous.py
+export VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH=1  # omit for the eager-blocks arm
 "$py" "$qual" oracle "$fixture" "$out/native.json"
 "$py" "$qual" replay "$fixture" "$out/native.json" "$out/ab" --modes whole,continuous
 "$py" "$qual" replay "$fixture" "$out/native.json" "$out/ba" --modes continuous,whole

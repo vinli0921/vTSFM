@@ -11,6 +11,7 @@ from toto2 import Toto2Model
 from toto2.model import KVCache
 
 from vtsfm.compilation import execution_mode
+from vtsfm.stepping import block_graph_enabled
 from . import fast_scaling
 from .admission import DEFAULT_LIMITS, forecast_cost
 from .runtime import _forecast_output
@@ -89,7 +90,7 @@ class TotoStepper:
         if model.config.patch_size != PATCH_SIZE or tuple(model.output_head.knots) != FORECAST_SETTINGS.quantiles:
             raise ValueError('Toto block mode requires the pinned patch size and quantile head')
         self.runtime = runtime
-        self.graph_enabled = os.environ.get(BLOCK_GRAPH_ENV) == '1'
+        self.graph_enabled = block_graph_enabled(BLOCK_GRAPH_ENV)
         self.block_graph = None
         self.graph_fallback_calls = 0
         if self.graph_enabled and (runtime.unit_scaling_mode != 'stride-aware'
@@ -104,10 +105,14 @@ class TotoStepper:
         rows, width = context.shape
         cost = forecast_cost(rows, width, horizon)
         DEFAULT_LIMITS.validate_request(cost)
+        if context_lengths is not None:
+            context_lengths = tuple(context_lengths)
+            if len(context_lengths) != rows or any(type(n) is not int or not 1 <= n <= width for n in context_lengths):
+                raise ValueError('Toto block lengths must match the numerical rows')
         observed = torch.isfinite(context)
         inputs = self.runtime._forecast_inputs(context, observed)
         eligible = (self.graph_enabled and context.is_cuda and (rows, width, horizon) == BLOCK_GRAPH_SHAPE
-                    and (tuple(context_lengths) == (width,) * rows if context_lengths is not None
+                    and (context_lengths == (width,) * rows if context_lengths is not None
                          else bool(observed.all())))
         return TotoBlockState(rows, width, horizon, cost.work_units, inputs, graph_eligible=eligible)
 
@@ -161,7 +166,7 @@ class TotoStepper:
         state.decode = decode
 
     def _run_decode(self, state, decode, predicted):
-        if state.graph_eligible:
+        if state.graph_eligible and not self.runtime.model.training:
             if self.block_graph is None:
                 from .block_graph import TotoBlockGraph
 
@@ -252,3 +257,8 @@ class TotoStepper:
 
     def release(self, state):
         state.inputs = state.decode = state.output = None
+
+    def close(self):
+        graph, self.block_graph = self.block_graph, None
+        if graph is not None:
+            graph.close()

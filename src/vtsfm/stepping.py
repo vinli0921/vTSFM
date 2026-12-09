@@ -37,6 +37,13 @@ def require_block_opt_in(name):
             raise ValueError(f'Experimental {model} block serving requires {flag}=1')
 
 
+def block_graph_enabled(flag, environ=None):
+    value = (os.environ if environ is None else environ).get(flag)
+    if value not in (None, '0', '1'):
+        raise ValueError(f'{flag} must be 0 or 1, got {value!r}')
+    return value == '1'
+
+
 def forecast_blocks(horizon):
     size = block_spec().execution_capabilities.output_block_size
     return (horizon + size - 1) // size
@@ -61,10 +68,11 @@ def validate_block_configuration(config):
 class ResumableForecastAdapter(Protocol):
     """State is request-local and stays on the adapter's execution device.
 
-    A state exposes rows, context_length, horizon, blocks_done, bucket, and
-    cache_capacity. ``prefill``/``advance`` mutate compatible states once;
-    ``finalize`` returns native FP32 [series, quantiles, horizon]. ``release``
-    is idempotent and removes all request-owned tensor references.
+    A state exposes rows, context_length, horizon, blocks_done, bucket,
+    cache_position, cache_bytes, and tensor_bytes. ``prefill``/``advance``
+    mutate compatible states once; ``finalize`` returns native FP32
+    [series, quantiles, horizon]. ``release`` is idempotent and removes all
+    request-owned tensor references.
     """
 
     def initialize(self, context: object, horizon: int, *, context_lengths=None) -> object: ...

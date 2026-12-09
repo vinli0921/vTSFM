@@ -81,10 +81,17 @@ class RecursiveBlockGraph:
             buffer.copy_(source[slices])
 
     def try_run(self, inputs):
-        if self.signature != _signature(inputs) or self.stream != torch.cuda.current_stream(inputs[0].device):
+        if (self.graph is None or self.signature != _signature(inputs)
+                or self.stream != torch.cuda.current_stream(inputs[0].device)):
             return None
         self._stage(inputs)
         self.graph.replay()
         self.replays += 1
         # The stepper consumes the relevant slice on this stream before replaying again.
         return self.output
+
+    def close(self):
+        if self.graph is not None:
+            self.stream.synchronize()
+            self.graph.reset()
+        self.graph = self.staging = self.output = self.rotary_tables = None
