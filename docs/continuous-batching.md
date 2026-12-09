@@ -112,8 +112,8 @@ select both `vtsfm.block_worker.ForecastBlockWorker` and
 `vtsfm.continuous_scheduler.ForecastBlockScheduler`, enable chunked prefill,
 disable async scheduling and consistently set `VTSFM_CONTINUOUS_BATCHING=1`.
 HTTP is the primary validated block interface; default offline calls retain
-whole forecasts. TimesFM and Moirai advertise block capability. Toto serves
-whole forecasts.
+whole forecasts. TimesFM is the default block adapter; Moirai and Toto also
+advertise block capability and require their experimental opt-in flags.
 
 ### Moirai 2 opt-in
 

@@ -12,6 +12,7 @@ import os
 import torch
 from uni2ts.model.moirai2 import Moirai2Forecast
 
+from vtsfm.stepping import block_graph_enabled
 from .admission import DEFAULT_LIMITS, OUTPUT_BLOCK_SIZE, PATCH_SIZE
 from .spec import BLOCK_GRAPH_ENV
 
@@ -73,7 +74,7 @@ class MoiraiStepper:
             raise ValueError('Moirai block mode requires the pinned 16-point patch and nine-quantile decoder')
         self.runtime = runtime
         self.quantiles = None
-        self.graph_enabled = os.environ.get(BLOCK_GRAPH_ENV) == '1'
+        self.graph_enabled = block_graph_enabled(BLOCK_GRAPH_ENV)
         self.block_graph = None
 
     @torch.inference_mode()
@@ -187,3 +188,8 @@ class MoiraiStepper:
 
     def release(self, state):
         state.groups = ()
+
+    def close(self):
+        graph, self.block_graph = self.block_graph, None
+        if graph is not None:
+            graph.close()

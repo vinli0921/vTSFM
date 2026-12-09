@@ -55,6 +55,7 @@ TOTO2 = AdapterSpec(
         max_context=FORECAST_SETTINGS.max_context, max_horizon=FORECAST_SETTINGS.max_horizon,
         quantiles=FORECAST_SETTINGS.quantiles, input_patch_size=PATCH_SIZE,
         output_block_size=DECODE_BLOCK_SIZE, supports_point_forecast=False,
+        supports_block_stepping=True,
         execution_options=(('decode_block_size', str(DECODE_BLOCK_SIZE)),),
     ),
 )

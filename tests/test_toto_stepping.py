@@ -119,6 +119,25 @@ def test_interleaved_toto_caches_keep_their_own_padding_masks(tiny_toto):
             stepper.release(state)
 
 
+@pytest.mark.parametrize('lengths', [(4,), (4, 0), (4, 5), (4, True)])
+def test_supplied_lengths_validate_bounds(tiny_toto, lengths):
+    import torch
+    from vtsfm.adapters.toto2.stepping import TotoStepper
+
+    stepper = TotoStepper(tiny_toto.runtime)
+    x = torch.zeros(2, 4, device=tiny_toto.device)
+    with pytest.raises(ValueError, match='Toto block lengths'):
+        stepper.initialize(x, 769, context_lengths=lengths)
+
+
+def test_toto_stepper_rejects_invalid_block_graph_flag(tiny_toto, monkeypatch):
+    from vtsfm.adapters.toto2.stepping import TotoStepper
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH', 'true')
+    with pytest.raises(ValueError, match='VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH must be 0 or 1'):
+        TotoStepper(tiny_toto.runtime)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get('VTSFM_TEST_ADAPTER') != 'toto2',
                     reason='Set VTSFM_TEST_ADAPTER=toto2 in the pinned Toto GPU environment')
@@ -160,4 +179,7 @@ def test_toto_block_graph_keeps_interleaved_request_caches_and_native_parity(che
     finally:
         for state in states:
             stepper.release(state)
+        stepper.close()
+        stepper.close()
+    assert stepper.block_graph is None
     assert all(state.tensor_bytes == 0 for state in states)
