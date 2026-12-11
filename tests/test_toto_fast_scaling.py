@@ -10,6 +10,103 @@ TINY = dict(patch_size=16, d_model=32, num_heads=2, num_layers=2, layer_group_si
             num_variate_layers_per_group=1, variate_layer_first=False, residual_attn_ratio=1.0)
 
 
+@pytest.mark.parametrize(('override', 'expected'), [
+    (None, 'stride-aware'), ('0', '0'), ('1', '1'), ('native-layout', 'native-layout'),
+    ('stride-aware', 'stride-aware'),
+])
+def test_unit_scaling_mode_default_and_overrides(override, expected):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV, unit_scaling_mode
+
+    environment = {} if override is None else {UNIT_SCALING_ENV: override}
+    assert unit_scaling_mode(environment) == expected
+
+
+@pytest.mark.parametrize('override', ['stride_aware', ''])
+def test_unit_scaling_mode_rejects_invalid_overrides(override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV, unit_scaling_mode
+
+    with pytest.raises(ValueError, match=UNIT_SCALING_ENV) as caught:
+        unit_scaling_mode({UNIT_SCALING_ENV: override})
+    assert repr(override) in str(caught.value)
+
+
+@pytest.fixture
+def fast_scaling_stub(monkeypatch):
+    import importlib
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(is_grad_enabled=lambda: False))
+    package = importlib.import_module('vtsfm.adapters.toto2')
+    module_name = f'{package.__name__}.fast_scaling'
+    monkeypatch.setitem(sys.modules, module_name, None)
+    sys.modules.pop(module_name)
+    monkeypatch.setattr(package, 'fast_scaling', None, raising=False)
+    yield importlib.import_module(module_name)
+
+
+def test_fast_unit_scaling_defaults_to_stride_aware_and_validates_mode(fast_scaling_stub):
+    with fast_scaling_stub.fast_unit_scaling():
+        assert fast_scaling_stub._active.get() == 'stride-aware'
+    assert fast_scaling_stub._active.get() is False
+
+    for mode in ('1', 'native-layout', 'stride-aware'):
+        with fast_scaling_stub.fast_unit_scaling(mode=mode):
+            assert fast_scaling_stub._active.get() == mode
+        assert fast_scaling_stub._active.get() is False
+
+    for mode in ('0', 'stride-aware', '1'):
+        with fast_scaling_stub.fast_unit_scaling(enabled=False, mode=mode):
+            assert fast_scaling_stub._active.get() is False
+
+    for invalid in ('0', 'stride_aware', '', 'unknown'):
+        with pytest.raises(ValueError, match='Unsupported Toto unit scaling mode'):
+            with fast_scaling_stub.fast_unit_scaling(mode=invalid):
+                pass
+        assert fast_scaling_stub._active.get() is False
+
+
+def test_stride_aware_identity_guard_handles_scalar_dtype_and_array_edges(fast_scaling_stub):
+    import numpy as np
+
+    class _Tensor:
+        __array_ufunc__ = None
+
+        def __init__(self, *, floating=True, contiguous=True):
+            self._floating = floating
+            self._contiguous = contiguous
+
+        def is_floating_point(self):
+            return self._floating
+
+        def is_contiguous(self):
+            return self._contiguous
+
+        def __rmul__(self, scale):
+            return ('mul', scale, self)
+
+    dense_float = _Tensor(floating=True, contiguous=True)
+    dense_int = _Tensor(floating=False, contiguous=True)
+    strided_float = _Tensor(floating=True, contiguous=False)
+    array_scale = np.array([1.0, 1.0])
+
+    with fast_scaling_stub.fast_unit_scaling():
+        assert fast_scaling_stub._fast(dense_float, 1.0, 1.0) is dense_float
+        assert fast_scaling_stub._fast(dense_float, 1, 1.0) is dense_float
+        for scale in (0.5, True, 1 + 0j, array_scale):
+            tag, seen_scale, seen_tensor = fast_scaling_stub._fast(dense_float, scale, 1.0)
+            assert tag == 'mul' and seen_scale is scale and seen_tensor is dense_float
+        for tensor in (dense_int, strided_float):
+            for scale in (1.0, 1):
+                assert fast_scaling_stub._fast(tensor, scale, 1.0) == ('mul', scale, tensor)
+
+    with fast_scaling_stub.fast_unit_scaling(mode='1'):
+        assert fast_scaling_stub._fast(strided_float, 1.0, 1.0) is strided_float
+
+    with fast_scaling_stub.fast_unit_scaling(mode='native-layout'):
+        assert fast_scaling_stub._fast(dense_float, 1.0, 1.0) == ('mul', 1.0, dense_float)
+
+
 @pytest.fixture
 def toto(monkeypatch):
     torch = pytest.importorskip('torch')
@@ -63,6 +160,7 @@ def test_installs_both_pinned_libraries(toto):
     from vtsfm.adapters.toto2 import fast_scaling
 
     assert toto.fast_unit_scaling
+    assert toto.unit_scaling_mode == 'stride-aware'
     assert set(fast_scaling.install()) == {'dd_unit_scaling.scale', 'unit_scaling.scale'}
     assert dd_unit_scaling.scale._ScaledGrad is fast_scaling._InferenceScaledGrad
     assert unit_scaling.scale._scale.__wrapped__ is fast_scaling._installed['unit_scaling.scale'][1]
@@ -223,13 +321,27 @@ def test_native_layout_shim_preserves_pinned_multiplication_on_strided_input():
 
 
 def test_stride_aware_shim_preserves_strides_and_skips_dense_scalar_identity():
+    import numpy as np
+
     torch = pytest.importorskip('torch')
     from vtsfm.adapters.toto2 import fast_scaling
 
     dense = torch.arange(24, dtype=torch.float32).reshape(4, 6)
     strided = dense[:, ::2]
-    with torch.inference_mode(), fast_scaling.fast_unit_scaling(mode='stride-aware'):
+    integers = torch.arange(6, dtype=torch.int64)
+    with torch.inference_mode(), fast_scaling.fast_unit_scaling():
         assert fast_scaling._fast(dense, 1.0, 1.0) is dense
+        assert fast_scaling._fast(dense, 1, 1.0) is dense
+        bool_scaled = fast_scaling._fast(dense, True, 1.0)
+        assert bool_scaled is not dense and bool_scaled.data_ptr() != dense.data_ptr()
+        complex_scaled = fast_scaling._fast(dense, 1 + 0j, 1.0)
+        assert complex_scaled.is_complex()
+        int_scaled = fast_scaling._fast(integers, 1.0, 1.0)
+        assert int_scaled.dtype == torch.float32
+        scale = np.float32(1.0)
+        scalar_scaled = fast_scaling._fast(dense, scale, 1.0)
+        assert scalar_scaled.data_ptr() != dense.data_ptr()
+        torch.testing.assert_close(scalar_scaled, scale * dense, rtol=0, atol=0, check_stride=True)
         for view in (strided, dense.T, dense[:, :1].T):
             scaled = fast_scaling._fast(view, 1.0, 1.0)
             torch.testing.assert_close(scaled, 1.0 * view, rtol=0, atol=0, check_stride=True)

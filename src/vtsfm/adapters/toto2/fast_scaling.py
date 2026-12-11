@@ -19,13 +19,13 @@ One patch point per library covers every importer of ``scale_fwd`` /
 Each library is patched only when its ``scale`` module source matches the
 digest recorded here; otherwise it stays native and a warning names it.
 
-Numerics: a scale of exactly 1.0 returns the input tensor itself rather than
-``1.0 * x``. Values are identical, but the result keeps the input's strides
-where the multiply could have produced a contiguous copy, so a later kernel may
-round differently. A native-layout evaluation retains the literal forward
-multiplication while bypassing autograd bookkeeping. The stride-aware option
-keeps the shortcut for contiguous inputs and Python scalar identity scales.
-Neither of these policies reads a tensor scale in a Python condition.
+Toto's default ``stride-aware`` shim skips the multiply only for contiguous inputs
+with a Python scalar scale of 1.0. Other inputs use the upstream multiplication,
+which can materialize a different layout from a strided input. A later kernel
+can round differently if that layout changes. ``native-layout`` keeps every
+forward multiplication while bypassing autograd bookkeeping. Both modes keep
+tensor scales on device. Set ``VTSFM_TOTO_FAST_UNIT_SCALING=0`` for the upstream
+autograd wrappers or ``=1`` for the legacy identity shortcut on any layout.
 """
 
 import contextlib
@@ -58,8 +58,8 @@ def _fast(input, fwd_scale, bwd_scale):
         return None
     if mode == '1':
         return input if fwd_scale == 1.0 else fwd_scale * input
-    if (mode == 'stride-aware' and not isinstance(fwd_scale, torch.Tensor)
-            and fwd_scale == 1.0 and input.is_contiguous()):
+    if (mode == 'stride-aware' and type(fwd_scale) in (int, float)
+            and fwd_scale == 1.0 and input.is_floating_point() and input.is_contiguous()):
         return input
     return fwd_scale * input
 
@@ -126,10 +126,10 @@ def uninstall():
 
 
 @contextlib.contextmanager
-def fast_unit_scaling(enabled=True, *, mode='1'):
+def fast_unit_scaling(enabled: bool = True, *, mode: str = 'stride-aware'):
     """Use the selected shim for calls in this inference-only block."""
-    if mode not in ('native-layout', 'stride-aware'):
-        mode = '1'
+    if enabled and mode not in ('1', 'native-layout', 'stride-aware'):
+        raise ValueError(f'Unsupported Toto unit scaling mode: {mode}')
     token = _active.set(mode if enabled else False)
     try:
         yield
