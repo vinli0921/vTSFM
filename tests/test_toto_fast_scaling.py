@@ -338,8 +338,10 @@ def test_stride_aware_shim_preserves_strides_and_skips_dense_scalar_identity():
         assert complex_scaled.is_complex()
         int_scaled = fast_scaling._fast(integers, 1.0, 1.0)
         assert int_scaled.dtype == torch.float32
-        array_scaled = fast_scaling._fast(torch.ones(2, dtype=torch.float32), np.array([1.0, 1.0]), 1.0)
-        assert tuple(array_scaled.shape) == (2,)
+        scale = np.float32(1.0)
+        scalar_scaled = fast_scaling._fast(dense, scale, 1.0)
+        assert scalar_scaled.data_ptr() != dense.data_ptr()
+        torch.testing.assert_close(scalar_scaled, scale * dense, rtol=0, atol=0, check_stride=True)
         for view in (strided, dense.T, dense[:, :1].T):
             scaled = fast_scaling._fast(view, 1.0, 1.0)
             torch.testing.assert_close(scaled, 1.0 * view, rtol=0, atol=0, check_stride=True)
