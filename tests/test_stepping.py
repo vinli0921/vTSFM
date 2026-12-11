@@ -1,13 +1,17 @@
 """Block planning preserves identities and bounds padded cache work."""
 
+import importlib.util
+from pathlib import Path
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vtsfm.stepping import BlockRequest, plan_block_calls
+from vtsfm.stepping import BlockRequest, block_graph_enabled, plan_block_calls
+
+CHECKOUT = Path(__file__).resolve().parents[1]
 
 
 def request(identity, rows=1, bucket=('decode', 8), work=10):
@@ -140,3 +144,205 @@ def test_resumable_adapter_late_arrival_completion_reordering_and_cancellation()
     assert 'e' not in results and set(results) == {'a', 'short', 'later'}
     assert results['a'] == tuple(tuple(('a', row, block) for row in range(2)) for block in range(4))
     assert results['later'] == ((('later', 0, 0),), (('later', 0, 1),))
+
+
+def test_moirai_forecast_markers_match_native_64_sample_rounds(monkeypatch):
+    from vtsfm.stepping import forecast_blocks
+
+    monkeypatch.setenv('VTSFM_ADAPTER', 'moirai2')
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    assert [forecast_blocks(h) for h in (1, 64, 65, 96, 128, 129, 1024)] == [1, 1, 2, 2, 2, 3, 16]
+
+
+def test_block_graph_enabled_validates_explicit_flags():
+    flag = 'VTSFM_TEST_BLOCK_GRAPH'
+    assert block_graph_enabled(flag, {}) is False
+    assert block_graph_enabled(flag, {flag: '0'}) is False
+    assert block_graph_enabled(flag, {flag: '1'}) is True
+    for bad in ('', 'true', 'yes', '2'):
+        with pytest.raises(ValueError, match=f'{flag} must be 0 or 1'):
+            block_graph_enabled(flag, {flag: bad})
+
+
+def _load_isolated(name, relative_path, package=None):
+    full_name = f'{package}.{name}' if package is not None else name
+    spec = importlib.util.spec_from_file_location(full_name, CHECKOUT / relative_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_block_graph_close_synchronizes_resets_and_is_idempotent(monkeypatch):
+    torch_stub = SimpleNamespace(cuda=SimpleNamespace(current_stream=lambda device: None))
+    uni2ts_pos = SimpleNamespace(RotaryProjection=type('RotaryProjection', (), {}))
+    monkeypatch.setitem(sys.modules, 'torch', torch_stub)
+    monkeypatch.setitem(sys.modules, 'uni2ts', ModuleType('uni2ts'))
+    monkeypatch.setitem(sys.modules, 'uni2ts.module', ModuleType('uni2ts.module'))
+    monkeypatch.setitem(sys.modules, 'uni2ts.module.position', uni2ts_pos)
+
+    moirai_bg = _load_isolated('test_moirai_bg', 'src/vtsfm/adapters/moirai2/block_graph.py')
+    events = []
+    owner = object.__new__(moirai_bg.RecursiveBlockGraph)
+    owner.stream = SimpleNamespace(synchronize=lambda: events.append('sync'))
+    owner.graph = SimpleNamespace(reset=lambda: events.append('reset'))
+    owner.staging = [('buf', (slice(None),))]
+    owner.output = object()
+    owner.rotary_tables = (('cos', 'sin'),)
+    owner.close()
+    owner.close()
+    assert events == ['sync', 'reset']
+    assert owner.graph is None and owner.staging is None and owner.output is None and owner.rotary_tables is None
+
+    toto_bg = _load_isolated('test_toto_bg', 'src/vtsfm/adapters/toto2/block_graph.py')
+    toto_events = []
+    toto_owner = object.__new__(toto_bg.TotoBlockGraph)
+    toto_owner.caller = SimpleNamespace(synchronize=lambda: toto_events.append('sync-caller'))
+    toto_owner.stream = SimpleNamespace(synchronize=lambda: toto_events.append('sync-stream'))
+    toto_owner.prefill_graph = SimpleNamespace(reset=lambda: toto_events.append('reset-prefill'))
+    toto_owner.continuation_graph = SimpleNamespace(reset=lambda: toto_events.append('reset-continuation'))
+    toto_owner._static = object()
+    toto_owner.close()
+    toto_owner.close()
+    assert toto_events == ['sync-caller', 'sync-stream', 'reset-continuation', 'reset-prefill']
+    assert (toto_owner.prefill_graph is None and toto_owner.continuation_graph is None
+            and toto_owner._static is None)
+
+
+def test_stepper_close_releases_graph_reference_idempotently(monkeypatch):
+    def inference_mode():
+        return lambda fn: fn
+
+    torch_stub = SimpleNamespace(inference_mode=inference_mode, Tensor=object)
+    monkeypatch.setitem(sys.modules, 'torch', torch_stub)
+    monkeypatch.setitem(sys.modules, 'uni2ts', ModuleType('uni2ts'))
+    monkeypatch.setitem(sys.modules, 'uni2ts.model', ModuleType('uni2ts.model'))
+    monkeypatch.setitem(sys.modules, 'uni2ts.model.moirai2', SimpleNamespace(Moirai2Forecast=object))
+    monkeypatch.setitem(sys.modules, 'toto2', SimpleNamespace(Toto2Model=object))
+    monkeypatch.setitem(sys.modules, 'toto2.model', SimpleNamespace(KVCache=object))
+    monkeypatch.setitem(sys.modules, 'vtsfm.adapters.toto2.runtime', SimpleNamespace(_forecast_output=None))
+
+    moirai_mod = _load_isolated('test_moirai_step', 'src/vtsfm/adapters/moirai2/stepping.py',
+                                package='vtsfm.adapters.moirai2')
+    toto_mod = _load_isolated('test_toto_step', 'src/vtsfm/adapters/toto2/stepping.py',
+                              package='vtsfm.adapters.toto2')
+    for cls in (moirai_mod.MoiraiStepper, toto_mod.TotoStepper):
+        closed = []
+        stepper = object.__new__(cls)
+        stepper.block_graph = SimpleNamespace(close=lambda: closed.append(True))
+        stepper.close()
+        stepper.close()
+        assert closed == [True] and stepper.block_graph is None
+
+    # Validate TotoStepper.initialize context_lengths checks and training-mode graph bypass.
+    toto_stepper = object.__new__(toto_mod.TotoStepper)
+    param_device = 'cpu'
+    toto_stepper.runtime = SimpleNamespace(
+        model=SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=param_device)]), training=True),
+    )
+    toto_stepper.graph_enabled = True
+    toto_stepper.block_graph = None
+    toto_stepper.graph_fallback_calls = 0
+    torch_stub.float32 = 'float32'
+    fake_context = SimpleNamespace(ndim=2, dtype='float32', device=param_device, shape=(2, 4))
+    for bad_lengths in ((4,), (4, 0), (4, 5), (4, True)):
+        with pytest.raises(ValueError, match='Toto block lengths'):
+            toto_stepper.initialize(fake_context, 769, context_lengths=bad_lengths)
+
+    decode_calls = []
+    toto_stepper._decode_block = lambda decode, predicted: decode_calls.append((decode, predicted))
+    toto_stepper._run_decode(SimpleNamespace(graph_eligible=True), 'decode-state', 0)
+    assert decode_calls == [('decode-state', 0)]
+    assert toto_stepper.block_graph is None and toto_stepper.graph_fallback_calls == 1
+
+
+def _valid_block_vllm_config(**overrides):
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(scheduler_cls='vtsfm.continuous_scheduler.ForecastBlockScheduler',
+                                         async_scheduling=False, enable_chunked_prefill=True),
+        parallel_config=SimpleNamespace(worker_cls='vtsfm.block_worker.ForecastBlockWorker',
+                                        tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1),
+        model_config=SimpleNamespace(enforce_eager=True, runner_type='pooling', enable_sleep_mode=False),
+        use_v2_model_runner=False, speculative_config=None,
+        lora_config=None, weight_transfer_config=None,
+    )
+    for key, value in overrides.items():
+        if key == 'enable_sleep_mode':
+            config.model_config.enable_sleep_mode = value
+        else:
+            setattr(config, key, value)
+    return config
+
+
+@pytest.mark.parametrize('adapter,model_path,pkg,runtime_mod,runtime_cls,graph_env', [
+    ('moirai2', 'src/vtsfm/adapters/moirai2/model.py', 'vtsfm.adapters.moirai2',
+     'vtsfm.adapters.moirai2.runtime', 'MoiraiRuntime', 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'),
+    ('toto2', 'src/vtsfm/adapters/toto2/model.py', 'vtsfm.adapters.toto2',
+     'vtsfm.adapters.toto2.runtime', 'TotoRuntime', 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'),
+])
+def test_block_graph_model_guards_and_close_hook(monkeypatch, adapter, model_path, pkg,
+                                                 runtime_mod, runtime_cls, graph_env):
+    super_calls = []
+
+    class _BaseForecastModel:
+        def __init__(self, *, vllm_config, prefix=''):
+            super_calls.append(vllm_config)
+            raise RuntimeError('reached-super-init')
+
+    registry = SimpleNamespace(register_processor=lambda *a, **kw: (lambda cls: cls))
+    monkeypatch.setitem(sys.modules, 'vllm', ModuleType('vllm'))
+    monkeypatch.setitem(sys.modules, 'vllm.multimodal', SimpleNamespace(MULTIMODAL_REGISTRY=registry))
+    monkeypatch.setitem(sys.modules, 'vtsfm.adapters.multimodal', SimpleNamespace(
+        ForecastInputBuilder=object, ForecastMultiModalProcessor=object, ForecastProcessingInfo=object))
+    monkeypatch.setitem(sys.modules, 'vtsfm.adapters.pooling', SimpleNamespace(ForecastModel=_BaseForecastModel))
+    monkeypatch.setitem(sys.modules, runtime_mod, SimpleNamespace(**{runtime_cls: object}))
+
+    module = _load_isolated(f'test_{adapter}_model', model_path, package=pkg)
+    cls = module.VTSFMMoiraiForForecasting if adapter == 'moirai2' else module.VTSFMTotoForForecasting
+
+    monkeypatch.setenv('VTSFM_CONTINUOUS_BATCHING', '1')
+    monkeypatch.delenv('VTSFM_TOTO_FORECAST_GRAPH_SHAPE', raising=False)
+    monkeypatch.setenv(graph_env, 'true')
+    with pytest.raises(ValueError, match=f'{graph_env} must be 0 or 1'):
+        cls(vllm_config=_valid_block_vllm_config())
+    assert not super_calls
+
+    monkeypatch.setenv(graph_env, '1')
+    for bad in ({'enable_sleep_mode': True}, {'lora_config': object()}, {'weight_transfer_config': object()}):
+        with pytest.raises(ValueError, match='fixed weights and no sleep mode'):
+            cls(vllm_config=_valid_block_vllm_config(**bad))
+    assert not super_calls
+
+    monkeypatch.setenv(graph_env, '0')
+    with pytest.raises(RuntimeError, match='reached-super-init'):
+        cls(vllm_config=_valid_block_vllm_config(enable_sleep_mode=True))
+    assert len(super_calls) == 1
+
+    # Verify close_fixed_forecast closes the block stepper (and whole-forecast graph on Toto).
+    closed = []
+    instance = object.__new__(cls)
+    instance.stepper = SimpleNamespace(close=lambda: closed.append('stepper'))
+    if adapter == 'toto2':
+        instance.runtime = SimpleNamespace(fixed_forecast=SimpleNamespace(close=lambda: closed.append('fixed')))
+        instance.close_fixed_forecast()
+        assert closed == ['fixed', 'stepper']
+        closed.clear()
+        instance.runtime = SimpleNamespace(fixed_forecast=None)
+        instance.close_fixed_forecast()
+        assert closed == ['stepper']
+    else:
+        instance.close_fixed_forecast()
+        assert closed == ['stepper']
+
+
+def test_bench_toto_block_graph_stats_handles_other_block_steppers(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace())
+    module = _load_isolated('test_memory_metrics', 'src/vtsfm/benchmark_memory.py')
+    worker = module.MemoryMetrics()
+
+    for model, expected in (
+        (SimpleNamespace(), {}),
+        (SimpleNamespace(stepper=SimpleNamespace()), {}),
+        (SimpleNamespace(stepper=SimpleNamespace(graph_snapshot=lambda: {'replays': 4})), {'replays': 4}),
+    ):
+        worker.model_runner = SimpleNamespace(get_model=lambda m=model: m)
+        assert worker.bench_toto_block_graph_stats() == expected

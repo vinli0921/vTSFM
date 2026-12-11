@@ -1,9 +1,13 @@
-# TimesFM forecast-block continuous batching
+# Forecast-block continuous batching
 
-The optional block path lets requests join and finish between TimesFM forecast
+The optional block path lets requests join and finish between model forecast
 blocks. Each `POST /pooling` request receives its complete forecast independently;
 the numerical response schema is unchanged. Normal serving still uses whole
 forecasts. Partial forecast streaming is not implemented or required.
+
+The examples and state description below cover TimesFM. The experimental
+[Moirai](#experimental-moirai-quantile-rounds) and [Toto](#experimental-toto-decode-blocks)
+adapters use the same scheduling bridge with their own forecast blocks.
 
 ```bash
 ./scripts/setup.sh --adapter timesfm25
@@ -108,8 +112,18 @@ select both `vtsfm.block_worker.ForecastBlockWorker` and
 `vtsfm.continuous_scheduler.ForecastBlockScheduler`, enable chunked prefill,
 disable async scheduling and consistently set `VTSFM_CONTINUOUS_BATCHING=1`.
 HTTP is the primary validated block interface; default offline calls retain
-whole forecasts. Only TimesFM advertises block capability. Toto/Moirai retain
-their existing whole-forecast paths.
+whole forecasts. TimesFM is the default block adapter; Moirai and Toto also
+advertise block capability and require their experimental opt-in flags.
+
+### Moirai 2 opt-in
+
+Moirai's experimental block path uses the same scheduler and worker with its
+own 64-point forecast rounds and request-local geometry. Enable it with
+`VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=1` and `--continuous-batching`. Set
+`VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH=1` to replay eligible recursive rounds.
+Direct launches also need the blocks opt-in. The
+[Moirai A100 results](baselines/2026-11-25-moirai-forecast-blocks/README.md)
+document the geometry, guards, and validation commands.
 
 ## Budgets and fairness
 
@@ -359,3 +373,160 @@ The [November 7 measured baseline](baselines/2026-11-07-continuous/README.md)
 records the first complete 900-request comparison of the original block path.
 That historical implementation was slower than whole-forecast batching under
 homogeneous saturation; it does not measure the decoder described here.
+
+## Experimental Moirai quantile rounds
+
+Moirai can opt into the same synchronous V1 worker, scheduler and block pooler.
+The research switch is required in addition to ordinary continuous batching.
+
+```bash
+VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=1 ./scripts/serve.sh --adapter moirai2 --continuous-batching
+```
+
+Moirai uses eager FP32, upstream attention, four slots by default and up to eight
+active univariate rows in total. The scheduler reserves whole-horizon work under
+the ordinary Moirai admission limits. Each virtual marker represents 64 forecast
+samples (four patches of 16). The first native module call processes one trajectory
+per series. Each subsequent round processes nine per series, then reduces all 81
+quantile candidates and feeds the nine resulting trajectories back. The scheduler
+can interleave requests between rounds. For each request the model executes rows
+grouped by true history length, exactly as in the native reference. Concatenating
+rows from independent requests changed FP32 native quantiles over 16 recursive
+rounds on the A100, including for equal-length inputs. This prototype therefore
+keeps model calls isolated per owner.
+There is no attention KV state. Requests own their expanded targets, masks and
+output buffers until completion or cancellation. This mode is experimental.
+Ordinary Moirai serving still runs complete forecasts. The [A100 benchmark](baselines/2026-11-25-moirai-forecast-blocks/README.md) reports throughput, p95 latency, memory and native parity for both modes.
+
+In the pinned Linux Moirai environment, exercise native parity without occupying
+a GPU, or run the HTTP lifecycle and maximum-shape check on an idle A100:
+
+```bash
+CUDA_VISIBLE_DEVICES='' VTSFM_MOIRAI_BLOCK_CHECKPOINT=cpu NVIDIA_TF32_OVERRIDE=0 \
+  PYTHONPATH=src:tests:. .venv-moirai2/bin/python -m pytest -q tests/test_moirai_stepping.py
+CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_MOIRAI_CONTINUOUS=1 NVIDIA_TF32_OVERRIDE=0 \
+  PYTHONPATH=src:tests:. .venv-moirai2/bin/python -m pytest -q tests/test_moirai_continuous.py
+```
+
+The existing open-loop replay accepts `--adapter moirai2`. For example, use the
+same prepared MetroPT fixture and reverse the order of `--modes` on a repeat.
+The independent-native lifecycle test and the untraced HTTP replay answer
+different questions. Benchmarks exclude startup and record failures.
+
+```bash
+VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=1 PYTHONPATH=src:. .venv-moirai2/bin/python -m benchmarks.continuous \
+  --adapter moirai2 --data-dir data/model-integration --output results/moirai-block-a \
+  --modes whole,continuous --scenarios saturated,bursty --requests 100 --queue-limit 128
+```
+
+## Experimental Toto decode blocks
+
+Toto 2 uses the same synchronous vLLM V1 bridge. Each marker represents one
+native decode block of up to 768 forecast points (24 patches of 32). Horizons
+from 1 to 768 finish in one worker turn. Horizons from 769 to the public limit
+of 1,024 use two turns, with a scheduling boundary between them. The stepper
+retains the request's native decode state and uses the first block's median
+feedback for continuation.
+
+```bash
+./scripts/setup.sh --adapter toto2
+VTSFM_EXPERIMENTAL_TOTO_BLOCKS=1 \
+  ./scripts/serve.sh --adapter toto2 --continuous-batching
+```
+
+This path uses eager FP32 with TF32 disabled and the standard Toto admission
+limits of four scheduled requests and 16 active numerical rows. Compile mode,
+reduced precision and TimesFM prefill grouping require separate qualification.
+`POST /pooling` returns the same requested quantiles and item IDs after the
+final block. Ordinary Toto serving still executes whole forecasts.
+
+Set `VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH=1` with the block flags above to
+replay both worker turns for B2/C512/H1024 requests with two complete histories.
+The first matching request captures both phases after warming them in the
+worker. Eager FP32 and stride-aware unit scaling preserve the native operator
+sequence. The worker keeps one graph workspace and copies only the live KV
+prefix between that workspace and each request's private cache. Each request
+also owns its continuation validity mask. Shorter, ragged, and other shapes
+use the eager block implementation. The `--toto-forecast-graph` option
+selects the whole-forecast worker and requires a separate launch.
+
+Run the direct checkpoint and HTTP lifecycle tests on the idle A100 in the
+pinned Linux Toto environment:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VTSFM_TEST_ADAPTER=toto2 VTSFM_TEST_PRECISION=fp32 \
+  VTSFM_FORECAST_EXECUTION=eager VTSFM_PRECISION=fp32 NVIDIA_TF32_OVERRIDE=0 \
+  .venv-toto2/bin/python -m pytest -m gpu -q tests/test_toto_stepping.py
+CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_TOTO_CONTINUOUS=1 NVIDIA_TF32_OVERRIDE=0 \
+  .venv-toto2/bin/python -m pytest -q tests/test_toto_continuous.py
+```
+
+Add `VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH=1 VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware`
+to both test commands for replay, ownership, and fallback coverage.
+
+### A100 Toto block replay results
+
+The three arms used the same AssetOpsBench compressor histories, arrival
+plans, four scheduling slots, FP32, and stride-aware scaling. The saturated
+case offered B2/C512/H1024 requests one millisecond apart. The mixed burst
+combined H128, H129, H513, and H1024 requests. The table pools 200 timed
+requests per cell from two opposite server orders. p95 is measured from
+the scheduled offer through HTTP response decoding.
+
+| Workload | Whole fusion req/s · p95 | Eager blocks req/s · p95 | Graph-backed blocks req/s · p95 |
+|---|---:|---:|---:|
+| Saturated H1024 | 26.44 · 3.51 s | 7.19 · 13.45 s | 37.95 · 2.44 s |
+| Mixed burst | 12.22 · 6.61 s | 11.75 · 6.89 s | 17.69 · 4.11 s |
+
+Graph-backed blocks used 106 MiB more peak sampled GPU residency than whole
+fusion on H1024 and 102 MiB more on the mixed burst. Peak residency increased
+by 84 MiB over eager blocks in each workload. Warmup completed graph capture
+before timing. Worker counters recorded both graph phases for all 252 eligible
+timed requests and eager execution for all 148 other requests in the graph arm.
+
+All 1,200 timed and 240 warmup responses across the three arms passed
+independent native CUDA parity at `atol=rtol=1e-4`. The 49 direct tests and two
+HTTP lifecycle tests passed, including interleaving, cancellation, changed
+histories, and replay after ragged fallback. These results cover runtime
+revision `7a5e8a67` on an A100-SXM4-40GB with vLLM 0.33.0 and Torch 2.14.0+cu130.
+
+### Matched Toto whole-forecast CUDA Graph control
+
+The follow-up at `d9f623cc` replayed the same four sensor cases and exact
+offer times using both graph implementations in one checkout. Each fresh
+HTTP server had four scheduling slots, queue limit 128, eager FP32, TF32 off,
+and stride-aware scaling. Each arm completed 20 offered warmups per workload
+before timing 100 requests. The second rotation reversed the server order.
+
+The historical fusion row cap was eight. The matching whole-forecast graph
+arm used `--toto-forecast-graph 2 512 1024` with that cap. Two additional
+whole-forecast arms used a two-row cap, one with replay and one with eager
+execution. A compatible B2 request can fill that cap on its own, so another
+B2 request cannot change the model-call shape. All other launch and workload
+settings are shared.
+
+Each cell pools 200 timed responses. Latency is measured from the scheduled
+offer through HTTP response decoding. NVML peaks are sampled device residency.
+
+| Toto serving mode | Fusion cap | Saturated H1024 req/s · p95 · peak NVML | Mixed burst req/s · p95 · peak NVML |
+|---|---:|---:|---:|
+| Whole fusion, eager | 8 rows | 26.68 · 3.48 s · 2,573 MiB | 13.02 · 6.19 s · 2,577 MiB |
+| Whole fusion, graph | 8 rows | 27.50 · 3.37 s · 2,667 MiB | 18.65 · 3.78 s · 2,667 MiB |
+| Block scheduling, graph | 8 rows | 37.22 · 2.51 s · 2,679 MiB | 17.00 · 4.40 s · 2,679 MiB |
+| Whole forecast, graph | 2 rows | 43.59 · 2.12 s · 2,539 MiB | 19.43 · 3.62 s · 2,539 MiB |
+| Whole forecast, eager | 2 rows | 7.31 · 13.18 s · 2,451 MiB | 12.17 · 6.66 s · 2,451 MiB |
+
+With an eight-row cap, larger fused calls often bypassed the fixed B2 graph.
+The whole-forecast graph ran twice in the saturated replay and 38 times for
+52 eligible requests in the mixed replay. Block replay ran both graph phases
+for all 200 and 52 eligible requests, respectively. The two-row whole-forecast
+graph also replayed every eligible request. It served 17.1% more requests/s on
+saturation and 14.3% more on mixed traffic than graph-backed blocks, with
+140 MiB less peak NVML residency on both replays. At the shared eight-row cap,
+blocks led saturation and whole-forecast replay led the mixed burst.
+
+All 2,000 timed requests and 400 warmups passed independent native parity at
+`atol=rtol=1e-4`. Each server drained before timing and released its owned
+processes afterward. The archive on the shared A100 is
+`~/vtsfm106-toto-matched.2Guiig` and includes the exact source, replay driver,
+per-request evidence and `verified-summary.json`.

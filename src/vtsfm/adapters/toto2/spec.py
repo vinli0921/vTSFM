@@ -18,6 +18,8 @@ DECODE_BLOCK_SIZE = 768
 PATCH_SIZE = 32  # From config.json at MODEL_REVISION; GPU tests check the loaded model.
 COMPILE_SCOPE_ENV = 'VTSFM_TOTO_COMPILE_SCOPE'
 UNIT_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
+BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'
+BLOCK_GRAPH_SHAPE = (2, 512, 1024)
 
 
 def unit_scaling_mode(environment):
@@ -62,6 +64,7 @@ TOTO2 = AdapterSpec(
         max_context=FORECAST_SETTINGS.max_context, max_horizon=FORECAST_SETTINGS.max_horizon,
         quantiles=FORECAST_SETTINGS.quantiles, input_patch_size=PATCH_SIZE,
         output_block_size=DECODE_BLOCK_SIZE, supports_point_forecast=False,
+        supports_block_stepping=True,
         execution_options=(('decode_block_size', str(DECODE_BLOCK_SIZE)),),
     ),
 )

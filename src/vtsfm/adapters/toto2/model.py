@@ -1,4 +1,4 @@
-"""Whole-forecast Toto pooling adapter."""
+"""Toto pooling adapter for whole forecasts and opt-in forecast blocks."""
 
 import os
 
@@ -7,13 +7,14 @@ from vtsfm.adapters.multimodal import ForecastInputBuilder, ForecastMultiModalPr
 from vtsfm.adapters.pooling import ForecastModel
 from vtsfm.compilation import execution_mode
 from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
+from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_configuration
 
 from .graph_config import (
     GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
     parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from .runtime import TotoRuntime
-from .spec import FORECAST_SETTINGS, TOTO2, unit_scaling_mode
+from .spec import BLOCK_GRAPH_ENV, FORECAST_SETTINGS, TOTO2, unit_scaling_mode
 from .admission import forecast_cost
 
 
@@ -27,7 +28,17 @@ class VTSFMTotoForForecasting(ForecastModel):
     admission_cost = staticmethod(forecast_cost)
 
     def __init__(self, *, vllm_config, prefix=''):
+        continuous = os.environ.get(CONTINUOUS_ENV) == '1'
         shape = parse_graph_shape(os.environ.get(GRAPH_SHAPE_ENV))
+        if continuous:
+            if shape is not None:
+                raise ValueError('Toto whole-forecast CUDA graphs cannot be combined with forecast-block scheduling')
+            validate_block_configuration(vllm_config)
+            if block_graph_enabled(BLOCK_GRAPH_ENV) and (
+                    vllm_config.model_config.enable_sleep_mode
+                    or vllm_config.lora_config is not None
+                    or vllm_config.weight_transfer_config is not None):
+                raise ValueError('Toto block CUDA graphs require fixed weights and no sleep mode')
         if shape is not None:
             validate_graph_execution(os.environ.get(PRECISION_ENV), execution_mode())
             model_config = vllm_config.model_config
@@ -47,14 +58,27 @@ class VTSFMTotoForForecasting(ForecastModel):
 
             validate_graph_shape(shape, self.forecast_limits)
             self.runtime.fixed_forecast = TotoForecastGraph(shape)
+        if continuous:
+            from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
+            from .stepping import TotoStepper
+
+            self.stepper = TotoStepper(self.runtime)
+            self.block_executor = BlockExecutor(self.stepper, self.forecast_limits,
+                forecast_cost, self.settings.quantiles, self.forecast_batch_rows)
+            self.pooler = BlockForecastPooler(self.block_executor)
 
     def warm_fixed_forecast(self):
         if self.runtime.fixed_forecast is not None:
             self.runtime.fixed_forecast.warm(self.runtime)
 
     def close_fixed_forecast(self):
-        if self.runtime.fixed_forecast is not None:
-            self.runtime.fixed_forecast.close()
+        try:
+            if self.runtime.fixed_forecast is not None:
+                self.runtime.fixed_forecast.close()
+        finally:
+            stepper = getattr(self, 'stepper', None)
+            if stepper is not None:
+                stepper.close()
 
     def fixed_forecast_snapshot(self):
         owner = self.runtime.fixed_forecast

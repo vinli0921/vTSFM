@@ -60,8 +60,10 @@ support:
 | Moirai 2.0 | 7168 / 1024 | 16 / 64 | FP32 |
 
 All three declare independent singleton groups, nine available quantiles
-(0.1–0.9) and no point-only output. Only TimesFM declares block stepping.
-TimesFM and Toto declare
+(0.1–0.9), no point-only output, and block stepping. TimesFM is the default
+block adapter; [Moirai](continuous-batching.md#experimental-moirai-quantile-rounds)
+and [Toto](continuous-batching.md#experimental-toto-decode-blocks) require their
+experimental serving opt-ins. TimesFM and Toto declare
 no validated ragged batching. Their existing HTTP paths still accept unequal
 histories; the flag gates the new contract until adapter parity tests establish
 safe collation.

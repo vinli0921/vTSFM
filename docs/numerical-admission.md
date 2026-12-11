@@ -80,6 +80,11 @@ work or row limit can also reject a request within the context and horizon limit
 
 ## Wider eager FP32 profile
 
+The wider profile applies to whole-forecast serving in eager FP32 with TF32
+disabled. Forecast-block scheduling, including CUDA Graph replay of blocks,
+uses each adapter's [default ceilings](#default-envelope). Block launches
+can tighten those limits with `--forecast-limits`.
+
 Use this `--forecast-limits` file for TimesFM or Toto on the reference A100.
 
 ```json
@@ -105,9 +110,8 @@ For Moirai:
 
 Use `--adapter timesfm25` with the first file for stock TimesFM whole forecasts
 and `--adapter moirai2` with the Moirai file. The wider TimesFM profile requires
-the default compile scope and packed flip layout. Fixed forecast modes, fused
-eager patch statistics, and forecast-block scheduling use the default admission
-ceiling.
+the default compile scope and packed flip layout. Fixed forecast modes and fused
+eager patch statistics use the default admission ceiling.
 
 TimesFM and Toto admit up to 16 rows per request and Moirai up to eight. All
 three can fuse 16 compatible

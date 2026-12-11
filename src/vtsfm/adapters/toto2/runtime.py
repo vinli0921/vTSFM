@@ -95,21 +95,27 @@ class TotoRuntime:
 
     def _forecast(self, context, observed, horizon):
         """[rows, width] values and mask on the model device -> [rows, 9, horizon]."""
+        inputs = self._forecast_inputs(context, observed)
+        with fast_scaling.fast_unit_scaling(self.fast_unit_scaling, mode=self.unit_scaling_mode):
+            quantiles = self.model.forecast(inputs, horizon=horizon, decode_block_size=DECODE_BLOCK_SIZE)
+        return _forecast_output(quantiles)
+
+    def _forecast_inputs(self, context, observed):
         left = -context.shape[-1] % self.model.config.patch_size
         # Zero unobserved values like upstream's nan_to_num inputs; Toto forces the
         # final context patch to observed, so filler there would leak in otherwise.
         target = F.pad(context.masked_fill(~observed, 0), (left, 0))
         mask = F.pad(observed, (left, 0), value=False)
         # One variate per batch element keeps every row an independent series.
-        inputs = {'target': target.unsqueeze(1), 'target_mask': mask.unsqueeze(1),
-                  'series_ids': torch.zeros((len(target), 1), dtype=torch.long, device=target.device)}
-        with fast_scaling.fast_unit_scaling(self.fast_unit_scaling, mode=self.unit_scaling_mode):
-            quantiles = self.model.forecast(inputs, horizon=horizon, decode_block_size=DECODE_BLOCK_SIZE)
-        # Upstream returns [9 quantiles, rows, variates, horizon].
-        # Public transport is FP32 and owns only the requested horizon, even
-        # when the upstream crop is already contiguous or shares padded storage.
-        output = quantiles[:, :, 0, :].permute(1, 0, 2)
-        return output.to(dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
+        return {'target': target.unsqueeze(1), 'target_mask': mask.unsqueeze(1),
+                'series_ids': torch.zeros((len(target), 1), dtype=torch.long, device=target.device)}
+
+
+def _forecast_output(quantiles):
+    # Upstream returns [9 quantiles, rows, variates, horizon]. The FP32 return
+    # owns only the requested horizon, even if the upstream crop is contiguous.
+    return quantiles[:, :, 0, :].permute(1, 0, 2).to(
+        dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
 
 
 def compile_model(model):

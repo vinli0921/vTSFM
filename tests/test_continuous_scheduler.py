@@ -24,10 +24,10 @@ class _ByteVector:
         return list(self.value)
 
 
-def _request(identity, rows=1, context=32, horizon=1024):
+def _request(identity, rows=1, context=32, horizon=1024, block_size=128):
     metadata = encode_metadata(identity, [f'{identity}-{row}' for row in range(rows)],
                                [context] * rows, horizon, [0.5])
-    return SimpleNamespace(request_id=identity, num_tokens=(horizon + 127) // 128,
+    return SimpleNamespace(request_id=identity, num_tokens=(horizon + block_size - 1) // block_size,
         num_computed_tokens=0, mm_features=[SimpleNamespace(
         modality='timeseries', data={'request_metadata': SimpleNamespace(data=_ByteVector(metadata))})])
 
@@ -341,3 +341,52 @@ def test_whole_forecast_diagnostic_trace_preserves_native_schedule(scheduler_mod
     assert all(event['engine_request_ids'] == ['engine-a-suffix'] for event in events)
     assert all(not event['truncated'] for event in events)
     assert expected.num_scheduled_tokens == {'engine-a-suffix': 8}
+
+
+def test_moirai_reserves_its_recursive_numerical_work(monkeypatch, scheduler_module):
+    from vtsfm.adapters.moirai2.admission import DEFAULT_LIMITS as MOIRAI_LIMITS, forecast_cost as moirai_cost
+
+    monkeypatch.setenv('VTSFM_ADAPTER', 'moirai2')
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    scheduler = scheduler_module.ForecastBlockScheduler(_config())
+    assert scheduler.forecast_limits == MOIRAI_LIMITS
+    assert scheduler.forecast_cost(1, 512, 1024) == moirai_cost(1, 512, 1024)
+    monkeypatch.setenv('VTSFM_PREFILL_GROUP_STEPS','1')
+    with pytest.raises(ValueError, match='only for TimesFM'):
+        scheduler_module.ForecastBlockScheduler(_config())
+
+
+def test_toto_reserves_its_decode_block_capacity(monkeypatch, scheduler_module):
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS as TOTO_LIMITS, forecast_cost as toto_cost
+
+    monkeypatch.setenv('VTSFM_ADAPTER', 'toto2')
+    monkeypatch.delenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', raising=False)
+    monkeypatch.delenv('VTSFM_PREFILL_GROUP_STEPS', raising=False)
+    monkeypatch.delenv('VTSFM_FORECAST_LIMITS', raising=False)
+    with pytest.raises(ValueError, match='VTSFM_EXPERIMENTAL_TOTO_BLOCKS'):
+        scheduler_module.ForecastBlockScheduler(_config())
+
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
+    scheduler = scheduler_module.ForecastBlockScheduler(_config())
+    assert scheduler.forecast_limits == TOTO_LIMITS
+    assert scheduler.forecast_cost(2, 512, 1024) == toto_cost(2, 512, 1024)
+
+    active = _request('active', rows=10, context=512, horizon=1024, block_size=768)
+    wide = _request('wide', rows=7, context=512, horizon=1024, block_size=768)
+    small = _request('small', rows=6, context=512, horizon=1024, block_size=768)
+    scheduler.running = [active]
+    assert scheduler._reserve_prefill_lookahead(wide, 0, 2) == 0
+    assert scheduler._reserve_prefill_lookahead(small, 0, 2) == 0
+    assert scheduler._reserve_prefill_lookahead(active, 1, 1) == 1
+    scheduler.schedule()
+    assert scheduler._reserve_prefill_lookahead(small, 0, 2) == 1
+
+    scheduler.forecast_limits = replace(TOTO_LIMITS, max_execution_work=toto_cost(3, 512, 1024).work_units)
+    scheduler.running = [_request('w1', rows=2, context=512, horizon=1024, block_size=768)]
+    scheduler.schedule()
+    assert scheduler._reserve_prefill_lookahead(
+        _request('w2', rows=2, context=512, horizon=1024, block_size=768), 0, 2) == 0
+
+    monkeypatch.setenv('VTSFM_PREFILL_GROUP_STEPS', '1')
+    with pytest.raises(ValueError, match='only for TimesFM'):
+        scheduler_module.ForecastBlockScheduler(_config())
