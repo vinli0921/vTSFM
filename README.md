@@ -171,11 +171,11 @@ Toto allow 16 series per request and per model call, and Moirai allows eight.
 Use `--forecast-limits FILE` to tighten these limits. The A100 capacity probes
 establish the tested envelopes. [Admission policies and A100 measurements](docs/numerical-admission.md)
 
-Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+TimesFM, Toto, and Moirai can opt into up to 16 scheduled requests with
+eager FP32. For TimesFM, use stock whole-forecast serving for this profile.
 For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
 with four slots and 846 ms with sixteen. See the
 [numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
-The wider TimesFM profile is tracked in [PR #102](https://github.com/vinli0921/vTSFM/pull/102).
 
 TimesFM also supports experimental forecast-block continuous batching:
 

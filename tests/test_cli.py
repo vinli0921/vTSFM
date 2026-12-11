@@ -196,6 +196,58 @@ def test_wider_admission_is_explicit_and_eager_fp32_only(adapter, tmp_path, monk
         build_vllm_command(**options, forecast_precision='fp32', forecast_limits=limits)
 
 
+@pytest.fixture
+def wider_timesfm_profile(tmp_path, monkeypatch):
+    from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV
+    from vtsfm.precision import PRECISION_ENV
+
+    for name in (PRECISION_ENV, COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV):
+        monkeypatch.delenv(name, raising=False)
+    profile = tmp_path / 'limits.json'
+    profile.write_text(json.dumps({'max_scheduled_requests': 16, 'max_forward_bytes': 88_081_408}))
+    return profile
+
+
+def test_wider_timesfm_policy_is_only_for_eager_fp32_whole_forecasts(wider_timesfm_profile):
+    from vtsfm.adapters import get_adapter
+    from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits
+    from vtsfm.cli import build_vllm_command
+
+    options = dict(adapter='timesfm25', max_num_seqs=16, forecast_batch_rows=16,
+                   forecast_limits=wider_timesfm_profile, forecast_precision='fp32', forecast_execution='eager')
+    command, environment = build_vllm_command(**options)
+    assert command[command.index('--max-num-seqs') + 1] == '16'
+    assert json.loads(environment[FORECAST_LIMITS_ENV])['max_scheduled_requests'] == 16
+    spec = get_adapter('timesfm25')
+    assert resolve_adapter_limits(spec, environment) == spec.eager_fp32_admission_ceiling
+    for unsupported in ({'continuous_batching': True}, {'forecast_precision': None},
+                        {'forecast_precision': 'tf32'}, {'forecast_execution': 'compile'}):
+        with pytest.raises(ValueError, match='max_scheduled_requests 16 exceeds validated ceiling 4'):
+            build_vllm_command(**(options | unsupported))
+    wider_timesfm_profile.write_text(json.dumps({'max_scheduled_requests': 17}))
+    with pytest.raises(ValueError, match='max_scheduled_requests 17 exceeds validated ceiling 16'):
+        build_vllm_command(**options)
+
+
+@pytest.mark.parametrize('route_env, options', [
+    ({'VTSFM_TIMESFM_COMPILE_SCOPE': 'positioned-eager'}, {}),
+    ({'VTSFM_TIMESFM_FLIP_LAYOUT': 'split'}, {}),
+    ({'VTSFM_TIMESFM_FLIP_LAYOUT': 'split-linear'}, {}),
+    ({}, {'timesfm_forecast_mode': 'dense-graph', 'timesfm_forecast_shape': (4, 2048, 96),
+          'forecast_precision': 'fp32'}),
+    ({}, {'timesfm_eager_patch_stats': True}),
+])
+def test_wider_timesfm_policy_excludes_experimental_routes(wider_timesfm_profile, monkeypatch, route_env, options):
+    from vtsfm.cli import build_vllm_command
+
+    for name, value in route_env.items():
+        monkeypatch.setenv(name, value)
+    build_vllm_command(adapter='timesfm25', max_num_seqs=4, forecast_execution='eager', **options)
+    with pytest.raises(ValueError, match='max_scheduled_requests 16 exceeds validated ceiling 4'):
+        build_vllm_command(adapter='timesfm25', max_num_seqs=4, forecast_execution='eager',
+                           forecast_limits=wider_timesfm_profile, **options)
+
+
 @pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
 def test_model_limits_dry_run_imports_no_runtime_packages(adapter):
     process = subprocess.run([sys.executable, '-c',
