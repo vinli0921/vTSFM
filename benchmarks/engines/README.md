@@ -61,6 +61,13 @@ every run.
   --triton-python "$triton_python" --rounds 3 --requests 100
 ```
 
+For Moirai, add `vtsfm-moirai-univariate` to an explicit `--engines` list
+to measure the existing eager FP32 univariate attention alongside
+`vtsfm-whole`. Pass `--payload-form base64` with FastAPI or vTSFM engines to
+compare eligible compact FP32 inputs against the default JSON lists. Each
+form needs its own output directory and report. See the
+[Moirai W1 study](../../docs/baselines/2026-12-03-moirai-w1/README.md).
+
 For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
 same GPU first. Add `triton-compiled` to the explicit `--engines` list and
 pass the resulting directory as `--export-directory`. Use the same workload
