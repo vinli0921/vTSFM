@@ -105,8 +105,8 @@ class ForecastLimits:
         """Reject before submission, including requests too big to run alone."""
         if not isinstance(cost, ForecastCost):
             raise ValueError('Request admission requires a ForecastCost')
+        self.validate_request_rows(cost.rows)
         checks = (
-            ('request rows', cost.rows, self.max_request_rows),
             ('context', cost.context, self.max_context),
             ('horizon', cost.horizon, self.max_horizon),
             ('execution rows', cost.rows, self.max_execution_rows),
@@ -115,6 +115,11 @@ class ForecastLimits:
         for name, actual, maximum in checks:
             if actual > maximum:
                 raise ValueError(f'Forecast {name} {actual} exceeds limit {maximum}')
+
+    def validate_request_rows(self, rows: int) -> None:
+        """Reject a request's row count on its own, e.g. before its values are decoded."""
+        if rows > self.max_request_rows:
+            raise ValueError(f'Forecast request rows {rows} exceeds limit {self.max_request_rows}')
 
     def execution_row_cap(self, work_per_row: int) -> int:
         """Rows that fit one compatible call; zero means no row fits."""
@@ -190,6 +195,16 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
             and environment.get(TF32_OVERRIDE_ENV, '0') == '0'
             and environment.get(CONTINUOUS_ENV) != '1'):
         ceiling = spec.eager_fp32_admission_ceiling
+        if ceiling is not None and spec.name == 'timesfm25':
+            from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
+            from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
+            from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV
+
+            # Only the stock packed whole-forecast path was measured at 16 slots.
+            if (FORECAST_MODE_ENV in environment or environment.get(EAGER_PATCH_STATS_ENV) == '1'
+                    or environment.get(COMPILE_SCOPE_ENV, 'core') != 'core'
+                    or environment.get(FLIP_LAYOUT_ENV, 'packed') != 'packed'):
+                ceiling = None
     inactive_ceiling = spec.eager_fp32_admission_ceiling if ceiling is None else None
     return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV),
                           ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling)

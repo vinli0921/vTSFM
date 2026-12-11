@@ -1,5 +1,7 @@
 """One stacked normal+flipped decode matches the original two-call flip invariance."""
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip('torch')
@@ -8,8 +10,14 @@ pytest.importorskip('timesfm')
 from test_timesfm_block_decode import tiny_model  # noqa: E402
 from timesfm.torch.util import revin  # noqa: E402
 from torch.nn import functional as F  # noqa: E402
+from vtsfm.adapters.timesfm25 import runtime as timesfm_runtime  # noqa: E402
+from vtsfm.adapters.timesfm25.graph_config import CHILLER_GRAPH_SHAPE, FUSED_GRAPH_SHAPE  # noqa: E402
+from vtsfm.adapters.timesfm25.graph_serving import ServingFixedForecast  # noqa: E402
 from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime  # noqa: E402
+from vtsfm.adapters.timesfm25.spec import TIMESFM25  # noqa: E402
 from vtsfm.adapters.timesfm25.stepping import TimesFMStepper  # noqa: E402
+from vtsfm.batching import BatchKey, BatchRequest, plan_batches  # noqa: E402
+from vtsfm.execution import PreparedBatch, PreparedRequest  # noqa: E402
 
 
 @pytest.fixture(params=[True, False], ids=['fused-qkv', 'separate-qkv'])
@@ -86,6 +94,103 @@ def test_whole_forecast_decodes_both_flips_in_one_call(runtime, monkeypatch, len
     # (<= 4e-6 at magnitude ~10). The serving parity gate is 1e-4.
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize('lengths,horizon,offset', CASES)
+@pytest.mark.parametrize('source', ['runtime-layout', 'graph-fallback'])
+def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, lengths, horizon, offset, source):
+    values = context(lengths, offset)
+    original = values.clone()
+    with torch.inference_mode():
+        expected = two_call_forecast(runtime.model, values, horizon)
+    if source == 'graph-fallback':
+        runtime.flip_layout = 'packed'
+        runtime.fixed_forecast = SimpleNamespace(try_forecast=lambda *_: None, split_flips=True)
+    else:
+        runtime.flip_layout = 'split'
+    decode, calls = runtime.model.decode, []
+
+    def counted(horizon, inputs, masks):
+        calls.append((inputs.clone(), masks.clone()))
+        return decode(horizon, inputs, masks)
+
+    monkeypatch.setattr(runtime.model, 'decode', counted)
+    actual = runtime.forecast(values, horizon)
+    assert len(calls) == 2
+    assert calls[0][0].shape[0] == calls[1][0].shape[0] == len(lengths)
+    torch.testing.assert_close(calls[0][0], -calls[1][0], rtol=0, atol=0)
+    assert torch.equal(calls[0][1], calls[1][1])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
+
+
+def test_split_linear_limits_projection_splitting_to_active_decode(runtime, monkeypatch):
+    runtime.flip_layout = 'split-linear'
+    original_keys = tuple(runtime.model.state_dict())
+    runtime._split_linear_rows = timesfm_runtime._install_split_linear(runtime.model)
+    assert tuple(runtime.model.state_dict()) == original_keys
+    first_linear = next(module for module in runtime.model.modules() if isinstance(module, torch.nn.Linear))
+    other_model = torch.nn.Sequential(torch.nn.Linear(3, 4))
+    timesfm_runtime._install_split_linear(other_model)
+
+    decode, linear = runtime.model.decode, F.linear
+    calls, projection_calls, other_calls = [], [], []
+
+    def record_linear(inputs, weight, bias):
+        if weight is first_linear.weight:
+            projection_calls.append(inputs.shape[0])
+        if weight is other_model[0].weight:
+            other_calls.append(inputs.shape[0])
+        return linear(inputs, weight, bias)
+
+    def record_decode(horizon, inputs, masks):
+        calls.append(inputs.shape[0])
+        other_model(torch.zeros(10, 3))
+        return decode(horizon, inputs, masks)
+
+    monkeypatch.setattr(F, 'linear', record_linear)
+    monkeypatch.setattr(runtime.model, 'decode', record_decode)
+    # Exercise routing and projection shapes on CPU without simulating CUDA.
+    monkeypatch.setattr(timesfm_runtime, '_supports_split_linear',
+                        lambda _context, observed, _horizon: bool(observed.all()))
+    runtime.forecast(context((64,) * 5), 96)
+    assert calls == [10]
+    assert projection_calls == [5, 5]
+    assert other_calls == [10]
+
+    calls.clear()
+    projection_calls.clear()
+    runtime.forecast(context((63, 64, 64, 64, 64)), 96)
+    assert calls == [5, 5]
+    assert projection_calls == [5, 5]
+    assert not runtime._split_linear_rows.get()
+
+
+@pytest.mark.parametrize('shape,expected_decode_rows', [(CHILLER_GRAPH_SHAPE, [2, 2]), (FUSED_GRAPH_SHAPE, [4])],
+                         ids=['split-flips', 'packed-flips'])
+def test_prepared_batch_fallback_uses_fixed_forecast_flip_layout(runtime, monkeypatch, shape, expected_decode_rows):
+    values, horizon = context((64, 64), -0.5), 33
+    capabilities = TIMESFM25.execution_capabilities
+    key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision, 64, horizon,
+                   (0.1, 0.5, 0.9), execution_options=capabilities.execution_options)
+    metadata = BatchRequest('fallback', key, (1, 1))
+    request = PreparedRequest(metadata, values, (64, 64), torch.isfinite(values), ('a', 'b'), capabilities)
+    plan, = plan_batches([metadata], max_rows=2, max_requests=1)
+    batch = PreparedBatch(plan, (request,))
+    runtime.flip_layout = 'packed'
+    runtime.fixed_forecast = ServingFixedForecast('dense-graph', shape)
+    expected = runtime.forecast(values, horizon)[:, [0, 4, 8]]
+    decode, decode_rows = runtime.model.decode, []
+
+    def counted(horizon, inputs, masks):
+        decode_rows.append(inputs.shape[0])
+        return decode(horizon, inputs, masks)
+
+    monkeypatch.setattr(runtime.model, 'decode', counted)
+    actual = runtime.execute(batch).values
+    assert decode_rows == expected_decode_rows
+    assert runtime.fixed_forecast.fallbacks == 2
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('lengths,horizon,offset', CASES)
