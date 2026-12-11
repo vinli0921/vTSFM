@@ -17,9 +17,18 @@ FORECAST_SETTINGS = ForecastSettings(
 DECODE_BLOCK_SIZE = 768
 PATCH_SIZE = 32  # From config.json at MODEL_REVISION; GPU tests check the loaded model.
 COMPILE_SCOPE_ENV = 'VTSFM_TOTO_COMPILE_SCOPE'
-FAST_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
+UNIT_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
 BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'
 BLOCK_GRAPH_SHAPE = (2, 512, 1024)
+
+
+def unit_scaling_mode(environment):
+    """Resolve the inference shim setting and reject unknown overrides."""
+    mode = environment.get(UNIT_SCALING_ENV, 'stride-aware')
+    supported = ('0', '1', 'native-layout', 'stride-aware')
+    if mode not in supported:
+        raise ValueError(f'{UNIT_SCALING_ENV} must be one of {", ".join(supported)}, got {mode!r}')
+    return mode
 
 
 def compile_scope(environment, execution, precision):

@@ -22,15 +22,18 @@ from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
     compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
 )
-from vtsfm.adapters.toto2.spec import BLOCK_GRAPH_ENV as TOTO_BLOCK_GRAPH_ENV, FAST_SCALING_ENV
-from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
+from vtsfm.adapters.toto2.spec import (
+    BLOCK_GRAPH_ENV as TOTO_BLOCK_GRAPH_ENV, UNIT_SCALING_ENV,
+    compile_scope as toto_compile_scope, unit_scaling_mode as toto_unit_scaling_mode,
+)
 from vtsfm.adapters.timesfm25.graph_config import (
     FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
     resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
 )
 from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.adapters.toto2.graph_config import (
-    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV, parse_graph_shape, validate_graph_execution, validate_graph_shape,
+    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
+    parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
@@ -150,11 +153,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         block_graph_enabled(MOIRAI_BLOCK_GRAPH_ENV, environment)
     else:
         environment.pop(MOIRAI_BLOCK_GRAPH_ENV, None)
-    if selected.name == 'toto2' and continuous_batching:
-        if block_graph_enabled(TOTO_BLOCK_GRAPH_ENV, environment):
-            if environment.setdefault(FAST_SCALING_ENV, 'stride-aware') != 'stride-aware':
-                raise ValueError('Toto block graph replay requires stride-aware unit scaling')
-    else:
+    if selected.name != 'toto2' or not continuous_batching:
         environment.pop(TOTO_BLOCK_GRAPH_ENV, None)
     environment[EXECUTION_ENV] = mode
     if selected.name == 'moirai2':
@@ -180,16 +179,24 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     else:
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
         environment.pop(TIMESFM_FLIP_LAYOUT_ENV, None)
-    if selected.name == 'toto2' and toto_compile_scope(environment, mode, forecast_precision) == 'whole':
-        forecast_precision = 'fp32'
+    if selected.name == 'toto2':
+        scaling_mode = toto_unit_scaling_mode(environment)
+        if toto_graph_shape is not None and scaling_mode != GRAPH_SCALING_MODE:
+            raise ValueError('Toto CUDA graphs require stride-aware scaling')
+        if continuous_batching and block_graph_enabled(TOTO_BLOCK_GRAPH_ENV, environment):
+            if scaling_mode != GRAPH_SCALING_MODE:
+                raise ValueError('Toto block graph replay requires stride-aware unit scaling')
+            environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
+        if toto_compile_scope(environment, mode, forecast_precision) == 'whole':
+            forecast_precision = 'fp32'
+    else:
+        environment.pop(UNIT_SCALING_ENV, None)
     if mode == 'compile':
         # Set before the child imports Torch/Triton, preserving native arithmetic.
         environment['TRITON_DEFAULT_FP_FUSION'] = '0'
     environment.pop(FORECAST_BATCH_ROWS_ENV, None)
     environment.pop(FORECAST_LIMITS_ENV, None)
     environment.pop(CONTINUOUS_ENV, None)
-    if continuous_batching:
-        environment[CONTINUOUS_ENV] = '1'
     # An explicit CLI selection overrides the worker environment.
     environment.pop(PRECISION_ENV, None)
     if forecast_precision is not None:
@@ -212,7 +219,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         command += ['--no-async-scheduling', '--served-model-name', selected.model_id]
     if toto_graph_shape is not None:
         environment[GRAPH_SHAPE_ENV] = ','.join(map(str, toto_graph_shape))
-        environment[FAST_SCALING_ENV] = GRAPH_SCALING_MODE
+        environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
         command += ['--no-async-scheduling']
     if max_num_seqs is not None:
         if type(max_num_seqs) is not int or max_num_seqs < 1:
@@ -228,6 +235,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if type(forecast_batch_rows) is not int or not 2 <= forecast_batch_rows <= MAX_FORECAST_BATCH_ROWS:
             raise ValueError(f'--forecast-batch-rows must be between 2 and {MAX_FORECAST_BATCH_ROWS}')
         environment[FORECAST_BATCH_ROWS_ENV] = str(forecast_batch_rows)
+    if continuous_batching:
+        environment[CONTINUOUS_ENV] = '1'
+        command[command.index('--worker-cls') + 1] = 'vtsfm.block_worker.ForecastBlockWorker'
+        command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastBlockScheduler',
+                    '--enable-chunked-prefill', '--no-async-scheduling']
     if selected.admission_limits is not None:
         if forecast_limits is not None:
             environment[FORECAST_LIMITS_ENV] = Path(forecast_limits).read_text()
@@ -249,10 +261,6 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if selected.admission_limits is None or type(forecast_queue_limit) is not int or forecast_queue_limit < 1:
             raise ValueError('--forecast-queue-limit requires a numerical admission policy and a positive integer')
         command += ['--max-num-queued-reqs', str(forecast_queue_limit)]
-    if continuous_batching:
-        command[command.index('--worker-cls') + 1] = 'vtsfm.block_worker.ForecastBlockWorker'
-        command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastBlockScheduler',
-                    '--enable-chunked-prefill', '--no-async-scheduling']
     if benchmark:
         environment['VLLM_SERVER_DEV_MODE'] = '1'
         command += ['--worker-extension-cls', 'vtsfm.benchmark_memory.MemoryMetrics']
@@ -401,8 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, EAGER_PATCH_STATS_ENV,
-                GRAPH_SHAPE_ENV, FAST_SCALING_ENV,
-                PRECISION_ENV, TF32_OVERRIDE_ENV,
+                GRAPH_SHAPE_ENV, UNIT_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         if args.continuous_batching:

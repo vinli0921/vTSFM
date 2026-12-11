@@ -13,6 +13,7 @@ from typing import Iterable
 
 from vtsfm.compilation import EXECUTION_ENV
 from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
+from vtsfm.stepping import CONTINUOUS_ENV
 
 FORECAST_LIMITS_ENV = 'VTSFM_FORECAST_LIMITS'
 
@@ -186,17 +187,24 @@ def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
 
 def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
     """Resolve the same opt-in policy in the launcher, frontend and worker."""
-    from vtsfm.stepping import CONTINUOUS_ENV
-
     if spec is None or spec.admission_limits is None:
         return None
-    if environment.get(CONTINUOUS_ENV) == '1':
-        return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV))
     ceiling = None
     if (environment.get(PRECISION_ENV) == 'fp32'
             and environment.get(EXECUTION_ENV, 'eager') == 'eager'
-            and environment.get(TF32_OVERRIDE_ENV, '0') == '0'):
+            and environment.get(TF32_OVERRIDE_ENV, '0') == '0'
+            and environment.get(CONTINUOUS_ENV) != '1'):
         ceiling = spec.eager_fp32_admission_ceiling
+        if ceiling is not None and spec.name == 'timesfm25':
+            from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
+            from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
+            from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV
+
+            # Only the stock packed whole-forecast path was measured at 16 slots.
+            if (FORECAST_MODE_ENV in environment or environment.get(EAGER_PATCH_STATS_ENV) == '1'
+                    or environment.get(COMPILE_SCOPE_ENV, 'core') != 'core'
+                    or environment.get(FLIP_LAYOUT_ENV, 'packed') != 'packed'):
+                ceiling = None
     inactive_ceiling = spec.eager_fp32_admission_ceiling if ceiling is None else None
     return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV),
                           ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling)

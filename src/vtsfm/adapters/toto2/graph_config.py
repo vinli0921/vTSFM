@@ -3,7 +3,6 @@
 from dataclasses import fields
 
 from .admission import DEFAULT_LIMITS, forecast_cost
-from .spec import FAST_SCALING_ENV as FAST_SCALING_ENV
 
 GRAPH_SHAPE_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_SHAPE'
 GRAPH_SCALING_MODE = 'stride-aware'
