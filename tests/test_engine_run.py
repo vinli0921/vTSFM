@@ -1,11 +1,151 @@
 """CPU checks for evidence written by the cross-engine benchmark runner."""
 
+import base64
 import json
+import struct
 from types import SimpleNamespace
 
 import pytest
 
 from benchmarks.engines import run
+
+
+def test_compact_trace_keeps_the_logical_cases_and_item_ids():
+    case = {'name': 'case', 'data': {
+        'inputs': [{'item_id': 'original', 'target': [1.25, -0.5]}],
+        'parameters': {'prediction_length': 4, 'quantile_levels': [0.5]},
+    }}
+    point = {'load': 'poisson', 'case_group': 'W3', 'names': ['case'], 'rate': 80}
+    dense, dense_cases = run.trace(point, {'case': case}, 'model', 2, 1, 0)
+    compact, compact_cases = run.trace(point, {'case': case}, 'model', 2, 1, 0,
+                                       payload_form='base64')
+    for fields in ('case', 'item_ids', 'offset_s'):
+        assert [entry[fields] for entry in compact] == [entry[fields] for entry in dense]
+    assert dense_cases == compact_cases
+    assert compact[0]['payload_sha256'] != dense[0]['payload_sha256']
+    compact_data = json.loads(compact[0]['encoded'])['data']
+    from vtsfm.adapters.forecast import parse_request
+    from vtsfm.adapters.moirai2.spec import FORECAST_SETTINGS
+
+    assert 'inputs' not in compact_data
+    inputs, horizon, levels = parse_request(compact_data, FORECAST_SETTINGS)
+    assert inputs[0]['item_id'] == compact[0]['item_ids'][0]
+    assert list(inputs[0]['target']) == [1.25, -0.5]
+    assert horizon == 4 and list(levels) == [0.5]
+
+
+def test_compact_trace_encodes_multi_series_row_major():
+    case = {'name': 'batch2', 'data': {
+        'inputs': [
+            {'item_id': 'series-a', 'target': [1.25, -0.5, 3.0]},
+            {'item_id': 'series-b', 'target': [-2.0, 0.25, 4.5]},
+        ],
+        'parameters': {'prediction_length': 4, 'quantile_levels': [0.1, 0.5, 0.9]},
+    }}
+    point = {'load': 'sequential', 'case_group': 'W2', 'names': ['batch2'], 'rate': None}
+    compact, _ = run.trace(point, {'batch2': case}, 'model', 1, 1, 0, payload_form='base64')
+    compact_data = json.loads(compact[0]['encoded'])['data']
+    assert 'inputs' not in compact_data
+    assert compact_data['inputs_b64']['shape'] == [2, 3]
+    raw = base64.b64decode(compact_data['inputs_b64']['data'])
+    assert struct.unpack('<6f', raw) == (1.25, -0.5, 3.0, -2.0, 0.25, 4.5)
+
+    from vtsfm.adapters.forecast import parse_request
+    from vtsfm.adapters.moirai2.spec import FORECAST_SETTINGS
+
+    inputs, horizon, levels = parse_request(compact_data, FORECAST_SETTINGS)
+    assert [item['item_id'] for item in inputs] == compact[0]['item_ids']
+    assert [list(item['target']) for item in inputs] == [[1.25, -0.5, 3.0], [-2.0, 0.25, 4.5]]
+    assert horizon == 4 and list(levels) == [0.1, 0.5, 0.9]
+
+
+def test_compact_payload_rejects_ragged_series():
+    ragged = {'name': 'ragged', 'data': {
+        'inputs': [
+            {'item_id': 'series-a', 'target': [1.0, 2.0]},
+            {'item_id': 'series-b', 'target': [3.0, 4.0, 5.0]},
+        ],
+        'parameters': {'prediction_length': 4, 'quantile_levels': [0.5]},
+    }}
+    point = {'load': 'sequential', 'case_group': 'W2', 'names': ['ragged'], 'rate': None}
+    with pytest.raises(ValueError, match='Compact base64 payload requires equal-length finite series with item_ids'):
+        run._forecast_body('model', ragged, 'base64')
+    with pytest.raises(ValueError, match='Compact base64 payload requires equal-length finite series with item_ids'):
+        run.trace(point, {'ragged': ragged}, 'model', 1, 1, 0, payload_form='base64')
+    assert 'inputs' in json.loads(run._forecast_body('model', ragged, 'json'))['data']
+
+
+@pytest.mark.parametrize('adapter,engines,form,error', [
+    ('timesfm25', ('vtsfm-moirai-univariate',), 'json', 'requires --adapter moirai2'),
+    ('moirai2', None, 'base64', 'base64 payloads require FastAPI or vTSFM'),
+    ('moirai2', ('ray',), 'base64', 'base64 payloads require FastAPI or vTSFM'),
+    ('moirai2', ('triton',), 'base64', 'base64 payloads require FastAPI or vTSFM'),
+    ('moirai2', ('triton-compiled',), 'base64', 'base64 payloads require FastAPI or vTSFM'),
+])
+def test_experimental_arms_refuse_incompatible_configuration(monkeypatch, capsys, adapter, engines, form, error):
+    argv = ['run', '--adapter', adapter, '--payload-form', form, '--cases', 'unused', '--output', 'unused']
+    if engines is not None:
+        argv.extend(['--engines', *engines])
+    monkeypatch.setattr('sys.argv', argv)
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    assert error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('engine,expected_attention', [
+    ('vtsfm-whole', 'upstream'),
+    ('vtsfm-moirai-univariate', 'univariate'),
+])
+def test_run_http_propagates_moirai_attention_to_env_and_server_json(
+    tmp_path, monkeypatch, engine, expected_attention,
+):
+    from benchmarks import run as benchmarks_run
+
+    # Ambient Moirai attention must not leak into the opposite arm.
+    ambient = 'univariate' if expected_attention == 'upstream' else 'upstream'
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
+    captured = {}
+
+    class FakeOwner:
+        def __init__(self, directory, ray_runtime):
+            self.directory = directory
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def spawn(self, command, env, name):
+            captured['command'] = list(command)
+            captured['env'] = dict(env)
+            return SimpleNamespace(pid=4321)
+
+    monkeypatch.setattr(run, 'EngineProcesses', FakeOwner)
+    monkeypatch.setattr(run, 'ServingMonitor', lambda mon, child: SimpleNamespace(
+        verify=lambda: None, used=lambda: 1024, checks=1, conflicts=[],
+    ))
+    monkeypatch.setattr(run, 'wait_ready', lambda *args, **kwargs: None)
+    monkeypatch.setattr(run, 'ensure_port_free', lambda *args, **kwargs: None)
+    monkeypatch.setattr(benchmarks_run, 'memory', lambda *args, **kwargs: {
+        'cuda_matmul_allow_tf32': False, 'gpu': {'uuid': 'GPU-test'},
+    })
+    monkeypatch.setattr(benchmarks_run, 'ensure_worker_gpu', lambda *args, **kwargs: None)
+
+    args = SimpleNamespace(
+        adapter='moirai2', gpu=0, payload_form='json', diagnostic=False, nsys=None,
+        startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+    )
+    monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
+    directory = tmp_path / f'round-1-{engine}'
+    record = run.run_http(args, engine, directory, monitor, cases={}, workloads={}, model='model',
+                          reference={}, number=1)
+
+    assert record['status'] == 'passed'
+    assert captured['env']['VTSFM_MOIRAI_ATTENTION'] == expected_attention
+    server_json = json.loads((directory / 'server.json').read_text())
+    assert server_json['settings']['attention'] == expected_attention
+    assert server_json['settings']['launch_environment']['VTSFM_MOIRAI_ATTENTION'] == expected_attention
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])
@@ -26,7 +166,7 @@ def test_sequential_interrupt_keeps_finished_samples(tmp_path, monkeypatch, engi
     monkeypatch.setattr(run, "compare_response", lambda *args: None)
     native = SimpleNamespace(predict_array=forecast) if engine == "native" else None
     monitor = SimpleNamespace(verify=lambda: None, used=lambda: 2048, conflicts=[])
-    args = SimpleNamespace(requests=8, seed=0, nsys=None, timeout=1)
+    args = SimpleNamespace(requests=8, seed=0, nsys=None, timeout=1, payload_form='json')
     case = {"name": "case", "data": {"inputs": [{"item_id": "series", "target": [0.0]}]}}
     point = dict(load="sequential", names=["case"], case_group="W1", workload="W1", rate=None)
     directory = tmp_path / "W1"
