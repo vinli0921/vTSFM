@@ -120,6 +120,16 @@ elif sys.argv[1:] == ['--version']:
         self.assertIn(".[serve-chronos,dev,benchmark]", install["args"])
         self.assertNotIn("--torch-backend", install["args"])
 
+    def test_empty_recipes_value_is_rejected_before_setup(self):
+        self.fake_python()
+        self.fake_uv()
+        for arguments in (['--recipes='], ['--recipes', '']):
+            with self.subTest(arguments=arguments):
+                result = self.run_script('setup.sh', *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('--recipes requires a value', result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_new_model_setup_keeps_chronos_environment_separate(self):
         self.fake_python()
         self.fake_uv()

@@ -377,6 +377,7 @@ def main(argv=None):
     from .run import GpuMonitor, OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.adapters import get_adapter
     from vtsfm.cli import build_vllm_command
+    from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
     import requests
 
     monitor = GpuMonitor(args.gpu)
@@ -393,6 +394,8 @@ def main(argv=None):
                              'TF32 disabled, async scheduling disabled'),
                 'warmup_requests_per_scenario': args.warmup_requests,
                 'warmup_timeout_s': args.warmup_timeout,
+                'continuous_prefill_group_steps': (os.environ.get(PREFILL_GROUP_STEPS_ENV, '0')
+                                                   if 'continuous' in modes else None),
                 'parity_reference_mode': modes[0], 'parity_tolerance': {'rtol': 1e-4, 'atol': 1e-4},
                 'diagnostic_prefix_requests': min(args.requests, args.diagnostic_requests),
                 'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
