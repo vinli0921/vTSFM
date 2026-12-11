@@ -12,6 +12,118 @@ import test_routing_engine
 gpu = test_routing_engine.gpu
 
 
+@pytest.fixture
+def toto_model_class(monkeypatch):
+    import importlib
+    import sys
+    from types import ModuleType
+
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS
+
+    init_calls = []
+
+    class BaseForecastModel:
+        def __init__(self, *, vllm_config, prefix=''):
+            init_calls.append((vllm_config, prefix))
+            self.forecast_limits = DEFAULT_LIMITS
+            self.runtime = SimpleNamespace(fixed_forecast=None)
+
+    vllm = ModuleType('vllm')
+    vllm.__path__ = []
+    vllm_multimodal = ModuleType('vllm.multimodal')
+    vllm_multimodal.MULTIMODAL_REGISTRY = SimpleNamespace(
+        register_processor=lambda *args, **kwargs: (lambda cls: cls))
+    multimodal = ModuleType('vtsfm.adapters.multimodal')
+    multimodal.ForecastInputBuilder = object
+    multimodal.ForecastMultiModalProcessor = object
+    multimodal.ForecastProcessingInfo = object
+    pooling = ModuleType('vtsfm.adapters.pooling')
+    pooling.ForecastModel = BaseForecastModel
+    runtime = ModuleType('vtsfm.adapters.toto2.runtime')
+    runtime.TotoRuntime = object
+    graph_serving = ModuleType('vtsfm.adapters.toto2.graph_serving')
+    graph_serving.TotoForecastGraph = lambda shape: SimpleNamespace(shape=shape)
+
+    adapters_pkg = importlib.import_module('vtsfm.adapters')
+    toto_pkg = importlib.import_module('vtsfm.adapters.toto2')
+    stubs = {
+        'vllm': vllm,
+        'vllm.multimodal': vllm_multimodal,
+        'vtsfm.adapters.multimodal': multimodal,
+        'vtsfm.adapters.pooling': pooling,
+        'vtsfm.adapters.toto2.runtime': runtime,
+        'vtsfm.adapters.toto2.graph_serving': graph_serving,
+    }
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    for pkg, attr in ((adapters_pkg, 'multimodal'), (adapters_pkg, 'pooling'),
+                      (toto_pkg, 'runtime'), (toto_pkg, 'graph_serving')):
+        monkeypatch.setattr(pkg, attr, stubs[f'{pkg.__name__}.{attr}'], raising=False)
+
+    model_name = 'vtsfm.adapters.toto2.model'
+    monkeypatch.setitem(sys.modules, model_name, None)
+    sys.modules.pop(model_name)
+    monkeypatch.setattr(toto_pkg, 'model', None, raising=False)
+    module = importlib.import_module(model_name)
+    return module.VTSFMTotoForForecasting, init_calls
+
+
+def _toto_graph_vllm_config():
+    return SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True, enable_sleep_mode=False),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        use_v2_model_runner=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        lora_config=None,
+        weight_transfer_config=None,
+    )
+
+
+def _set_valid_graph_env(monkeypatch):
+    from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
+    from vtsfm.compilation import EXECUTION_ENV
+    from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
+
+    monkeypatch.setenv(GRAPH_SHAPE_ENV, '5,512,96')
+    monkeypatch.setenv(PRECISION_ENV, 'fp32')
+    monkeypatch.setenv(TF32_OVERRIDE_ENV, '0')
+    monkeypatch.setenv(EXECUTION_ENV, 'eager')
+
+
+@pytest.mark.parametrize('override, match', [
+    ('0', 'stride-aware scaling'),
+    ('1', 'stride-aware scaling'),
+    ('native-layout', 'stride-aware scaling'),
+    ('bad', 'VTSFM_TOTO_FAST_UNIT_SCALING'),
+])
+def test_toto_model_init_rejects_incompatible_or_invalid_graph_scaling(
+        toto_model_class, monkeypatch, override, match):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+
+    model_cls, init_calls = toto_model_class
+    _set_valid_graph_env(monkeypatch)
+    monkeypatch.setenv(UNIT_SCALING_ENV, override)
+    with pytest.raises(ValueError, match=match):
+        model_cls(vllm_config=_toto_graph_vllm_config())
+    assert init_calls == []
+
+
+@pytest.mark.parametrize('override', [None, 'stride-aware'])
+def test_toto_model_init_accepts_unset_or_stride_aware_graph_scaling(
+        toto_model_class, monkeypatch, override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+
+    model_cls, init_calls = toto_model_class
+    _set_valid_graph_env(monkeypatch)
+    if override is None:
+        monkeypatch.delenv(UNIT_SCALING_ENV, raising=False)
+    else:
+        monkeypatch.setenv(UNIT_SCALING_ENV, override)
+    model = model_cls(vllm_config=_toto_graph_vllm_config())
+    assert len(init_calls) == 1
+    assert model.runtime.fixed_forecast.shape == (5, 512, 96)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get('VTSFM_RUN_TOTO_GRAPH_HTTP') != '1',
                     reason='Run on an idle A100 with VTSFM_RUN_TOTO_GRAPH_HTTP=1')

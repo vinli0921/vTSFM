@@ -10,10 +10,11 @@ from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_configuration
 
 from .graph_config import (
-    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV, parse_graph_shape, validate_graph_execution, validate_graph_shape,
+    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
+    parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from .runtime import TotoRuntime
-from .spec import BLOCK_GRAPH_ENV, FAST_SCALING_ENV, FORECAST_SETTINGS, TOTO2
+from .spec import BLOCK_GRAPH_ENV, FORECAST_SETTINGS, TOTO2, unit_scaling_mode
 from .admission import forecast_cost
 
 
@@ -41,9 +42,10 @@ class VTSFMTotoForForecasting(ForecastModel):
         if shape is not None:
             validate_graph_execution(os.environ.get(PRECISION_ENV), execution_mode())
             model_config = vllm_config.model_config
+            scaling_mode = unit_scaling_mode(os.environ)
             if (os.environ.get(PRECISION_ENV) != 'fp32'
                     or os.environ.get(TF32_OVERRIDE_ENV) != '0'
-                    or os.environ.get(FAST_SCALING_ENV) != GRAPH_SCALING_MODE):
+                    or scaling_mode != GRAPH_SCALING_MODE):
                 raise ValueError('Toto CUDA graphs require FP32, TF32 disabled and stride-aware scaling')
             if (not model_config.enforce_eager or model_config.enable_sleep_mode
                     or vllm_config.scheduler_config.async_scheduling or vllm_config.use_v2_model_runner

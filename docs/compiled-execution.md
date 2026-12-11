@@ -90,7 +90,7 @@ error before either patch is attempted.
 
 TimesFM can opt into `VTSFM_TIMESFM_COMPILE_SCOPE=wide` or `whole` with `--forecast-execution compile` for whole-forecast serving. Whole compilation substantially improved warm HTTP throughput for repeated MetroPT shapes. Chiller condenser flow still exceeded the strict native tolerance, including with separate flip passes. Eager with `VTSFM_TIMESFM_FLIP_LAYOUT=split` matched native on the five-signal and integration suites. [TimesFM A100 study](baselines/2026-11-25-timesfm-compile/README.md)
 
-Toto can opt into `VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware`. In eager FP32 it keeps the scalar identity shortcut for contiguous inputs and executes the original multiplication on strided inputs or tensor-valued scales. That mode passed the tested stress signals and integration cases. Whole compilation still exceeded tolerance on condenser flow. [Toto A100 follow-up](baselines/2026-11-25-toto-native-layout/README.md)
+Toto defaults to stride-aware scaling. Eager FP32 passed the tested stress signals and integration cases with this setting. Whole compilation still exceeded tolerance on condenser flow with stride-aware scaling. [Toto A100 follow-up](baselines/2026-11-25-toto-native-layout/README.md)
 
 ### Experimental whole-forecast scope for Toto FP32
 
@@ -114,11 +114,14 @@ requests/s, allocator peaks and sampled device residency separately.
 .venv-toto2/bin/python -m benchmarks.toto_compile --arm eager --data-dir data --output results/toto72/1-eager
 .venv-toto2/bin/python -m benchmarks.toto_compile --arm core --data-dir data --output results/toto72/1-core
 .venv-toto2/bin/python -m benchmarks.toto_compile --arm whole --data-dir data --output results/toto72/1-whole
-VTSFM_TOTO_COMPILE_SCOPE=whole ./scripts/test-models.sh --adapter toto2 --profile integration --forecast-execution compile --forecast-precision fp32
-VTSFM_TOTO_COMPILE_SCOPE=whole ./scripts/test-models.sh --adapter toto2 --profile accuracy --forecast-execution compile --forecast-precision fp32
+VTSFM_TOTO_FAST_UNIT_SCALING=1 VTSFM_TOTO_COMPILE_SCOPE=whole \
+  ./scripts/test-models.sh --adapter toto2 --profile integration --forecast-execution compile --forecast-precision fp32
+VTSFM_TOTO_FAST_UNIT_SCALING=1 VTSFM_TOTO_COMPILE_SCOPE=whole \
+  ./scripts/test-models.sh --adapter toto2 --profile accuracy --forecast-execution compile --forecast-precision fp32
 ```
 
-Each serving arm keeps the default fast unit-scaling shims active. Their
+The `benchmarks.toto_compile` commands above default to the legacy
+`--toto-unit-scaling 1` setting to reproduce the original comparison. The shims'
 source pin and both the neural-core and full-forecast compile targets are
 checked through the loopback benchmark RPC before timing. First-use costs
 include fresh per-arm Inductor and Triton disk caches. Optional `--shapes`

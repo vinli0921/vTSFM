@@ -144,6 +144,10 @@ lists using the server's own FP32 cast.
 TimesFM keeps histories and forecast tensors on the model device and uses the
 pinned upstream decoder. It preserves the reference normalization, continuous
 quantile head, flip invariance, positivity, and crossing correction.
+Toto uses 768-point block decoding and defaults to stride-aware unit scaling.
+Set `VTSFM_TOTO_FAST_UNIT_SCALING=0` for upstream scaling or `=1` for the legacy
+inference shim. See [Toto inference unit scaling](docs/precision.md#toto-inference-unit-scaling).
+
 Moirai calls the pinned upstream `Moirai2Forecast.forward`, including its
 recursive quantile forecast. Padding masks mark the start of each history
 when a request contains series of different lengths.
@@ -171,11 +175,11 @@ Toto allow 16 series per request and per model call, and Moirai allows eight.
 Use `--forecast-limits FILE` to tighten these limits. The A100 capacity probes
 establish the tested envelopes. [Admission policies and A100 measurements](docs/numerical-admission.md)
 
-Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+TimesFM, Toto, and Moirai can opt into up to 16 scheduled requests with
+eager FP32. For TimesFM, use stock whole-forecast serving for this profile.
 For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
 with four slots and 846 ms with sixteen. See the
 [numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
-The wider TimesFM profile is tracked in [PR #102](https://github.com/vinli0921/vTSFM/pull/102).
 
 TimesFM also supports experimental forecast-block continuous batching:
 
@@ -319,7 +323,7 @@ FP32 remains the default. Toto and Moirai support opt-in native BF16, and
 all three numerical adapters expose a TF32 option. In the five-signal A100
 parity run at `b3b74b0`, Moirai passed in all tested modes. Toto BF16 passed
 all five signals with `VTSFM_TOTO_FAST_UNIT_SCALING=0` and failed all five with
-fast scaling enabled. TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
+legacy fast scaling (`=1`). TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
 
 | Adapter | vLLM | Torch | Torch CUDA runtime | Transformers |
 | --- | --- | --- | --- | --- |

@@ -196,6 +196,58 @@ def test_wider_admission_is_explicit_and_eager_fp32_only(adapter, tmp_path, monk
         build_vllm_command(**options, forecast_precision='fp32', forecast_limits=limits)
 
 
+@pytest.fixture
+def wider_timesfm_profile(tmp_path, monkeypatch):
+    from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV
+    from vtsfm.precision import PRECISION_ENV
+
+    for name in (PRECISION_ENV, COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV):
+        monkeypatch.delenv(name, raising=False)
+    profile = tmp_path / 'limits.json'
+    profile.write_text(json.dumps({'max_scheduled_requests': 16, 'max_forward_bytes': 88_081_408}))
+    return profile
+
+
+def test_wider_timesfm_policy_is_only_for_eager_fp32_whole_forecasts(wider_timesfm_profile):
+    from vtsfm.adapters import get_adapter
+    from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits
+    from vtsfm.cli import build_vllm_command
+
+    options = dict(adapter='timesfm25', max_num_seqs=16, forecast_batch_rows=16,
+                   forecast_limits=wider_timesfm_profile, forecast_precision='fp32', forecast_execution='eager')
+    command, environment = build_vllm_command(**options)
+    assert command[command.index('--max-num-seqs') + 1] == '16'
+    assert json.loads(environment[FORECAST_LIMITS_ENV])['max_scheduled_requests'] == 16
+    spec = get_adapter('timesfm25')
+    assert resolve_adapter_limits(spec, environment) == spec.eager_fp32_admission_ceiling
+    for unsupported in ({'continuous_batching': True}, {'forecast_precision': None},
+                        {'forecast_precision': 'tf32'}, {'forecast_execution': 'compile'}):
+        with pytest.raises(ValueError, match='max_scheduled_requests 16 exceeds validated ceiling 4'):
+            build_vllm_command(**(options | unsupported))
+    wider_timesfm_profile.write_text(json.dumps({'max_scheduled_requests': 17}))
+    with pytest.raises(ValueError, match='max_scheduled_requests 17 exceeds validated ceiling 16'):
+        build_vllm_command(**options)
+
+
+@pytest.mark.parametrize('route_env, options', [
+    ({'VTSFM_TIMESFM_COMPILE_SCOPE': 'positioned-eager'}, {}),
+    ({'VTSFM_TIMESFM_FLIP_LAYOUT': 'split'}, {}),
+    ({'VTSFM_TIMESFM_FLIP_LAYOUT': 'split-linear'}, {}),
+    ({}, {'timesfm_forecast_mode': 'dense-graph', 'timesfm_forecast_shape': (4, 2048, 96),
+          'forecast_precision': 'fp32'}),
+    ({}, {'timesfm_eager_patch_stats': True}),
+])
+def test_wider_timesfm_policy_excludes_experimental_routes(wider_timesfm_profile, monkeypatch, route_env, options):
+    from vtsfm.cli import build_vllm_command
+
+    for name, value in route_env.items():
+        monkeypatch.setenv(name, value)
+    build_vllm_command(adapter='timesfm25', max_num_seqs=4, forecast_execution='eager', **options)
+    with pytest.raises(ValueError, match='max_scheduled_requests 16 exceeds validated ceiling 4'):
+        build_vllm_command(adapter='timesfm25', max_num_seqs=4, forecast_execution='eager',
+                           forecast_limits=wider_timesfm_profile, **options)
+
+
 @pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
 def test_model_limits_dry_run_imports_no_runtime_packages(adapter):
     process = subprocess.run([sys.executable, '-c',
@@ -532,18 +584,23 @@ def test_native_cli_rejects_forecast_mode_instead_of_ignoring_it():
 
 
 def test_toto_block_graph_selects_capture_safe_unit_scaling(monkeypatch):
+    from vtsfm.adapters.toto2.spec import BLOCK_GRAPH_ENV, UNIT_SCALING_ENV
     from vtsfm.cli import build_vllm_command
 
     monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCKS', '1')
-    monkeypatch.setenv('VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH', '1')
-    monkeypatch.delenv('VTSFM_TOTO_FAST_UNIT_SCALING', raising=False)
+    monkeypatch.setenv(BLOCK_GRAPH_ENV, '1')
+    monkeypatch.delenv(UNIT_SCALING_ENV, raising=False)
     _, environment = build_vllm_command(adapter='toto2', continuous_batching=True)
-    assert environment['VTSFM_TOTO_FAST_UNIT_SCALING'] == 'stride-aware'
-    assert environment['VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'] == '1'
+    assert environment[UNIT_SCALING_ENV] == 'stride-aware'
+    assert environment[BLOCK_GRAPH_ENV] == '1'
     _, whole = build_vllm_command(adapter='toto2')
-    assert 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH' not in whole
-    monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
-    with pytest.raises(ValueError, match='stride-aware'):
+    assert BLOCK_GRAPH_ENV not in whole
+    for override in ('0', '1', 'native-layout'):
+        monkeypatch.setenv(UNIT_SCALING_ENV, override)
+        with pytest.raises(ValueError, match='requires stride-aware unit scaling'):
+            build_vllm_command(adapter='toto2', continuous_batching=True)
+    monkeypatch.setenv(UNIT_SCALING_ENV, 'stride_aware')
+    with pytest.raises(ValueError, match=f'{UNIT_SCALING_ENV} must be one of'):
         build_vllm_command(adapter='toto2', continuous_batching=True)
 
 
@@ -672,15 +729,17 @@ def test_timesfm_chiller_graph_requires_the_fixed_request_row_count(tmp_path):
 
 def test_toto_graph_is_opt_in_and_configures_the_existing_worker(monkeypatch):
     from vtsfm.cli import build_vllm_command
-    from vtsfm.adapters.toto2.graph_config import FAST_SCALING_ENV, GRAPH_SHAPE_ENV
+    from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
 
     monkeypatch.delenv(GRAPH_SHAPE_ENV, raising=False)
+    monkeypatch.delenv(UNIT_SCALING_ENV, raising=False)
     _, eager = build_vllm_command(adapter='toto2')
     assert GRAPH_SHAPE_ENV not in eager
 
     command, graph = build_vllm_command(adapter='toto2', toto_forecast_graph=(5, 512, 96))
     assert graph[GRAPH_SHAPE_ENV] == '5,512,96'
-    assert graph[FAST_SCALING_ENV] == 'stride-aware'
+    assert graph[UNIT_SCALING_ENV] == 'stride-aware'
     assert graph['VTSFM_PRECISION'] == 'fp32' and graph['NVIDIA_TF32_OVERRIDE'] == '0'
     assert graph['VTSFM_FORECAST_EXECUTION'] == 'eager'
     assert '--enforce-eager' in command and '--no-async-scheduling' in command
@@ -693,6 +752,49 @@ def test_toto_graph_is_opt_in_and_configures_the_existing_worker(monkeypatch):
     assert GRAPH_SHAPE_ENV not in timesfm
     with pytest.raises(ValueError, match='cannot be combined with --continuous-batching'):
         build_vllm_command(adapter='toto2', continuous_batching=True)
+
+
+@pytest.mark.parametrize('shape', [None, (5, 512, 96)], ids=['eager', 'graph'])
+def test_toto_cli_rejects_invalid_unit_scaling(monkeypatch, shape):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(UNIT_SCALING_ENV, 'stride_aware')
+    with pytest.raises(ValueError, match=UNIT_SCALING_ENV):
+        build_vllm_command(adapter='toto2', toto_forecast_graph=shape)
+
+
+@pytest.mark.parametrize('override', [None, 'stride-aware'])
+def test_toto_graph_accepts_unset_or_stride_aware_scaling(monkeypatch, override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    if override is None:
+        monkeypatch.delenv(UNIT_SCALING_ENV, raising=False)
+    else:
+        monkeypatch.setenv(UNIT_SCALING_ENV, override)
+    _, environment = build_vllm_command(adapter='toto2', toto_forecast_graph=(5, 512, 96))
+    assert environment[UNIT_SCALING_ENV] == 'stride-aware'
+
+
+@pytest.mark.parametrize('override', ['0', '1', 'native-layout'])
+def test_toto_graph_rejects_incompatible_unit_scaling(monkeypatch, override):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(UNIT_SCALING_ENV, override)
+    with pytest.raises(ValueError, match='stride-aware scaling'):
+        build_vllm_command(adapter='toto2', toto_forecast_graph=(5, 512, 96))
+
+
+@pytest.mark.parametrize('adapter', ['chronos2', 'timesfm25', 'moirai2'])
+def test_non_toto_adapters_drop_toto_unit_scaling_env(monkeypatch, adapter):
+    from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(UNIT_SCALING_ENV, '0')
+    _, environment = build_vllm_command(adapter=adapter)
+    assert UNIT_SCALING_ENV not in environment
 
 
 @pytest.mark.parametrize('settings, reason', [
