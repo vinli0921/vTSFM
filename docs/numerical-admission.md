@@ -103,9 +103,14 @@ For Moirai:
   --max-num-seqs 16 --forecast-batch-rows 16
 ```
 
-Use `--adapter timesfm25` with the first file for TimesFM whole forecasts
-and `--adapter moirai2` with the Moirai file. TimesFM and Toto admit up to 16
-rows per request and Moirai up to eight. All three can fuse 16 compatible
+Use `--adapter timesfm25` with the first file for stock TimesFM whole forecasts
+and `--adapter moirai2` with the Moirai file. The wider TimesFM profile requires
+the default compile scope and packed flip layout. Fixed forecast modes, fused
+eager patch statistics, and forecast-block scheduling use the default admission
+ceiling.
+
+TimesFM and Toto admit up to 16 rows per request and Moirai up to eight. All
+three can fuse 16 compatible
 rows in one call. The same Moirai profile bounds upstream and univariate
 attention. The tests below describe the measured A100 envelope.
 

@@ -2,8 +2,8 @@
 
 import pytest
 
-from benchmarks.model_evaluation import score_forecasts, seasonal_naive_forecasts
-from model_integration_support import QUANTILES, compare_response
+from benchmarks.model_evaluation import score_forecasts, score_mean_history, seasonal_naive_forecasts
+from model_integration_support import QUANTILES, compare_response, payload_form, wire_data
 from model_serving_support import record_check, save_json
 
 
@@ -21,9 +21,10 @@ def test_observed_forecast_quality_preserves_native(served_model):
     scores, failures = [], []
     for index, entry in enumerate(run['cases']):
         case = entry['case']
-        check = {'case': case['name'], 'status': 'failed'}
+        data, form = wire_data(case['data'], payload_form())
+        check = {'case': case['name'], 'payload_form': form, 'status': 'failed'}
         try:
-            payload = {'model': run['spec'].model_id, 'task': 'plugin', 'data': case['data']}
+            payload = {'model': run['spec'].model_id, 'task': 'plugin', 'data': data}
             save_json(run['output'] / f'{index}-request.json', payload)
             response = run['session'].post(run['url'] + '/pooling', json=payload,
                                            timeout=run['parity_timeout_s'])
@@ -39,11 +40,13 @@ def test_observed_forecast_quality_preserves_native(served_model):
             native = score_forecasts(case, entry['expected'])
             served = score_forecasts(case, values)
             naive = score_forecasts(case, seasonal_naive_forecasts(case))
+            history_mean = score_mean_history(case)
             assert served['counts']['observed_targets'] > 0, 'No observed labels were scored'
             delta = {name: (served[name] - native[name] if native[name] is not None else None)
                      for name in ('MAE', 'MASE', 'SQL')}
             result = {'case': case['name'], 'parity': 'failed' if parity_error else 'passed',
                       'native': native, 'vtsfm': served, 'seasonal_naive': naive,
+                      'mean_history': history_mean,
                       'served_minus_native': delta}
             if parity_error:
                 result['parity_error'] = str(parity_error)

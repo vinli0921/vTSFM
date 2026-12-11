@@ -14,6 +14,37 @@ FORECAST_SETTINGS = ForecastSettings(
     quantiles=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
     default_horizon=96, default_quantiles=(0.1, 0.5, 0.9),
 )
+COMPILE_SCOPE_ENV = 'VTSFM_TIMESFM_COMPILE_SCOPE'
+COMPILE_SCOPES = ('core', 'wide', 'whole', 'positioned-eager', 'positioned')
+FLIP_LAYOUT_ENV = 'VTSFM_TIMESFM_FLIP_LAYOUT'
+
+
+def compile_scope(environment, execution, precision, *, continuous=False):
+    """Select the default guarded core or an experimental wider FP32 scope."""
+    scope = environment.get(COMPILE_SCOPE_ENV, 'core')
+    if scope not in COMPILE_SCOPES:
+        raise ValueError(f'{COMPILE_SCOPE_ENV} must be one of {COMPILE_SCOPES}, got {scope!r}')
+    required_mode = 'eager' if scope == 'positioned-eager' else 'compile'
+    if scope != 'core' and (execution != required_mode or precision not in (None, 'fp32') or continuous):
+        raise ValueError(f'TimesFM {scope} requires whole-forecast serving with '
+                         f'--forecast-execution {required_mode} and FP32')
+    return scope
+
+
+def flip_layout(environment, precision, *, execution, independent_whole_forecast):
+    """Select TimesFM's flip geometry without loading the numerical runtime."""
+    layout = environment.get(FLIP_LAYOUT_ENV, 'packed')
+    layouts = ('packed', 'split', 'split-linear')
+    if layout not in layouts:
+        raise ValueError(f'{FLIP_LAYOUT_ENV} must be one of {layouts}, got {layout!r}')
+    independent_fp32 = precision in (None, 'fp32') and independent_whole_forecast
+    if layout == 'split' and not independent_fp32:
+        raise ValueError('TimesFM split flips require independent whole-forecast serving in FP32')
+    if layout == 'split-linear' and (not independent_fp32 or execution != 'eager'):
+        raise ValueError('TimesFM split-linear flips require independent eager whole-forecast serving in FP32')
+    return layout
+
+
 TIMESFM25 = AdapterSpec(
     name='timesfm25', model_id=MODEL_ID, model_revision=MODEL_REVISION,
     architectures=('VTSFMTimesFMForForecasting',),
