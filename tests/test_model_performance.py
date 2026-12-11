@@ -8,7 +8,7 @@ import os
 import pytest
 
 from benchmarks.model_performance import measure_requests
-from model_integration_support import compare_response, payload_form, wire_data
+from model_integration_support import compare_or_record, payload_form, wire_data
 from model_serving_support import record_check, save_json
 
 
@@ -58,7 +58,7 @@ def test_matched_http_performance(model_run):
                             raise
                         finally:
                             pool.shutdown(wait=True, cancel_futures=True)
-                        parity = [compare_response(body, case, entry['expected']) for body in bodies]
+                        parity = [compare_or_record(body, case, entry['expected']) for body in bodies]
                         assert len({body['request_id'] for body in bodies}) == clients
                         # Payload fields go into the first points/ write, so even an
                         # interrupted point records which payload it timed.

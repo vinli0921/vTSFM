@@ -43,6 +43,13 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
 
 
+def toto_scaling_matches(scope, mode):
+    """'0' keeps upstream wrappers (no shims); every other mode installs both pinned shims."""
+    upstream = mode == '0'
+    return (scope['unit_scaling_mode'] == mode and scope['fast_unit_scaling'] == (not upstream)
+            and len(scope['installed_shims']) == (0 if upstream else 2))
+
+
 def serve(args, monitor, owner, native, common, record, cache):
     import requests
     sys.path.insert(0, str(ROOT / 'tests'))
@@ -79,10 +86,7 @@ def serve(args, monitor, owner, native, common, record, cache):
                 raise AssertionError(f'Unexpected TimesFM scope: {scope}')
             if args.adapter == 'timesfm25' and scope['flip_layout'] != args.timesfm_flip_layout:
                 raise AssertionError(f'Unexpected TimesFM flip layout: {scope}')
-            if args.adapter == 'toto2' and (
-                scope['unit_scaling_mode'] != args.toto_unit_scaling
-                or not scope['fast_unit_scaling'] or len(scope['installed_shims']) != 2
-            ):
+            if args.adapter == 'toto2' and not toto_scaling_matches(scope, args.toto_unit_scaling):
                 raise AssertionError(f'Unexpected Toto scaling path: {scope}')
             if Path(scope['runtime_file']).resolve() != ROOT / f'src/vtsfm/adapters/{args.adapter}/runtime.py':
                 raise AssertionError(f'Worker imported a different checkout: {scope}')
@@ -138,7 +142,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adapter', choices=SCOPE_ENVS, default='toto2')
     parser.add_argument('--arm', required=True, choices=['eager', 'core', 'wide', 'whole', 'positioned-eager', 'positioned'])
-    parser.add_argument('--toto-unit-scaling', choices=['1', 'native-layout', 'stride-aware'], default='1')
+    parser.add_argument('--toto-unit-scaling', choices=['0', '1', 'native-layout', 'stride-aware'], default='1',
+                        help="'0' keeps the upstream autograd unit-scaling wrappers (no fast shims)")
     parser.add_argument('--timesfm-flip-layout', choices=['packed', 'split'], default='packed')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--data-dir', type=Path, required=True)
