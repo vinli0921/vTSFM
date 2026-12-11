@@ -222,6 +222,15 @@ def test_limits_are_visible_in_a_cpu_safe_dry_run():
     assert limits['max_scheduled_requests'] == 4 and limits['max_context'] == 8192
 
 
+def test_continuous_dry_run_records_prefill_grouping(monkeypatch):
+    monkeypatch.setenv('VTSFM_PREFILL_GROUP_STEPS', '1')
+    command = [sys.executable, '-m', 'vtsfm.cli', 'serve', '--adapter', 'timesfm25', '--dry-run']
+    whole = subprocess.run(command, check=True, capture_output=True, text=True)
+    blocks = subprocess.run(command + ['--continuous-batching'], check=True, capture_output=True, text=True)
+    assert 'VTSFM_PREFILL_GROUP_STEPS' not in json.loads(whole.stdout)['environment']
+    assert json.loads(blocks.stdout)['environment']['VTSFM_PREFILL_GROUP_STEPS'] == '1'
+
+
 def test_continuous_mode_selects_its_pinned_bridge_and_bounded_queue(monkeypatch):
     from vtsfm.cli import build_vllm_command
 
@@ -536,6 +545,129 @@ def test_toto_block_graph_selects_capture_safe_unit_scaling(monkeypatch):
     monkeypatch.setenv('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
     with pytest.raises(ValueError, match='stride-aware'):
         build_vllm_command(adapter='toto2', continuous_batching=True)
+
+
+def test_timesfm_eager_patch_stats_is_opt_in_and_cpu_safe(monkeypatch):
+    from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(EAGER_PATCH_STATS_ENV, '1')
+    common = dict(adapter='timesfm25', max_num_seqs=4, forecast_batch_rows=16)
+    _, default_env = build_vllm_command(**common)
+    assert EAGER_PATCH_STATS_ENV not in default_env
+    command, env = build_vllm_command(**common, timesfm_eager_patch_stats=True)
+    assert env[EAGER_PATCH_STATS_ENV] == '1'
+    assert env['VTSFM_PRECISION'] == 'fp32' and env['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert command[command.index('--max-num-seqs') + 1] == '4'
+    assert env['VTSFM_FORECAST_BATCH_ROWS'] == '16'
+
+
+@pytest.mark.parametrize('options', [
+    {'adapter': 'toto2'}, {'forecast_execution': 'compile'},
+    {'forecast_precision': 'tf32'}, {'continuous_batching': True},
+    {'timesfm_forecast_mode': 'dense-graph'},
+])
+def test_timesfm_eager_patch_stats_reject_incompatible_options(options):
+    from vtsfm.cli import build_vllm_command
+
+    with pytest.raises(ValueError, match='patch.stat'):
+        build_vllm_command(**({'adapter': 'timesfm25', 'timesfm_eager_patch_stats': True} | options))
+
+
+@pytest.mark.parametrize('name,value', [
+    ('VTSFM_TIMESFM_COMPILE_SCOPE', 'positioned-eager'),
+    ('VTSFM_TIMESFM_FLIP_LAYOUT', 'split'),
+])
+def test_timesfm_eager_patch_stats_rejects_other_timesfm_routes(monkeypatch, name, value):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(name, value)
+    build_vllm_command(adapter='timesfm25')
+    with pytest.raises(ValueError, match='standard whole-forecast eager FP32 with packed flips'):
+        build_vllm_command(adapter='timesfm25', timesfm_eager_patch_stats=True)
+
+
+def test_timesfm_chiller_graph_selects_the_new_fixed_dense_geometry(monkeypatch):
+    from vtsfm.cli import build_vllm_command
+    from vtsfm.adapters.timesfm25.graph_config import FORECAST_SHAPE_ENV
+
+    monkeypatch.setenv(FORECAST_SHAPE_ENV, 'inherited')
+    for mode in ('dense-eager', 'dense-graph'):
+        command, environment = build_vllm_command(
+            adapter='timesfm25', timesfm_forecast_mode=mode, timesfm_forecast_shape=(5, 512, 96))
+        assert environment[FORECAST_SHAPE_ENV] == '5,512,96'
+        assert command[command.index('--max-num-seqs') + 1] == '1'
+        assert '--no-async-scheduling' in command
+
+    _, legacy = build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='paged-graph')
+    assert legacy[FORECAST_SHAPE_ENV] == '2,512,1024'
+    _, normal = build_vllm_command(adapter='timesfm25')
+    assert FORECAST_SHAPE_ENV not in normal
+
+
+@pytest.mark.parametrize('mode,shape,reason', [
+    (None, (5, 512, 96), 'requires --timesfm-forecast-mode'),
+    ('paged-graph', (5, 512, 96), 'requires dense mode'),
+    ('paged-graph', (4, 2048, 96), 'requires dense mode'),
+    ('dense-graph', (5, 512, 97), 'Supported TimesFM forecast shapes'),
+])
+def test_timesfm_chiller_graph_rejects_other_modes_or_geometry(mode, shape, reason):
+    from vtsfm.cli import build_vllm_command
+
+    with pytest.raises(ValueError, match=reason):
+        build_vllm_command(adapter='timesfm25', timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
+
+
+@pytest.mark.parametrize('mode', ['dense-graph', 'dense-eager'])
+def test_timesfm_w3_graph_preserves_four_slot_whole_forecast_batching(mode):
+    from vtsfm.cli import build_vllm_command
+
+    options = dict(adapter='timesfm25', timesfm_forecast_mode=mode,
+                   timesfm_forecast_shape=(4, 2048, 96), forecast_batch_rows=16)
+    command, environment = build_vllm_command(max_num_seqs=4, **options)
+    assert environment['VTSFM_TIMESFM_FORECAST_SHAPE'] == '4,2048,96'
+    assert environment['VTSFM_FORECAST_BATCH_ROWS'] == '16'
+    assert command[command.index('--max-num-seqs') + 1] == '4'
+    assert '--no-async-scheduling' in command
+    with pytest.raises(ValueError, match='at most four'):
+        build_vllm_command(max_num_seqs=5, **options)
+
+
+def test_timesfm_w3_graph_accepts_univariate_requests_with_four_execution_rows(tmp_path):
+    from vtsfm.cli import build_vllm_command
+
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 1, 'max_execution_rows': 4}))
+    _, environment = build_vllm_command(
+        adapter='timesfm25', timesfm_forecast_mode='dense-graph', timesfm_forecast_shape=(4, 2048, 96),
+        max_num_seqs=4, forecast_batch_rows=16, forecast_limits=str(limits))
+    assert json.loads(environment['VTSFM_FORECAST_LIMITS'])['max_request_rows'] == 1
+
+
+@pytest.mark.parametrize('overrides,reason', [
+    ({'max_context': 1024}, 'context 2048 exceeds limit 1024'),
+    ({'max_execution_rows': 3}, 'execution capacity for 4 rows'),
+    ({'max_execution_work': 24576}, 'execution capacity for 4 rows'),
+])
+def test_timesfm_w3_graph_requires_capacity_for_the_full_capture(tmp_path, overrides, reason):
+    from vtsfm.cli import build_vllm_command
+
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 1, **overrides}))
+    with pytest.raises(ValueError, match=reason):
+        build_vllm_command(
+            adapter='timesfm25', timesfm_forecast_mode='dense-graph', timesfm_forecast_shape=(4, 2048, 96),
+            max_num_seqs=4, forecast_batch_rows=16, forecast_limits=str(limits))
+
+
+def test_timesfm_chiller_graph_requires_the_fixed_request_row_count(tmp_path):
+    from vtsfm.cli import build_vllm_command
+
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 4}))
+    with pytest.raises(ValueError, match='request rows 5 exceeds limit 4'):
+        build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-graph',
+                           timesfm_forecast_shape=(5, 512, 96), forecast_limits=str(limits))
 
 
 def test_toto_graph_is_opt_in_and_configures_the_existing_worker(monkeypatch):
