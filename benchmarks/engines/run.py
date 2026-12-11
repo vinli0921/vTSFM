@@ -24,6 +24,7 @@ from benchmarks.common import percentile
 from benchmarks.continuous import ROOT, replay
 from benchmarks.run import GpuMonitor, OwnedProcesses, Sampler, ensure_port_free, wait_ready
 from vtsfm.adapters import get_adapter
+from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
 from benchmarks.engines import triton
 from benchmarks.engines.workloads import ADAPTERS
 
@@ -483,6 +484,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             env[trace_var] = str(directory / 'execution-trace.jsonl')
         settings.update(max_active_slots=4, forecast_batch_rows=cap, forecast_queue_limit=128,
                         continuous_batching=continuous, launch_environment={k: env.get(k) for k in launch_keys},
+                        prefill_group_steps=env.get(PREFILL_GROUP_STEPS_ENV, '0') if continuous else None,
                         vllm='0.33.0', vllm_runner='V1', batch_wait_ms=0, diagnostic_trace=args.diagnostic)
     elif engine == 'fastapi':
         command = [sys.executable, '-m', 'uvicorn', 'benchmarks.engines.run:fastapi_app', '--factory', '--host', '127.0.0.1',
