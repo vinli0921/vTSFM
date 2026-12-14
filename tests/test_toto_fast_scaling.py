@@ -1,8 +1,9 @@
-"""Toto's inference-only unit-scaling shims (#74) on a tiny random CPU model.
+"""Check Toto's inference-only unit scaling on a small random model.
 
-Run in an environment with toto2 installed (skipped otherwise). These check
-equality with the upstream autograd wrappers on CPU, not CUDA parity.
+Compare the wrappers on CPU. Use the Toto GPU environment for TorchScript reload.
 """
+
+import os
 
 import pytest
 
@@ -121,6 +122,35 @@ def toto(monkeypatch):
     runtime.model.eval()
     yield runtime
     fast_scaling.uninstall()
+
+
+def test_export_wrapper_matches_toto_forecast(toto):
+    import torch
+    from benchmarks.engines.exports import CONTEXT, HORIZON, tensor_forecaster
+
+    context = torch.sin(torch.arange(CONTEXT, dtype=torch.float32) / 7).unsqueeze(0)
+    with torch.inference_mode():
+        expected = toto.forecast(context, HORIZON)
+        exported = tensor_forecaster('toto2', toto.model)
+        torch.testing.assert_close(exported(context), expected, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.environ.get('VTSFM_TEST_ADAPTER') != 'toto2',
+                    reason='Run in the Toto GPU environment')
+def test_cuda_export_preserves_cpu_shape_constants(toto, tmp_path):
+    import torch
+    from benchmarks.engines.exports import CONTEXT, HORIZON, tensor_forecaster, trace_and_validate
+
+    toto.model.cuda()
+    steps = torch.arange(CONTEXT, device='cuda', dtype=torch.float32).unsqueeze(0)
+    cases = []
+    for period in (7, 13):
+        context = torch.sin(steps / period)
+        cases.append((str(period), context, toto.forecast(context, HORIZON)))
+    module = tensor_forecaster('toto2', toto.model)
+    report = trace_and_validate(module, cases, tmp_path / 'export', {})
+    assert set(report['saved_reload_vs_native']) == {'7', '13'}
 
 
 def histories():
