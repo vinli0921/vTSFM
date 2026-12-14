@@ -1,83 +1,94 @@
 #!/usr/bin/env bash
-# Phase A of the A100 W&B round: cross-engine matrix (native FastAPI vs vTSFM whole, plus
-# vTSFM continuous for TimesFM) on W1-W4, three rounds, then upload to W&B.
-# Usage: benchmarks/wandb_round.sh phase-a [adapter...]    (default: timesfm25 toto2 moirai2)
-#        benchmarks/wandb_round.sh upload RESULTS_DIR
-# Expects: ~/wandb-round/vTSFM checkout with .venv-<adapter>, data/ fixture, AssetOpsBench clone
-# (AOB_ROOT, default ~/vtsfm-prof/AssetOpsBench) and a W&B login in ~/.netrc.
-# Upload settings: REVISION (default: the commit recorded in the results' manifests),
-# UPLOAD_PYTHON (default .venv-timesfm25/bin/python), WANDB_DIR, DRY_RUN=1.
+# Measure the cross-engine matrix (phase-a) or individual optimizations (phase-b).
+# The separate upload and upload-b commands support DRY_RUN=1 and WANDB_MODE=offline.
+# See docs/wandb.md for fixtures, settings and smoke tests.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 export PYTHONPATH="$root/src:$root/tests:$root"
-aob="${AOB_ROOT:-$HOME/vtsfm-prof/AssetOpsBench}"
-chiller="$aob/src/couchdb/scenarios_data/shared/iot/chiller_6.json"
+data="${DATA_DIR:-$root/data}"
 gpu="${GPU:-0}"
-results="${RESULTS:-$root/results/wandb-round/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD)}"
-command="${1:?phase-a or upload}"; shift || true
+command="${1:?phase-a, phase-b, upload or upload-b}"
+shift
 upload_python="${UPLOAD_PYTHON:-.venv-timesfm25/bin/python}"
 
-# The measured commit, not the checkout's HEAD at upload time.
 recorded_revision() {
-  [[ -n "${REVISION:-}" ]] && { echo "$REVISION"; return; }
   "$upload_python" - "$@" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
-commits = {json.loads(p.read_text())['commit'][:12] for root in sys.argv[1:] for p in Path(root).rglob('manifest.json')
-           if 'commit' in json.loads(p.read_text())}
-if len(commits) != 1:
-    sys.exit(f'Expected one recorded commit, found {sorted(commits)}; set REVISION')
-print(commits.pop())
+
+root = Path(sys.argv[1])
+commits = set()
+marker = root / 'revision.txt'
+if marker.is_file():
+    commits.add(marker.read_text().strip())
+for path in root.rglob('manifest.json'):
+    doc = json.loads(path.read_bytes())
+    if commit := doc.get('commit') or doc.get('source_commit'):
+        commits.add(commit)
+requested = os.environ.get('REVISION')
+if requested:
+    commits.add(requested)
+if not commits and root.name.startswith('phase-b-'):
+    commits.add(root.name.rsplit('-', 1)[-1])
+full = max(commits, key=len, default='')
+if not full or not all(full.startswith(s) and len(s) >= 7 for s in commits):
+    sys.exit(f'Expected one measured commit under {root}, found {sorted(commits)}. Check REVISION.')
+print(full)
 PY
-}
-upload_env() {
-  export WANDB_DIR="${WANDB_DIR:-$HOME/wandb-round}"  # keep wandb/ run files out of the checkout
-  mkdir -p "$WANDB_DIR"
 }
 
 case "$command" in
   phase-a)
-    [[ -f "$chiller" ]] || { echo "Missing Chiller 6 fixture: $chiller" >&2; exit 2; }
-    adapters=("$@"); [[ ${#adapters[@]} -gt 0 ]] || adapters=(timesfm25 toto2 moirai2)
+    results="${RESULTS:-$root/results/wandb-round/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD)}"
+    adapters=("$@")
+    (( ${#adapters[@]} )) || adapters=(timesfm25 toto2 moirai2)
     mkdir -p "$results/engine-cases" "$results/logs"
+    chiller="$data/source/chiller_6.json"
+    if [[ ! -f "$chiller" ]]; then
+      chiller="${AOB_ROOT:-$HOME/vtsfm-prof/AssetOpsBench}/src/couchdb/scenarios_data/shared/iot/chiller_6.json"
+    fi
+    [[ -f "$chiller" ]] || { echo "Prepare the Chiller 6 fixture or set AOB_ROOT" >&2; exit 2; }
     for adapter in "${adapters[@]}"; do
       python=".venv-$adapter/bin/python"
       [[ -x "$python" ]] || { echo "Missing $python" >&2; exit 2; }
       engines=(fastapi vtsfm-whole)
       workloads=(w1 w2 w3)
+      rounds="${ROUNDS:-3}"
       if [[ "$adapter" != toto2 ]]; then workloads+=(w4); fi
       if [[ "$adapter" == timesfm25 ]]; then engines+=(vtsfm-continuous); fi
-      echo "== $adapter cases" | tee -a "$results/logs/driver.log"
+      if [[ "$adapter" == moirai2 ]]; then engines+=(vtsfm-moirai-univariate); fi
+      # The engine report requires 100 requests even for a single repeat.
+      if [[ ${SMOKE:-0} == 1 ]]; then workloads=(w1); rounds=1; fi
       "$python" -m benchmarks.engines.workloads --adapter "$adapter" --chiller-file "$chiller" \
-        --data-dir "$root/data" --out "$results/engine-cases/$adapter.json" 2>&1 | tee -a "$results/logs/$adapter-cases.log"
+        --data-dir "$data" --out "$results/engine-cases/$adapter.json" 2>&1 | tee -a "$results/logs/$adapter-cases.log"
       echo "== $adapter run: ${engines[*]} on ${workloads[*]}" | tee -a "$results/logs/driver.log"
       "$python" -m benchmarks.engines.run --adapter "$adapter" --cases "$results/engine-cases/$adapter.json" \
         --output "$results/engine-runs/$adapter" --engines "${engines[@]}" --workloads "${workloads[@]}" \
-        --rates 10 20 40 80 --rounds "${ROUNDS:-3}" --requests "${REQUESTS:-100}" --gpu "$gpu" \
-        2>&1 | tee -a "$results/logs/$adapter-run.log" || echo "FAILED $adapter" | tee -a "$results/logs/driver.log"
+        --rates 10 20 40 80 --rounds "$rounds" --requests "${REQUESTS:-100}" --gpu "$gpu" \
+        --payload-form "${PAYLOAD_FORM:-json}" 2>&1 | tee -a "$results/logs/$adapter-run.log"
     done
     echo "PHASE-A-DONE $results" | tee -a "$results/logs/driver.log"
     ;;
-  upload)
-    dir="${1:?results directory}"
-    upload_env
-    shopt -s nullglob
-    runs=("$dir"/engine-runs/*)
-    (( ${#runs[@]} )) || { echo "No engine runs under $dir/engine-runs" >&2; exit 2; }
-    revision="$(recorded_revision "${runs[@]}")"
-    flags=(); [[ -n "${DRY_RUN:-}" ]] && flags+=(--dry-run)
-    "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" engines "${runs[@]}" \
-      --revision "$revision" --report-json "$dir/engines-report.json"
-    ;;
   phase-b) exec benchmarks/wandb_phase_b.sh "$@" ;;
-  upload-b)
-    dir="${1:?phase B results directory}"
-    upload_env
-    if [[ -d "$dir/whole-fusion" ]]; then revision="$(recorded_revision "$dir/whole-fusion")"
-    else revision="${REVISION:-$(basename "$dir")}"; revision="${revision##*-}"; fi  # .../phase-b-<time>-<rev12>
-    flags=(); [[ -n "${DRY_RUN:-}" ]] && flags+=(--dry-run)
-    "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" phase-b "$dir" --revision "$revision"
+  upload|upload-b)
+    dir="${1:?results directory}"
+    [[ -d "$dir" ]] || { echo "No results directory $dir" >&2; exit 2; }
+    export WANDB_DIR="${WANDB_DIR:-$root/results/wandb-round}"
+    mkdir -p "$WANDB_DIR"
+    flags=()
+    if [[ ${DRY_RUN:-0} == 1 ]]; then flags+=(--dry-run); fi
+    if [[ $command == upload ]]; then
+      shopt -s nullglob
+      runs=("$dir"/engine-runs/*)
+      (( ${#runs[@]} )) || { echo "No engine runs under $dir/engine-runs" >&2; exit 2; }
+      revision="$(recorded_revision "$dir/engine-runs")"
+      "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" engines "${runs[@]}" \
+        --revision "$revision" --report-json "$dir/engines-report.json"
+    else
+      revision="$(recorded_revision "$dir")"
+      "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" phase-b "$dir" --revision "$revision"
+    fi
     ;;
   *) echo "Unknown command: $command" >&2; exit 2 ;;
 esac
