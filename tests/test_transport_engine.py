@@ -207,6 +207,7 @@ def test_production_wrapper_rejects_multiple_forecasts_before_running_model():
     nn.Module.__init__(model)
     model.pooler = ForecastPooler()
     model.settings = FORECAST_SETTINGS
+    model.forecast_batch_rows = 0
     model.runtime = SimpleNamespace(forecast=forecast)
     with pytest.raises(ValueError, match='routing worker'):
         model(torch.tensor([1, 1]), torch.tensor([0, 0]), **transported)
