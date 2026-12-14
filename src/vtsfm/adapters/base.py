@@ -1,4 +1,4 @@
-"""The small, runtime-independent contract for a supported TSFM family."""
+"""Describe an adapter without importing its model."""
 
 from dataclasses import dataclass
 
@@ -17,10 +17,9 @@ FORECAST_VLLM_ARGS = (
 
 @dataclass(frozen=True)
 class AdapterSpec:
-    """Describe lazy implementations and declared launch settings.
+    """Model paths, supported features and launch settings for one adapter.
 
-    Group attention is a model capability, not a promise of an optimized kernel.
-    Model-specific preparation and execution live behind the dotted paths here.
+    Group attention support does not specify which kernel the adapter uses.
     """
 
     name: str
@@ -35,7 +34,6 @@ class AdapterSpec:
     supports_group_attention: bool = False
     execution_capabilities: ExecutionCapabilities | None = None
     admission_limits: ForecastLimits | None = None
-    # CPU-only module:function; serving can validate numerical budgets before
-    # importing any model runtime or loading checkpoint weights.
+    # A CPU-only module:function path lets the launcher check limits before loading weights.
     admission_cost: str | None = None
     eager_fp32_admission_ceiling: ForecastLimits | None = None

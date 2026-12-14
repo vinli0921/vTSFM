@@ -1,4 +1,4 @@
-"""CPU-safe settings for the experimental fixed-shape whole-forecast path."""
+"""Validate fixed-shape forecast settings without loading CUDA."""
 
 from .admission import forecast_cost
 
@@ -6,7 +6,7 @@ from .admission import forecast_cost
 FORECAST_MODE_ENV = 'VTSFM_TIMESFM_FORECAST_MODE'
 FORECAST_SHAPE_ENV = 'VTSFM_TIMESFM_FORECAST_SHAPE'
 FORECAST_MODES = ('dense-graph', 'paged-graph', 'dense-eager', 'paged-eager')
-# Rows, context length, horizon; the measured numerical envelope is deliberately narrow.
+# Each tested shape gives the row count, context length and forecast horizon.
 FORECAST_GRAPH_SHAPE = (2, 512, 1024)
 CHILLER_GRAPH_SHAPE = (5, 512, 96)
 FUSED_GRAPH_SHAPE = (4, 2048, 96)
@@ -43,8 +43,8 @@ def validate_fixed_forecast_admission(limits, shape):
         limits.validate_request(forecast_cost(*shape))
         return
 
-    # The capture can fill its lanes with independent one-row requests. Its
-    # padded model call still has to fit the full execution rows/work budget.
+    # A single row can trigger a padded four-row call. Check the row and work
+    # limits for all four rows, even when each request contains only one.
     rows, context, horizon = shape
     row_cost = forecast_cost(1, context, horizon)
     limits.validate_request(row_cost)

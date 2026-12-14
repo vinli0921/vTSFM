@@ -3,11 +3,25 @@
 import base64
 import json
 import struct
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from benchmarks.engines import run
+
+
+def test_trace_reload_rejects_a_parameter_on_another_gpu(monkeypatch):
+    from benchmarks.engines.exports import _load_trace
+
+    parameters = [('encoder.weight', SimpleNamespace(device='cuda:0')),
+                  ('head.bias', SimpleNamespace(device='cuda:1'))]
+    model = SimpleNamespace(named_parameters=lambda: iter(parameters))
+    trace = SimpleNamespace(eval=lambda: model)
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(jit=SimpleNamespace(load=lambda path: trace)))
+
+    with pytest.raises(ValueError, match=r'head\.bias.*cuda:1.*cuda:0'):
+        _load_trace('model.pt', 'cuda:0')
 
 
 def test_compact_trace_keeps_the_logical_cases_and_item_ids():

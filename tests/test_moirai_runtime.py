@@ -1,43 +1,27 @@
-"""Moirai 2.0 tensor-path tests (issue B3), written ahead of the implementation.
+"""Check the Moirai 2.0 tensor interface against uni2ts (B3).
 
-CPU tests check declared capabilities and run in the normal CPU environment.
-GPU tests load the pinned checkpoint and compare with official uni2ts:
+CPU tests check adapter capabilities. Run the GPU comparison with this command.
 
     VTSFM_TEST_ADAPTER=moirai2 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src:tests \\
       .venv-moirai2/bin/python -m pytest -m gpu tests/test_moirai_runtime.py -q -s
 
-Pinned upstream behavior (uni2ts cfd46d4, ``model/moirai2/forecast.py``):
+Use a separate ``predict`` call for each reference history. Set
+``context_length=len(history)``. This matters when history lengths differ.
 
-- ``Moirai2Forecast.forward`` takes ``past_target`` [b, t, 1], ``past_observed_target``
-  [b, t, 1] and ``past_is_pad`` [b, t]. It owns patching, time/sample IDs, the
-  recursive quantile loop (9 trajectories fed back, then ``torch.quantile`` over
-  9x9 values), and output cropping to ``prediction_length``.
-- ``predict`` only converts NumPy lists: causal-mean imputation for NaN, then
-  left padding to ``context_length`` by repeating each history's first value
-  and first observed flag (True), with only ``past_is_pad`` marking the padding.
-- ``forward`` uses ``past_is_pad`` at whole-patch granularity (``sample_id``).
-  In a partially padded patch, the repeated values therefore count as observed:
-  they enter ``PackedStdScaler`` loc/scale and the input tokens. A history
-  forecast alone instead gets zero values with observed False from
-  ``_patched_seq_pad``. That is the known ragged-batch discrepancy.
+In uni2ts cfd46d4, ``predict`` fills gaps with the causal mean. It pads
+short histories by repeating the first observation and its observed flag.
+``Moirai2Forecast.forward`` checks padding by whole patch. Repeated values
+in a partial patch can change the scale and the input tokens. An isolated
+forecast uses masked zeros in that patch.
 
-Reference semantics in these tests: a row's correct forecast is official
-``predict`` on that history alone with ``context_length=len(history)``. For
-equal-length batches that equals batched ``predict``. For ragged batches, these
-tests compare against isolated forecasts only; one test documents that batched
-``predict`` differs, and nothing requires reproducing it.
+The native decoder takes ``past_target`` and ``past_observed_target`` of shape
+``[batch, time, 1]`` and ``past_is_pad`` of shape ``[batch, time]``.
+Each block has four 16-point patches. Later blocks use nine trajectories
+and reduce 81 candidate values per point to nine quantiles.
 
-Assumed MoiraiRuntime behavior; update these tests if the design changes:
-
-- ``forecast(context, horizon)`` is the live-serving path. ``context`` is FP32
-  [rows, width] with left NaN padding; it returns [rows, 9, horizon] in the
-  checkpoint quantile order on the model device, without host copies.
-- ``execute(batch: PreparedBatch) -> ExecutionResult`` reads ``observed_mask``
-  and ``context_lengths`` (never NaN detection), returns only the key's
-  quantiles in key order, stays on the model device, and rejects another
-  model/revision, grouped rows, and inputs that are not on the model device.
-- ``spec.py`` declares ``input_patch_size=16`` and ``output_block_size=64``
-  (patch_size * num_predict_token in config.json at MODEL_REVISION).
+``forecast`` accepts FP32 histories with NaN padding and returns all nine
+quantiles. ``execute`` reads the mask and lengths and returns channels in
+batch key order. Both paths keep the output on the model device.
 """
 
 from contextlib import contextmanager
@@ -455,12 +439,10 @@ def test_forecast_ragged_rows_match_isolated_official(moirai, case):
 @pytest.mark.gpu
 @requires_moirai
 def test_official_batched_predict_has_ragged_padding_discrepancy(moirai):
-    """Documents the upstream discrepancy; the runtime is NOT compared with it.
+    """Check the upstream padding behavior independently of the runtime.
 
-    Batched predict pads the 17-point history to 32 by repeating its first value
-    as observed, so the partially padded patch changes normalization. The
-    unpadded 32-point row is unaffected. If a uni2ts pin bump fixes this, this
-    test fails and the module docstring should be updated.
+    Only the 17-point row needs padding. If a new uni2ts version changes
+    this result, review the reference rule in the module docstring.
     """
     import torch
 

@@ -68,7 +68,7 @@ def _forecast_body(model, case, payload_form):
 
 
 def _owned(pid, root_pid):
-    # The server owns its session, and descendants may start their own groups.
+    # Check the parent chain because a child can start a new process group.
     visited = set()
     while pid > 1 and pid not in visited:
         if pid == root_pid:
@@ -114,14 +114,14 @@ class ServingMonitor:
             raise RuntimeError(f'Foreign GPU processes recorded: {self.conflicts}')
 
     def cpu_ticks(self):
-        """Snapshot Linux CPU execution counters for owned processes, including their threads."""
+        """Read CPU ticks for each server process and all its threads."""
         usage = {}
         for entry in Path('/proc').iterdir():
             if not entry.name.isdecimal() or not _owned(int(entry.name), self.child.pid):
                 continue
             try:
                 fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
-                # starttime disambiguates a reused PID; utime/stime include its threads.
+                # Include starttime in the key because Linux can reuse a PID.
                 usage[(int(entry.name), int(fields[19]))] = int(fields[11]) + int(fields[12])
             except (OSError, IndexError, ValueError):
                 continue
@@ -168,6 +168,7 @@ def configurations(workloads, native=False, *, rates=RATES):
 
 
 def trace(point, cases, model, requests_count, round_index, seed, *, payload_form='json'):
+    """Build a repeatable request schedule from the workload, round and seed."""
     names = point['names']
     rng = random.Random(seed + 1_000_003 * round_index)
     offset = 0.
@@ -229,6 +230,11 @@ def point_directory(point):
 
 def measure(directory, point, cases, model, args, round_index, monitor, memory, *,
             native=None, url=None, control=None, engine=None, stop=None, reference=None):
+    """Time one workload and check each completed forecast against the native reference.
+
+    Encode requests and warm up the model before timing. Stop the timer before
+    comparing forecast values. Keep partial samples if the run stops early.
+    """
     directory.mkdir()
     payload_form = args.payload_form if engine in BASE64_ENGINES else 'json'
     arrivals, payloads = trace(point, cases, model, args.requests, round_index, args.seed,
@@ -414,7 +420,7 @@ def environment(args):
                VTSFM_FORECAST_EXECUTION='eager', VTSFM_PRECISION='fp32',
                HF_HUB_OFFLINE='1', PYTHONUNBUFFERED='1',
                RAY_USAGE_STATS_ENABLED='0', RAY_SERVE_LOG_TO_STDERR='1')
-    # Ambient vTSFM options must not silently enable an optimized arm.
+    # Clear inherited options so the baseline cannot enable optimizations by accident.
     for key in tuple(env):
         if key.startswith('VTSFM_') and key not in {
             'VTSFM_TEST_ADAPTER', 'VTSFM_TEST_PRECISION', 'VTSFM_FORECAST_EXECUTION', 'VTSFM_PRECISION',
@@ -513,8 +519,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         if not args.ray_overlay:
             raise ValueError('Ray engine requires --ray-overlay')
         env['PYTHONPATH'] += os.pathsep + str(args.ray_overlay)
-        # Ray IPC sockets include a generated session suffix. Keep the
-        # private directory short enough for Linux sockaddr_un.
+        # Leave room for the Ray session suffix in the Unix socket path.
         ray_runtime = Path(tempfile.mkdtemp(prefix='v51r-', dir='/tmp')) / 'runtime'
         command = [sys.executable, '-m', 'benchmarks.engines.ray_forecast', '--adapter', args.adapter,
                    '--port', str(port), '--ray-temp-dir', str(ray_runtime)]

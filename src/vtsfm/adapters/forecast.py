@@ -1,4 +1,4 @@
-"""Univariate quantile IO helpers, with settings supplied by each adapter."""
+"""Read univariate series and format the quantiles that each client requests."""
 
 import base64
 import binascii
@@ -21,20 +21,17 @@ class ForecastSettings:
 
 
 def _check_target_types(target):
-    """Reject booleans, strings and other non-numbers before NumPy can coerce them."""
+    """Reject strings and booleans before NumPy converts them to numbers.
+
+    Offline callers can also supply real numbers such as NumPy scalars.
+    """
     types = set(map(type, target))
     if not types <= {int, float} and any(issubclass(t, bool) or not issubclass(t, Real) for t in types):
         raise ValueError(_TARGET_ERROR)
 
 
 def _target_array(target, settings: ForecastSettings):
-    """Validate one target list and return it as an FP32 NumPy array.
-
-    One C-level pass collects element types, so booleans, strings and other
-    non-numbers are rejected before NumPy could coerce them (it would accept
-    ``'1.5'`` or ``True``). JSON produces only int/float; other ``Real`` types,
-    such as NumPy scalars from offline callers, remain accepted as before.
-    """
+    """Validate one series and return an FP32 NumPy array."""
     import numpy as np
 
     if not isinstance(target, list) or not 1 <= len(target) <= settings.max_context:
@@ -42,27 +39,23 @@ def _target_array(target, settings: ForecastSettings):
     _check_target_types(target)
     try:
         values = np.asarray(target, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError):  # e.g. integers beyond float64
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(_TARGET_ERROR) from None
-    # NaN/inf fail the comparison, so this also enforces finiteness.
+    # The range check also rejects NaN and infinity.
     if values.shape != (len(target),) or not np.all(np.abs(values) <= _FP32_MAX):
         raise ValueError(_TARGET_ERROR)
     return values.astype(np.float32)
 
 
 def _b64_inputs(encoded, settings: ForecastSettings, limits=None):
-    """Decode the compact equal-length form into ``parse_request`` input dicts.
+    """Decode finite, little-endian FP32 values in row-major order.
 
-    ``data`` is base64 of little-endian FP32 values in row-major
-    ``[rows, width]`` order. Values must be finite, exactly as for JSON lists;
-    there is no missing-value encoding. With ``limits``, the declared row count
-    is checked first, with the admission message, so an oversized request is
-    rejected before anything is decoded or expanded. The padded base64 length
-    is exact, so a mismatched payload is also rejected before decoding.
+    Each row has the same width. Check the row limit and the exact
+    base64 length before allocating space for the decoded data.
     """
     import numpy as np
 
-    if not isinstance(encoded, dict) or not {'data', 'shape'} <= set(encoded) or set(encoded) - _B64_KEYS:
+    if not isinstance(encoded, dict) or not {'data', 'shape'} <= encoded.keys() <= _B64_KEYS:
         raise ValueError('inputs_b64 requires data and shape, with optional item_ids')
     shape = encoded['shape']
     if (not isinstance(shape, list) or len(shape) != 2
@@ -85,13 +78,12 @@ def _b64_inputs(encoded, settings: ForecastSettings, limits=None):
         raise ValueError(_B64_DATA_ERROR)
     try:
         raw = base64.b64decode(data, validate=True)
-    except (binascii.Error, ValueError):  # Invalid alphabet/padding, or non-ASCII text.
+    except (binascii.Error, ValueError):
         raise ValueError(_B64_DATA_ERROR) from None
     if len(raw) != size:
         raise ValueError(_B64_DATA_ERROR)
-    # astype makes one owned, native-order array; rows below are views of it.
+    # The rows share one array in native byte order.
     values = np.frombuffer(raw, dtype='<f4').astype(np.float32).reshape(rows, width)
-    # Finite FP32 values are always within FP32 range.
     if not np.isfinite(values).all():
         raise ValueError(_TARGET_ERROR)
     if item_ids is None:
@@ -100,22 +92,20 @@ def _b64_inputs(encoded, settings: ForecastSettings, limits=None):
 
 
 def encode_inputs_b64(targets, item_ids=None):
-    """Build an ``inputs_b64`` object for equal-length series (a client helper).
+    """Encode equal-length series for the inputs_b64 field.
 
-    Values are cast the way the server casts JSON lists (float64, then FP32),
-    so both request forms stage identical tensors.
+    Convert to float64 and then to FP32 to match the server's JSON path.
     """
     import numpy as np
 
     try:
         rows = [list(row) for row in targets]
-    except TypeError:  # A row that is not a sequence of values.
+    except TypeError:
         raise ValueError('inputs_b64 requires a [rows, width] array of series') from None
     if not rows or not rows[0]:
         raise ValueError('inputs_b64 requires a [rows, width] array of series')
     if len({len(row) for row in rows}) != 1:
         raise ValueError('inputs_b64 requires equal-length series')
-    # The JSON path's element checks, before NumPy could coerce '1.5' or True.
     for row in rows:
         _check_target_types(row)
     values = np.asarray(rows, dtype=np.float64)
@@ -127,14 +117,12 @@ def encode_inputs_b64(targets, item_ids=None):
 
 
 def parse_request(data, settings: ForecastSettings, limits=None):
-    """Validate a forecast request and return ``(inputs, horizon, levels)``.
+    """Return (inputs, horizon, levels) without changing the request.
 
-    Series arrive either as JSON lists in ``inputs`` (the default) or as one
-    compact equal-length ``inputs_b64`` object; see ``_b64_inputs``. Optional
-    ``limits`` (``ForecastLimits``) bounds the compact form's rows before
-    decoding; callers still run full admission on the parsed request.
-    ``inputs`` are new dicts (the caller's data is not modified) whose
-    ``target`` is the validated 1-D FP32 NumPy array, ready for tensor staging.
+    Supply JSON lists in inputs or equal-length series in inputs_b64.
+    Each new input dictionary contains a 1-D FP32 NumPy target array.
+    The optional limits check the row count before base64 decoding.
+    The caller must still apply all admission checks to the result.
     """
     if not isinstance(data, dict) or set(data) - {'inputs', 'inputs_b64', 'parameters'}:
         raise ValueError('Expected inputs or inputs_b64, and optional parameters')
@@ -169,12 +157,12 @@ def parse_request(data, settings: ForecastSettings, limits=None):
 
 
 def format_predictions(quantiles, item_ids, levels, horizon, settings: ForecastSettings):
-    """Format CPU ``[rows, native quantiles, horizon]`` NumPy/Torch forecasts as JSON."""
+    """Select quantiles from CPU forecasts of shape [rows, native quantiles, horizon]."""
     import numpy as np
 
     if tuple(quantiles.shape) != (len(item_ids), len(settings.quantiles), horizon):
         raise ValueError(f'Unexpected forecast shape: {quantiles.shape}')
-    # Check only the requested quantiles, in one vectorized pass.
+    # A nonfinite value in an unused channel does not invalidate the response.
     selected = quantiles[:, [settings.quantiles.index(q) for q in levels]]
     if not np.isfinite(np.asarray(selected)).all():
         raise ValueError('Model returned nonfinite forecasts')

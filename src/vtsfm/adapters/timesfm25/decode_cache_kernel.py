@@ -1,7 +1,8 @@
-"""Copy new K/V to owned caches and gather attention inputs in one dispatch.
+"""Update the KV caches and gather attention inputs in one CUDA kernel.
 
-Imported only for eligible CUDA decode calls. There is no floating-point math:
-normalization, RoPE, query scaling, masks and native attention stay upstream.
+Load this module only for eligible decode calls. The kernel copies values
+without floating-point arithmetic. The caller handles normalization, RoPE,
+query scaling, masks and attention.
 """
 
 import triton
@@ -25,8 +26,8 @@ def _append_pack(Pointers, Key, Value, PackedKey, PackedValue,
     owned_value = tl.load(route + 1).to(tl.pointer_type(tl.float32))
     start = tl.load(route + 2)
     new = valid & (time >= start) & (time < start + PATCHES)
-    # Never read the owned append span: other blocks may already be writing it.
-    # Each destination element is written once; history/tail bytes stay untouched.
+    # Do not read the part of the cache that other blocks can write.
+    # Write each new element once. Leave the history and unused tail intact.
     old_key = tl.load(owned_key + offsets, mask=valid & ~new, other=0)
     old_value = tl.load(owned_value + offsets, mask=valid & ~new, other=0)
     new_key = tl.load(Key + row * K0 + (time - start) * K1 + head * K2 + dim * K3,

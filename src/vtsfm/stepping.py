@@ -1,6 +1,5 @@
-"""CPU-safe contract and call planning for adapter-owned forecast blocks."""
+"""Plan forecast blocks on the CPU. Each adapter manages its own state."""
 
-from collections import OrderedDict
 from dataclasses import dataclass
 import os
 from typing import Protocol, Sequence
@@ -50,7 +49,7 @@ def forecast_blocks(horizon):
 
 
 def validate_block_configuration(config):
-    """Reject mismatched direct LLM launches before constructing model weights."""
+    """Check the worker and scheduler before the model loads its weights."""
     scheduler = config.scheduler_config
     parallel = config.parallel_config
     if (parallel.worker_cls != 'vtsfm.block_worker.ForecastBlockWorker'
@@ -66,13 +65,14 @@ def validate_block_configuration(config):
 
 
 class ResumableForecastAdapter(Protocol):
-    """State is request-local and stays on the adapter's execution device.
+    """Each request keeps its own state on the model device.
 
     A state exposes rows, context_length, horizon, blocks_done, bucket,
-    cache_position, cache_bytes, and tensor_bytes. ``prefill``/``advance``
-    mutate compatible states once; ``finalize`` returns native FP32
-    [series, quantiles, horizon]. ``release`` is idempotent and removes all
-    request-owned tensor references.
+    cache_position, cache_bytes, and tensor_bytes. Each call to prefill
+    or advance updates each compatible state once. finalize returns an
+    FP32 tensor of shape [series, native quantiles, horizon].
+    release removes all tensor references for the request. Repeated
+    calls to release are safe.
     """
 
     def initialize(self, context: object, horizon: int, *, context_lengths=None) -> object: ...
@@ -102,16 +102,16 @@ class BlockRequest:
 
 
 def plan_block_calls(requests, *, max_rows, max_work, fusion_rows):
-    """Bucket independent states, preserving FIFO order within each bucket.
+    """Group compatible requests in arrival order within each bucket.
 
-    A mixed-capacity call pays the maximum per-row work of any member, because
-    the adapter pads its batched cache. A request above the optional fusion cap
-    can execute alone if it fits the actual execution limits.
+    Cache padding makes each row cost as much as the most expensive row.
+    A request can exceed the fusion limit only if it runs alone and meets
+    both execution limits.
     """
     for value in (max_rows, max_work, fusion_rows):
         if type(value) is not int or value < 1:
             raise ValueError('Block execution budgets must be positive integers')
-    buckets = OrderedDict()
+    buckets = {}
     identities = set()
     for request in requests:
         if request.request_id in identities:
@@ -120,21 +120,19 @@ def plan_block_calls(requests, *, max_rows, max_work, fusion_rows):
         if request.rows > max_rows or request.rows * request.work_per_row > max_work:
             raise ValueError('Block request cannot fit standalone execution')
         buckets.setdefault(request.bucket, []).append(request)
+    row_limit = min(max_rows, fusion_rows)
     plans = []
     for bucket in buckets.values():
         group, rows, work_per_row = [], 0, 0
         for request in bucket:
             combined_rows = rows + request.rows
             combined_work = combined_rows * max(work_per_row, request.work_per_row)
-            if group and (combined_rows > min(max_rows, fusion_rows) or combined_work > max_work):
+            if group and (combined_rows > row_limit or combined_work > max_work):
                 plans.append(tuple(group))
                 group, rows, work_per_row = [], 0, 0
             group.append(request.request_id)
             rows += request.rows
             work_per_row = max(work_per_row, request.work_per_row)
-            if request.rows > fusion_rows:
-                plans.append(tuple(group))
-                group, rows, work_per_row = [], 0, 0
         if group:
             plans.append(tuple(group))
     return tuple(plans)

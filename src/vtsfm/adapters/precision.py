@@ -1,14 +1,12 @@
-"""Dtype and numerical-state preparation shared by the model adapters."""
+"""Prepare model weights and buffers before the first forecast."""
 
 
 def prepare_rotary_tables(module):
-    """Preserve upstream CPU-built FP32 rotary tables for every precision.
+    """Build the FP32 rotary tables on the CPU to match the native loader.
 
-    The official loaders construct these buffer-only projections on CPU.
-    vLLM constructs on the target device; CUDA sin/cos can differ by one FP32
-    ulp, enough to change a later BF16 rounding and recursive prediction.
-    Call only before the first forecast, preserving theta and table length.
-    In FP32 it was the whole served-vs-native drift for Toto and Moirai (#85).
+    CUDA sine and cosine can differ by one unit in the last place (#85).
+    This difference can change BF16 rounding and later recursive forecasts.
+    Call once before inference. Keep the original theta and table length.
     """
     device = next(module.buffers()).device
     if device.type == 'cpu':
@@ -22,15 +20,15 @@ def prepare_rotary_tables(module):
 
 
 def prepare_bf16(model, *, fp32_modules, input_projection, output_projection):
-    """Cast compute weights once, retaining FP32 numerical state and public IO.
+    """Convert compute weights to BF16 before the first forecast.
 
-    Call before the first forecast. Module names and parameters stay in place
-    for the normal strict loader. Hooks belong only to this model instance.
+    Keep the selected parameters, floating-point buffers and public inputs
+    and outputs in FP32. Preserve parameter names for strict weight loading.
+    The hooks apply only to this model instance.
     """
     import torch
 
-    # .to(dtype) also casts buffers. Keep exact norm parameters and numerical
-    # tables, rather than promoting already-rounded BF16 copies back to FP32.
+    # Save the originals. Converting BF16 values back to FP32 cannot restore lost bits.
     parameters = [(parameter, parameter.detach().clone())
                   for module in fp32_modules for parameter in module.parameters()]
     buffers = [(module, name, value) for module in model.modules()

@@ -23,10 +23,10 @@ def _git(root, *arguments, patch=None):
 
 
 def patch_assetops(checkout, *, apply=False):
-    """Return the hook's status, changing only the chosen checkout on ``apply``.
+    """Check the hook in the selected checkout. Set apply=True to install it.
 
-    Compatible local changes are retained. An already applied hook is a no-op;
-    unsupported or partially modified hook locations fail before any write.
+    Keep compatible local edits. If the hook is present, leave it unchanged.
+    Reject unsupported or partial changes before writing any files.
     """
     root = Path(checkout).expanduser().resolve()
     repository = _git(root, 'rev-parse', '--show-toplevel')

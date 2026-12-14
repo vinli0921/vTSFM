@@ -1,4 +1,4 @@
-"""CPU-safe padded recursion accounting for pinned Moirai 2.0 univariate IO."""
+"""CPU-only cost estimates for univariate Moirai 2.0 forecasts."""
 
 from vtsfm.admission import ForecastCost, ForecastLimits
 
@@ -8,10 +8,8 @@ PATCH_SIZE = 16
 OUTPUT_BLOCK_SIZE = PATCH_SIZE * 4
 NATIVE_QUANTILES = 9
 
-# FP32 envelope qualified on the reference A100; see numerical-admission.md.
-# Model/scaler/attention scratch remains separate from shared resident accounting.
-# Eight logical rows keep the seven-sensor accuracy/integration tasks supported;
-# a recursive module call expands these to 72 trajectory rows, not eight.
+# See numerical-admission.md for the FP32 limits measured on the reference A100.
+# Eight rows cover the seven-sensor tests and expand to 72 rows during recursion.
 DEFAULT_LIMITS = ForecastLimits(
     max_request_rows=8, max_context=7168, max_horizon=1024,
     max_execution_rows=8, max_execution_work=285834752,
@@ -20,22 +18,23 @@ DEFAULT_LIMITS = ForecastLimits(
 
 
 def forecast_cost(rows: int, context: int, horizon: int) -> ForecastCost:
-    """Charge full-sequence attention and recursive nine-quantile trajectories.
+    """Estimate the work and tensor sizes for a padded forecast.
 
-    The pinned ``Moirai2Forecast.forward`` allocates all past/future tokens once
-    and runs the module on that full sequence every time. The first pass uses
-    ``rows`` samples; each later 64-point block runs nine expanded trajectories
-    per sample and reduces their 9x9 candidate quantiles. There is no KV reuse
-    or median-only recursion in this policy.
+    ``Moirai2Forecast.forward`` allocates all history and forecast tokens once.
+    Each call processes the full sequence without a KV cache. The first call
+    uses one trajectory per row. Each later 64-point block uses nine trajectories
+    per row and reduces 81 quantile candidates per forecast point.
 
-    Work units are weighted attention-position pairs plus recursive candidate
-    values, not exact FLOPs or a memory estimate. Packed scaling and attention
-    masks/biases also have quadratic scratch; backend fusion is not assumed.
-    Ragged rows pay for the request's longest padded history even when masked.
-    The input byte count covers patch-rounded histories, while output bytes
-    describe only the compact public FP32 [rows, 9, requested horizon] result.
-    Expanded targets, 81-candidate reductions, full-sequence projection buffers
-    and patch-rounded future predictions belong to measured model scratch.
+    Count attention position pairs and quantile candidates as work units.
+    These counts do not predict FLOPs or memory use. Charge each row for
+    the longest history in the request, including masked positions.
+
+    Round the input width up to a full patch. Count only the compact FP32
+    result of shape [rows, 9, horizon] in the output size. Measure temporary
+    model storage separately. It includes expanded targets, quantile reductions,
+    full-sequence projections and predictions rounded to full patches.
+    Allow for quadratic storage in packed scaling, attention masks and biases
+    even if the backend can fuse operations.
     """
     for name, value in (('rows', rows), ('context', context), ('horizon', horizon)):
         if type(value) is not int or value < 1:

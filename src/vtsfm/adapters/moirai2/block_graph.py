@@ -1,4 +1,4 @@
-"""One fixed-geometry CUDA graph for the native recursive Moirai module call."""
+"""Replay a fixed-shape CUDA graph for recursive Moirai calls."""
 
 from contextlib import contextmanager
 import hashlib
@@ -13,15 +13,15 @@ _ROTARY_FORWARD_SHA256 = 'f17c299d7c0267504d135f853a4ef2150dc1383db1f24ea3528b7c
 
 
 def _fixed_rotary_forward(self, x, seq_id):
-    # Same native gathers and arithmetic, with initialized tables of known size.
+    # Keep the native gathers and arithmetic with fixed tables.
     return self.cos[seq_id] * x + self.sin[seq_id] * self._rotate(x)
 
 
 @contextmanager
 def _fixed_rotary_tables(model, time_ids):
-    # The native forward's table resize check synchronizes on seq_id.max().
-    # The stepper generates these IDs from fixed geometry, independently of
-    # history values and recursive progress. Restore eager dispatch after capture.
+    # The native resize check synchronizes on seq_id.max(). The input shape
+    # fixes all time IDs across rounds. Check the tables once before capture
+    # and restore the native method afterward.
     digest = hashlib.sha256(inspect.getsource(RotaryProjection.forward).encode()).hexdigest()
     if digest != _ROTARY_FORWARD_SHA256:
         raise RuntimeError('Moirai rotary forward changed; revalidate block graph capture')
@@ -50,8 +50,8 @@ class RecursiveBlockGraph:
         self.signature = _signature(inputs)
         self.stream = torch.cuda.current_stream(inputs[0].device)
         self.replays = 0
-        # Retain expanded-field strides without allocating duplicate trajectories.
-        # Writes to the smaller backing views cannot alias another request's state.
+        # Keep one slice per zero-stride axis in private storage. Expand it
+        # to restore the original strides without copying repeated values.
         self.staging = []
         static = []
         for source in inputs:
@@ -66,12 +66,12 @@ class RecursiveBlockGraph:
         warmup = torch.cuda.Stream(device=inputs[0].device)
         warmup.wait_stream(self.stream)
         self.graph = torch.cuda.CUDAGraph()
-        # Eager calls of other shapes can grow the module's table buffers. Hold
-        # the captured addresses for as long as replay can read them.
+        # Eager calls with other shapes can replace the rotary tables.
+        # Keep the original tables alive while the graph uses their addresses.
         with _fixed_rotary_tables(model, inputs[3]) as self.rotary_tables, torch.cuda.stream(warmup):
             for _ in range(3):
                 model(*static, training_mode=False)
-            # Supply an explicit side stream and join it before the first replay.
+            # Capture on a separate stream and wait for it before replay.
             with torch.cuda.graph(self.graph, stream=warmup):
                 self.output = model(*static, training_mode=False)
         self.stream.wait_stream(warmup)
@@ -81,13 +81,16 @@ class RecursiveBlockGraph:
             buffer.copy_(source[slices])
 
     def try_run(self, inputs):
+        """Replay on the original stream or return None for an incompatible call.
+
+        Read the output on this stream before the next replay overwrites it.
+        """
         if (self.graph is None or self.signature != _signature(inputs)
                 or self.stream != torch.cuda.current_stream(inputs[0].device)):
             return None
         self._stage(inputs)
         self.graph.replay()
         self.replays += 1
-        # The stepper consumes the relevant slice on this stream before replaying again.
         return self.output
 
     def close(self):

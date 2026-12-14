@@ -3,13 +3,13 @@
 #
 # Recurrence derived from Google TimesFM's Torch update_running_stats
 # (Copyright 2025 Google LLC, Apache-2.0). See THIRD_PARTY_NOTICES.md.
-"""Experimental packed-sign FP32 patch statistics for the #111 A100 ablation.
+"""Compute experimental FP32 patch statistics on the A100 (issue #111).
 
-W3 has 64 patches at up to four public rows, and W5 has 224 patches at
-sixteen public rows. The serving path packs both signs. The recurrence
-uses one warp per physical row and retains the native sequential FP32
-arithmetic. The caller is responsible for parity qualification on the
-pinned GPU/software stack and for passing native prefill inputs and masks.
+The W3 test uses up to four series with 64 patches each. The long-context
+W5 test uses 16 series with 224 patches each. Packing both signs doubles
+the row count. One warp per row processes the patches in the native FP32
+order. Supply the native prefill inputs and masks. Check parity on the
+pinned GPU and software versions.
 """
 
 import torch
@@ -35,8 +35,8 @@ def _running_statistics(inputs, masks, means, stds, final_counts, PATCHES: tl.co
         offset = (row * PATCHES + patch) * 32 + lane
         values = tl.load(inputs + offset)
         valid = (tl.load(masks + offset) == 0).to(tl.float32)
-        # One warp reduces 32 samples with the pinned CUDA sum's descending
-        # shuffle tree. Arithmetic between reductions must also round to FP32.
+        # Match the descending shuffle order of the pinned CUDA sum for 32 samples.
+        # Round to FP32 between reductions.
         patch_count = tl.sum(valid, 0)
         patch_safe_count = tl.where(patch_count == 0, 1.0, patch_count)
         patch_mean = tl.div_rn(tl.sum(values * valid, 0), patch_safe_count)
@@ -65,7 +65,10 @@ def _running_statistics(inputs, masks, means, stds, final_counts, PATCHES: tl.co
 
 
 def fused_patch_statistics(inputs, masks, *, return_final_count=False):
-    """Return FP32 running means and sigmas [rows,patches], plus final counts [rows] if requested."""
+    """Return FP32 running means and standard deviations of shape ``[rows, patches]``.
+
+    If requested, also return the final count for each row as a ``[rows]`` tensor.
+    """
     if (tuple(inputs.shape) not in PACKED_PATCH_SHAPES or masks.shape != inputs.shape
             or inputs.device.type != 'cuda' or masks.device != inputs.device
             or inputs.dtype != torch.float32 or masks.dtype != torch.bool
@@ -93,10 +96,11 @@ def warm_eager_patch_statistics(device):
 
 
 def eager_prefill_quantiles(model, context, padding, horizon):
-    """Prefill-only decode for packed [rows, time] CUDA FP32 inputs and bool padding.
+    """Decode packed CUDA FP32 inputs of shape ``[rows, time]`` with a boolean padding mask.
 
-    Return the last context patch's point and spread quantiles, both
-    [rows, horizon, 9]. The cache layout and neural forward follow the
+    Run prefill only. Return the point and spread quantiles for the last
+    context patch. Each result has shape ``[rows, horizon, 9]``.
+    The cache layout and neural forward pass follow the
     pinned Google TimesFM Torch decode (Copyright 2025 Google LLC, Apache-2.0).
     """
     rows, width = context.shape

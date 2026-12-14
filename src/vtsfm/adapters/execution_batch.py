@@ -1,4 +1,4 @@
-"""Execute compatible whole forecasts already scheduled by a serving runner."""
+"""Combine compatible requests after vLLM assigns the worker slots."""
 
 from itertools import groupby
 import json
@@ -11,7 +11,11 @@ from vtsfm.execution import PreparedBatch, PreparedRequest
 
 
 def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None):
-    """Yield [series, native quantiles, horizon] tensors in scheduler slot order."""
+    """Yield one [series, native quantiles, horizon] tensor per worker slot.
+
+    Only consecutive requests with full histories can share a call.
+    Keep a request separate if it exceeds the fusion limit.
+    """
     capabilities = spec.execution_capabilities
 
     def eligible(request):
@@ -38,8 +42,6 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         trace('single', (request,))
         return values
 
-    # An incompatible request ends the current run. Oversized or ragged inputs
-    # use isolated execution to preserve the existing HTTP contract.
     for can_batch, run in groupby(requests, key=eligible):
         if not can_batch:
             for request in run:
@@ -50,8 +52,7 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         metadata = []
         for request in run:
             by_id[request.request_id] = request
-            # The runtime computes all native quantiles. HTTP selects each
-            # request's quantiles after routing, so that projection can differ.
+            # Use all native quantiles in the key. Each client can request a subset.
             key = BatchKey(spec.name, spec.model_id, spec.model_revision,
                            request.context.shape[1], request.horizon, capabilities.quantiles,
                            execution_options=capabilities.execution_options)
@@ -60,18 +61,15 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         for key, compatible in groupby(metadata, key=lambda request: request.key):
             row_cap = max_rows
             if limits is not None:
-                row_cap = min(row_cap, limits.execution_row_cap(
-                    cost_for_shape(1, key.context_length, key.prediction_length).work_units))
-            # Frontend admission guarantees each request fits execution limits.
-            # A lower opt-in fusion cap can still leave a large request isolated.
-            for fits, group in groupby(compatible, key=lambda request: sum(request.group_sizes) <= row_cap):
+                cost = cost_for_shape(1, key.context_length, key.prediction_length)
+                row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))
+            for fits, group in groupby(compatible, key=lambda request: request.row_count <= row_cap):
                 if not fits:
                     for request in group:
                         yield single(by_id[request.request_id])
                     continue
-                # Rows and work bound each call. The scheduler already bounds the
-                # request count (max_num_seqs within max_scheduled_requests), so
-                # a fixed request cap here would only split one step's work (#75).
+                # The scheduler already limits requests per step. A second cap would
+                # split batches that fit the row and work limits (#75).
                 for plan in plan_batches(group, max_rows=row_cap, max_requests=len(requests)):
                     members = tuple(by_id[part.request_id] for part in plan.request_slices)
                     if len(members) == 1:

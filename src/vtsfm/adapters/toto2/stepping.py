@@ -47,7 +47,7 @@ class TotoBlockState:
 
     @property
     def bucket(self):
-        # Keep native request batch geometry and a separate KV owner per request.
+        # Preserve the native batch shape and a separate KV cache for each request.
         return (id(self),)
 
     @property
@@ -99,6 +99,11 @@ class TotoStepper:
 
     @torch.inference_mode()
     def initialize(self, context, horizon, *, context_lengths=None):
+        """Prepare one request from FP32 histories of shape [rows, context] on the model device.
+
+        Use NaN for left padding. Graph replay requires two full 512-point
+        histories and a horizon of 1024 points.
+        """
         if (context.ndim != 2 or context.dtype != torch.float32
                 or context.device != next(self.runtime.model.parameters()).device):
             raise ValueError('Toto block input must be FP32 [rows, context] on the model device')
@@ -158,8 +163,8 @@ class TotoStepper:
         gids[..., :initial].masked_fill_(~history_observed.any(dim=-1), -1)
         time_ids = torch.arange(initial, initial + 2 * patches, device=target.device)
         quantiles = target.new_zeros((len(model.output_head.knots), *target.shape[:-1], patches, PATCH_SIZE))
-        # The upstream convenience cache is stored on the model and reset on
-        # reuse. A suspended request needs its own native cache instead.
+        # The model resets its cache on reuse. Give each request a private
+        # cache so another request can run before continuation.
         cache = KVCache(model.num_time_layers, max_size=initial + 2 * patches).to(target.device)
         decode = _DecodeState(target, observed, gids, time_ids, quantiles, cache)
         self._run_decode(state, decode, 0)
@@ -181,6 +186,7 @@ class TotoStepper:
         self._decode_block(decode, predicted)
 
     def graph_snapshot(self):
+        """Return total setup time and the replay count for each decode phase."""
         graph = self.block_graph
         return {'shape': BLOCK_GRAPH_SHAPE if self.graph_enabled else None,
                 'capture_attempts': int(graph is not None),
@@ -225,8 +231,8 @@ class TotoStepper:
             if not predicted:
                 state.cache_valid = transformer._cache_valid
         finally:
-            # Upstream keeps this mask on the transformer. A suspended call
-            # must carry its own mask across other owners' prefills.
+            # Restore the transformer mask. Each suspended request keeps its
+            # own mask while other requests run prefill.
             if previous_valid is None:
                 vars(transformer).pop('_cache_valid', None)
             else:
@@ -243,14 +249,14 @@ class TotoStepper:
             state.observed[..., start:end] = True
 
     def model_call_work(self, states):
-        # Count the whole request's conservative native cost for each active
-        # owner, covering retained cache geometry across both scheduled calls.
+        # Charge the full forecast cost in both turns to cover the retained cache.
         return sum(state.work for state in states)
 
     def complete(self, state):
         return state.blocks_done * self.block_size >= state.horizon
 
     def finalize(self, state):
+        """Return the completed [rows, 9, horizon] forecast for one request."""
         if not self.complete(state) or state.output is None:
             raise ValueError('Cannot finalize an unfinished or released Toto forecast')
         return state.output

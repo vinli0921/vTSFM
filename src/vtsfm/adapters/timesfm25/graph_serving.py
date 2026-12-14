@@ -1,4 +1,4 @@
-"""Single fixed-shape owner for the experimental TimesFM pooling path."""
+"""Try the experimental fixed shape. Use standard eager execution if it does not fit."""
 
 import os
 import threading
@@ -20,12 +20,13 @@ class ServingFixedForecast:
         self.lock = threading.Lock()
 
     def try_forecast(self, context, horizon, *, prevalidated=False):
+        """Run a matching forecast or return ``None`` for eager fallback."""
         with self.lock:
             rows, width = context.shape
             fixed_rows, fixed_width, fixed_horizon = self.shape
             valid_rows = 1 <= rows <= fixed_rows if self.shape == FUSED_GRAPH_SHAPE else rows == fixed_rows
-            # Ragged histories are represented by left NaNs. They need the
-            # ordinary decoder even if the padded width matches the owner.
+            # Left NaNs mark ragged histories. Use the ordinary decoder even
+            # when the padded width matches the fixed shape.
             if (not valid_rows or (width, horizon) != (fixed_width, fixed_horizon)
                     or (not prevalidated and not torch.isfinite(context).all())):
                 self.fallbacks += 1
@@ -34,8 +35,8 @@ class ServingFixedForecast:
                 raise RuntimeError('TimesFM fixed forecast owner was not initialized by the routing worker')
             before = self.owner.replay_count
             if rows < fixed_rows:
-                # Each history is independent. Repeating a valid row fills the
-                # unused graph lanes without changing the active rows' masks.
+                # Repeat one valid history to fill the unused rows. Each row
+                # has an independent mask. Return only the requested rows.
                 context = torch.cat((context, context[:1].expand(fixed_rows - rows, -1)))
             output = self.owner.run(context.contiguous(), prevalidated=True)
             self.graph_replays += self.owner.replay_count - before
@@ -58,8 +59,8 @@ class ServingFixedForecast:
         torch.set_float32_matmul_precision('highest')
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-        # Keep both backends within the same one-owner memory policy. Check
-        # after vLLM startup, when the worker's actual residency is known.
+        # Check free memory after vLLM startup. Apply the same minimum to
+        # both backends for one fixed forecast.
         free_bytes, _ = torch.cuda.mem_get_info(parameter.device)
         if free_bytes < 512 * 1024**2:
             raise RuntimeError('TimesFM fixed forecast setup requires at least 512 MiB free GPU memory')

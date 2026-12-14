@@ -27,7 +27,7 @@ def validate_geometry(rows, contexts, horizon):
 
 
 def tensor_forecaster(adapter, reference):
-    """Wrap the main-tree tensor forecast while registering the original weights."""
+    """Wrap the adapter forecast in a Torch module with the native model weights."""
     import torch
 
     if adapter == 'timesfm25':
@@ -38,9 +38,12 @@ def tensor_forecaster(adapter, reference):
     elif adapter == 'toto2':
         from vtsfm.adapters.toto2 import fast_scaling
         from vtsfm.adapters.toto2.runtime import TotoRuntime
+        from vtsfm.adapters.toto2.spec import unit_scaling_mode
 
         runtime = TotoRuntime.__new__(TotoRuntime)
         runtime.model = reference
+        # Reuse the reference weights and the default scaling mode for this fixed export.
+        runtime.unit_scaling_mode = unit_scaling_mode({})
         runtime.fast_unit_scaling = True
         fast_scaling.install()
     else:
@@ -74,12 +77,23 @@ def _parity(name, actual, expected):
     }
 
 
-def trace_and_validate(module, cases, directory, reference_metadata, *, optimize_graph=True):
-    """Save a graph for this device build, then check the reloaded artifact on each case.
+def _load_trace(path, device):
+    import torch
 
-    cases is a sequence of (case name, fixed FP32 input tensor, native reference
-    tensor). Use different real traces of the same shape to catch specialization
-    to the trace input. Both startup and export validation are outside timing.
+    # Keep shape constants on the CPU and weights on the device used for the trace.
+    model = torch.jit.load(path).eval()
+    for name, parameter in model.named_parameters():
+        if parameter.device != device:
+            raise ValueError(f'TorchScript parameter {name} is on {parameter.device}, expected {device}')
+    return model
+
+
+def trace_and_validate(module, cases, directory, reference_metadata, *, optimize_graph=True):
+    """Save the TorchScript graph for this device and verify it after reload.
+
+    Supply a name, an FP32 input tensor and a native reference tensor for each case.
+    Use different histories of the same shape to detect a graph that depends on
+    the original input values. Exclude startup and validation from serving time.
     """
     import torch
 
@@ -105,7 +119,7 @@ def trace_and_validate(module, cases, directory, reference_metadata, *, optimize
     del traced
 
     started = time.perf_counter()
-    reloaded = torch.jit.load(directory / MODEL_FILE, map_location=device).eval()
+    reloaded = _load_trace(directory / MODEL_FILE, device)
     with torch.inference_mode(), torch.jit.optimized_execution(optimize_graph):
         saved = {name: _parity(name, reloaded(context), expected)
                  for name, context, expected in cases}
@@ -148,7 +162,7 @@ def _workload_cases(adapter, workload):
 
 
 class ExportedForecaster:
-    """Serve one saved FP32 forecast with no native checkpoint resident."""
+    """Serve a saved FP32 graph without loading a second copy of the native weights."""
 
     def __init__(self, adapter, directory):
         import torch
@@ -187,8 +201,8 @@ class ExportedForecaster:
         self.device = torch.device('cuda:0')
         self.settings = import_module(f'vtsfm.adapters.{adapter}.spec').FORECAST_SETTINGS
         self.parse_request = parse_request
-        # Record where this model is serving separately from where it was traced.
-        # The runner verifies the live UUID before collecting measurements.
+        # Record the build GPU and serving GPU separately. The runner checks
+        # the serving GPU's UUID before timing.
         properties = torch.cuda.get_device_properties(self.device)
         uuid = getattr(properties, 'uuid', None)
         self.manifest = {
@@ -201,7 +215,7 @@ class ExportedForecaster:
                 'torch_allow_tf32': torch.backends.cuda.matmul.allow_tf32,
             },
         }
-        self.model = torch.jit.load(artifact, map_location=self.device).eval()
+        self.model = _load_trace(artifact, self.device)
 
     def metadata(self):
         return self.manifest

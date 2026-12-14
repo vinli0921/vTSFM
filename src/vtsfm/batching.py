@@ -1,7 +1,7 @@
-"""CPU-only planning metadata for prepared, row-aligned forecast requests.
+"""Plan forecast batches on the CPU in the order the caller supplies.
 
-Adapters own preparation and attention-group semantics, including covariates and
-cross-learning. This planner neither packs tensors nor schedules live execution.
+The adapter prepares the tensors and defines which rows can share attention.
+The planner uses only metadata.
 """
 
 from dataclasses import dataclass
@@ -25,7 +25,10 @@ def _integer(value: int, name: str, *, minimum: int = 1) -> None:
 
 @dataclass(frozen=True, slots=True)
 class BatchKey:
-    """Conservative compatibility; empty quantiles describe point-only outputs."""
+    """Requests in one call must have the same key.
+
+    An empty quantile tuple specifies a point forecast.
+    """
 
     adapter: str
     model_id: str
@@ -66,7 +69,7 @@ class BatchKey:
 
 @dataclass(frozen=True, slots=True)
 class BatchRequest:
-    """Atomic prepared rows grouped by adapter-defined attention independence."""
+    """One request with a row count for each independent attention group."""
 
     request_id: str
     key: BatchKey
@@ -83,10 +86,14 @@ class BatchRequest:
             _integer(size, "group size")
         object.__setattr__(self, "group_sizes", groups)
 
+    @property
+    def row_count(self) -> int:
+        return sum(self.group_sizes)
+
 
 @dataclass(frozen=True, slots=True)
 class RequestSlice:
-    """A request's half-open range in a plan's prepared rows."""
+    """Rows [start, stop) for one request in the batch."""
 
     request_id: str
     start: int
@@ -105,7 +112,7 @@ OutputRow = TypeVar("OutputRow")
 
 @dataclass(frozen=True, slots=True)
 class BatchPlan:
-    """Immutable row/group layout with contiguous, non-overlapping request slices."""
+    """Each row belongs to one request and one attention group."""
 
     key: BatchKey
     group_ids: tuple[int, ...]
@@ -143,10 +150,10 @@ class BatchPlan:
         object.__setattr__(self, "request_slices", slices)
 
     def split_outputs(self, outputs: Iterable[OutputRow]) -> dict[str, tuple[OutputRow, ...]]:
-        """Route one output per prepared row; adapters filter target/covariate rows.
+        """Return the output rows for each request ID.
 
-        The caller must preserve the planned row order. This method cannot infer
-        model-specific output axes or detect a permutation of the same row count.
+        Supply one output per row in plan order. The count check cannot
+        detect a change in order. The adapter selects the target rows.
         """
         rows = tuple(outputs)
         if len(rows) != len(self.group_ids):
@@ -161,10 +168,11 @@ class BatchPlan:
 def plan_batches(
     requests: Iterable[BatchRequest], *, max_rows: int, max_requests: int
 ) -> tuple[BatchPlan, ...]:
-    """Plan atomic requests in FIFO order, flushing at key or budget boundaries.
+    """Group consecutive requests with the same key.
 
-    Group IDs are unique across requests within each plan. No request is split,
-    and an individually oversized request fails instead of exceeding a budget.
+    Start a new plan before a request exceeds either batch limit.
+    Keep each request intact. Reject a request that exceeds max_rows alone.
+    Each plan assigns a separate set of group IDs to each request.
     """
     _integer(max_rows, "max_rows")
     _integer(max_requests, "max_requests")
@@ -181,7 +189,7 @@ def plan_batches(
         if request.request_id in request_ids:
             raise ValueError(f"duplicate request ID: {request.request_id}")
         request_ids.add(request.request_id)
-        rows = sum(request.group_sizes)
+        rows = request.row_count
         if rows > max_rows:
             raise ValueError(f"request {request.request_id!r} exceeds max_rows={max_rows}")
         if request_slices and (

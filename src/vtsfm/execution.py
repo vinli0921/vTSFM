@@ -1,7 +1,7 @@
-"""CPU-safe contracts for prepared numerical work; no serving integration yet.
+"""Validate prepared inputs and results for the forecast worker.
 
-Tensor objects may be Torch tensors or CPU arrays implementing TensorLike. This
-module never imports a backend, moves tensors, normalizes data, or runs a model.
+The worker and CPU examples use the same array interface. The adapter
+places tensors on the model device and applies its own normalization.
 """
 
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ from vtsfm.batching import BatchKey, BatchPlan, BatchRequest, _integer, _text
 
 
 class TensorLike(Protocol):
-    """Minimal array interface; Torch is imported only by concrete adapters."""
+    """Array operations that the shared checks require."""
 
     @property
     def shape(self) -> Sequence[int]: ...
@@ -29,16 +29,16 @@ def _dtype(tensor: TensorLike) -> str:
 
 
 def _device(tensor: TensorLike) -> str:
-    # NumPy 1.x lacks .device; NumPy 2.x and Torch both expose it.
+    # NumPy 1.x arrays have no device attribute.
     return str(getattr(tensor, 'device', 'cpu'))
 
 
 @dataclass(frozen=True, slots=True)
 class Workload:
-    """Logical dimensions, NOT an estimate of latency or peak memory.
+    """Logical dimensions of one request.
 
-    input_patches counts all rows; forecast_blocks counts iterations per row.
-    Adapter-specific recursion/flip passes and temporary storage need profiling.
+    input_patches counts patches across all rows. forecast_blocks counts
+    steps per row. Measure latency and peak memory separately.
     """
 
     rows: int
@@ -50,10 +50,10 @@ class Workload:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionCapabilities:
-    """Conservative requirements for future shared execution, not HTTP support.
+    """Limits and options for the prepared batch that an adapter accepts.
 
-    Unknown checkpoint-derived patch/block sizes stay None until runtime loading.
-    execution_options records the exact model policy used by a compatible key.
+    A patch or block size can be None until the adapter loads the checkpoint.
+    The execution options must match the batch key exactly.
     """
 
     max_context: int
@@ -71,8 +71,7 @@ class ExecutionCapabilities:
     def __post_init__(self):
         _integer(self.max_context, 'max_context')
         _integer(self.max_horizon, 'max_horizon')
-        # Reuse compatibility-key validation/canonicalization instead of a
-        # second implementation of quantile/option semantics.
+        # Apply the same quantile and option rules to adapters and requests.
         key = BatchKey('capabilities', 'metadata', 'metadata', 1, 1,
                        self.quantiles, execution_options=self.execution_options)
         object.__setattr__(self, 'quantiles', key.quantile_levels)
@@ -105,32 +104,35 @@ class ExecutionCapabilities:
             raise ValueError('Unsupported execution options')
 
     def workload(self, metadata: BatchRequest) -> Workload:
-        self.validate_key(metadata.key)
-        rows = sum(metadata.group_sizes)
         key = metadata.key
-        patches = (rows * ((key.context_length + self.input_patch_size - 1)
-                           // self.input_patch_size)) if self.input_patch_size else None
-        blocks = ((key.prediction_length + self.output_block_size - 1)
-                  // self.output_block_size) if self.output_block_size else None
-        return Workload(rows, rows * key.context_length,
-                        rows * max(1, len(key.quantile_levels)) * key.prediction_length,
-                        patches, blocks)
+        self.validate_key(key)
+        rows = metadata.row_count
+        patches = blocks = None
+        if self.input_patch_size is not None:
+            patches_per_row = (key.context_length + self.input_patch_size - 1) // self.input_patch_size
+            patches = rows * patches_per_row
+        if self.output_block_size is not None:
+            blocks = (key.prediction_length + self.output_block_size - 1) // self.output_block_size
+        return Workload(
+            rows=rows,
+            context_points=rows * key.context_length,
+            forecast_values=rows * max(1, len(key.quantile_levels)) * key.prediction_length,
+            input_patches=patches,
+            forecast_blocks=blocks,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedRequest:
-    """Row-aligned inputs, before model-specific patching/normalization.
+    """One request before the adapter normalizes the data or creates patches.
 
-    context and observed_mask are [rows, padded context]. context_lengths gives
-    each right-aligned history span (including any missing observations), not its
-    observed count. Mask False covers left padding and missing observations;
-    adapters must mask/replace those context values before numerical operations.
+    context and observed_mask have shape [rows, padded context].
+    Each length includes gaps in the right-aligned history. False marks
+    padding or a missing value. Mask or replace these values before use.
 
-    Inputs must already be on the execution/model device before constructing
-    this object. Validate once during preparation: observed_mask.tolist()
-    synchronizes a GPU mask. Never revalidate in a decode loop. Frozen metadata
-    does not make the underlying tensors immutable;
-    their owner must not mutate them while execution is outstanding.
+    Put both tensors on the model device before construction. Validate once
+    before decoding because observed_mask.tolist() synchronizes the GPU.
+    The tensors remain mutable. Keep them unchanged until execution ends.
     """
 
     metadata: BatchRequest
@@ -146,7 +148,7 @@ class PreparedRequest:
         if not isinstance(self.capabilities, ExecutionCapabilities):
             raise TypeError('capabilities must be ExecutionCapabilities')
         self.capabilities.validate_key(self.metadata.key)
-        rows = sum(self.metadata.group_sizes)
+        rows = self.metadata.row_count
         width = self.metadata.key.context_length
         if tuple(self.context.shape) != (rows, width):
             raise ValueError('context shape must be [prepared rows, context_length]')
@@ -180,10 +182,9 @@ class PreparedRequest:
 
 @dataclass(frozen=True, slots=True)
 class PreparedBatch:
-    """Bind an existing metadata plan to its ordered, uncollated inputs.
+    """Each request occurs once in plan order.
 
-    Adapter execution owns tensor collation; constructing this does not pack
-    tensors or schedule live work. Each request occurs once, in planned order.
+    The adapter combines the tensors when it executes the batch.
     """
 
     plan: BatchPlan
@@ -202,13 +203,13 @@ class PreparedBatch:
             if request.metadata.key != self.plan.key:
                 raise ValueError('request key does not match the batch key')
             if (request.metadata.request_id != part.request_id
-                    or sum(request.metadata.group_sizes) != part.stop - part.start):
+                    or request.metadata.row_count != part.stop - part.start):
                 raise ValueError('request identity/rows do not match the plan')
             if request.capabilities != requests[0].capabilities:
                 raise ValueError('requests must use the same adapter capabilities')
             if _device(request.context) != _device(requests[0].context):
                 raise ValueError('batch inputs must share a device')
-            # The planner owns group-ID assignment; verify group boundaries too.
+            # A row count alone cannot detect a change in group boundaries.
             offset = part.start
             next_group = self.plan.group_ids[offset]
             for count in request.metadata.group_sizes:
@@ -225,7 +226,7 @@ class PreparedBatch:
 
 @dataclass(frozen=True, slots=True)
 class RequestForecast:
-    """Per-request output view; duplicate or absent item IDs remain valid."""
+    """A view of one request's output. Item IDs can repeat or be absent."""
 
     request_id: str
     item_ids: tuple[str | None, ...]
@@ -235,11 +236,11 @@ class RequestForecast:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionResult:
-    """Values in exact planned row order: [rows, requested quantiles, horizon].
+    """Forecasts in plan order with shape [rows, requested quantiles, horizon].
 
-    Point-only output uses one channel and an empty key.quantile_levels tuple.
-    Adapters select/reorder their native channels before returning this result.
-    Values remain on the input/model device until response serialization.
+    The adapter orders the channels as the key specifies. An empty quantile
+    tuple requires one point forecast channel. Keep the result on the input
+    device until serialization.
     """
 
     batch: PreparedBatch
@@ -259,14 +260,17 @@ class ExecutionResult:
             raise ValueError('forecasts must remain on the input/model device')
 
     def split(self) -> dict[str, RequestForecast]:
+        """Return each request's rows and item IDs in their original order."""
         return {
-            part.request_id: RequestForecast(part.request_id, request.item_ids,
-                self.batch.plan.key.quantile_levels, self.values[part.start:part.stop])
+            part.request_id: RequestForecast(
+                part.request_id, request.item_ids,
+                self.batch.plan.key.quantile_levels, self.values[part.start:part.stop],
+            )
             for part, request in zip(self.batch.plan.request_slices, self.batch.requests)
         }
 
 
 class ForecastExecutor(Protocol):
-    """Adapter boundary implemented by #8/#9/#10, consumed by the #11 worker."""
+    """The worker calls this interface when requests share a forecast."""
 
     def execute(self, batch: PreparedBatch) -> ExecutionResult: ...

@@ -1,9 +1,9 @@
-"""Self-contained whole-forecast results across vLLM's tensor-only pooler IO.
+"""Pack one complete forecast into a contiguous uint8 vector for vLLM.
 
-One contiguous uint8 vector contains a versioned header, small JSON response
-metadata, alignment padding, and the exact FP32 forecast bytes. This replaces
-frontend pending maps: aborting a request requires no plugin cleanup callback.
-Importing this module does not import Torch or initialize a model runtime.
+The vector contains a versioned header, JSON metadata, alignment padding
+and the original FP32 bytes. The frontend keeps no pending request state,
+so cancellation needs no plugin callback. Importing this module requires
+no Torch installation.
 """
 
 import json
@@ -37,10 +37,10 @@ def _validate_metadata(data):
 
 
 def encode_result_metadata(item_ids, horizon, quantile_levels) -> bytes:
-    """Validate and bound response metadata before submitting a forecast.
+    """Check the size of the response metadata and encode it as UTF-8.
 
-    Call this during preprocessing as well as when preparing pooler routes, so
-    an oversized item ID is rejected before executing the upstream model.
+    Call this during preprocessing to reject large item IDs before inference.
+    The pooler also uses the encoded metadata to route the result.
     """
     if isinstance(item_ids, (str, bytes)) or isinstance(quantile_levels, (str, bytes)):
         raise ValueError('Forecast result item IDs and quantiles must be sequences')
@@ -66,11 +66,10 @@ def _decode_metadata(encoded):
 
 
 def pack_result(output, metadata: bytes):
-    """Pack FP32 [series, native quantiles, horizon] on its existing device.
+    """Pack an FP32 [series, native quantiles, horizon] tensor on its device.
 
-    Only the small CPU metadata moves to the output device. Forecast data never
-    visits the host here. A strided pooler crop is made contiguous if necessary;
-    concatenation then copies its exact bytes into the returned envelope.
+    Copy the header and metadata to that device. Make the forecast contiguous
+    if necessary, then copy its bytes directly into the result.
     """
     import torch
 
@@ -92,11 +91,10 @@ def pack_result(output, metadata: bytes):
 
 
 def unpack_result(encoded):
-    """Decode a completed CPU envelope and return a zero-copy FP32 payload view.
+    """Return (output, item_ids, horizon, quantile_levels) from a CPU result.
 
-    Returns ``(output, item_ids, horizon, quantile_levels)``. vLLM performs the
-    device-to-host transfer; this function rejects GPU tensors rather than
-    introducing an implicit synchronization or copy in response formatting.
+    vLLM copies the result to the CPU. Reject GPU inputs to avoid an implicit
+    transfer. The FP32 output shares storage with the byte vector.
     """
     import torch
 

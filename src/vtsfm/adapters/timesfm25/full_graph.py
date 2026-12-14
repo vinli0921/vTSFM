@@ -1,11 +1,10 @@
 # Copyright 2026 vTSFM contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental fixed-shape complete forecasts, eager or one CUDA graph.
+"""Run a complete fixed-shape forecast eagerly or with one CUDA graph.
 
-Finite equal-length contiguous CUDA FP32 inputs only. The optimized stepper owns
-all numerical operations. These private subclasses freeze cache geometry and
-remove prefill scalar readbacks. The serving policy uses this owner for its
-fixed shape.
+Both modes require finite, equal-length histories in a contiguous CUDA FP32
+tensor. The steppers fix the cache layout before capture and avoid reading
+CUDA scalars on the CPU during prefill.
 """
 
 import time
@@ -45,7 +44,7 @@ class _FrozenArena(PagedCacheArena):
 
 class _DenseStepper(TimesFMStepper):
     def _block_decode_forward(self, states, inputs, masks, cache_groups, positions):
-        # Keep eager and captured graph controls on the same historical KV path.
+        # Keep the original KV operations in both modes for a matched comparison.
         return block_decode_forward(self.model, inputs, masks, cache_groups, positions,
                                     optimize_cache=False)
 
@@ -55,8 +54,8 @@ class _DenseStepper(TimesFMStepper):
 
 
 class _PagedStepper(PagedTimesFMStepper):
-    # Frozen calls route through explicit attention. The ordinary model must
-    # retain its own attention for serialized eager fallback in serving.
+    # Pass the attention backend explicitly so eager fallback can still use
+    # the model's original attention method.
     _patch_attention = False
 
     _arena_type = _FrozenArena
@@ -79,9 +78,9 @@ class _PagedStepper(PagedTimesFMStepper):
             raise
 
     def initialize(self, context, horizon):
-        # CPU-only append bookkeeping is used while tracing/eager execution.
-        # Replay instead reruns captured GPU counter initialization and overwrites
-        # every valid KV prefix before it is read. Leases remain pinned.
+        # Track writes on the CPU during eager execution and capture. Replay
+        # resets the GPU counters and overwrites each valid KV prefix before
+        # reading it. Keep the page leases for the lifetime of the graph.
         for lease in self.arena._leases.values():
             lease.positions.clear()
         state = TimesFMStepper.initialize(self, context, horizon)
@@ -116,19 +115,20 @@ class _PagedStepper(PagedTimesFMStepper):
         return groups, position, num_masked, (identities, starts, (inputs.shape[1],) * cursor)
 
     def _free(self, state):
-        # Completion retires only the Python trace state. Graph leases cannot be
-        # freed/reused until FixedForecast destroys the graph and closes arena.
+        # Release only the Python state. FixedForecast must destroy the graph
+        # before the arena can release the pages.
         self._routes.pop(id(state), None)
 
 
 class FixedForecast:
-    """One fixed B/C/H numerical forecast, with independent owned outputs.
+    """Manage one forecast shape and return a separate output for each call.
 
-    ``run`` includes finite-input validation, device-to-device input staging and
-    output cloning in both modes. Shape, horizon, cache plans and leases are
-    frozen at construction. The graph contains outer normalization, batched
-    sign prefill, all continuation blocks, both heads and quantile postprocessing.
-    Capture/setup and persistent slot ownership are outside steady-state timing.
+    Setup fixes the row count, context length, horizon, cache plans and leases.
+    The graph includes normalization, prefill for both signs, all continuation
+    blocks, both output heads and quantile processing.
+
+    Measure setup and capture separately. In both modes, steady-state timing
+    includes input validation, the device-to-device copy and the output clone.
     """
 
     @torch.inference_mode()
@@ -169,7 +169,7 @@ class FixedForecast:
                 for _ in range(warmups):
                     self.static_output = self._body()
                 self.stream.synchronize()
-                # Warmups were the last executed work. Capture only records it.
+                # Capture records operations without executing them.
                 needs_sync = False
                 self.setup['warmup_seconds'] = time.perf_counter() - warm_start
                 self.setup['fixed_pool_bytes'] = self.stepper.arena.cache_bytes if backend == 'paged' else 0
@@ -196,7 +196,7 @@ class FixedForecast:
                 try:
                     self.static_output = self._body()
                 except BaseException as error:
-                    # CUDA still has to end capture, which can raise on its own.
+                    # Preserve the first error if CUDA also fails to end capture.
                     body_error = error
         except BaseException as error:
             graph = None
@@ -222,10 +222,8 @@ class FixedForecast:
             self.stepper.release(state)
 
     def _prefill_quantiles(self, context, padding, horizon):
-        # Follow pinned TimesFM decode() up to the output of prefill. With no
-        # autoregressive steps the cache starts at Python-known position zero.
-        # The shared prefill helper removes that host scalar read and keeps
-        # native attention on the same batch and contiguous dense KV layout.
+        # Prefill starts at index zero. Use that index to avoid reading a
+        # CUDA scalar during capture. Keep the native batch size and dense KV layout.
         model = self.runtime.model
         rows = context.shape[0]
         inputs = context.reshape(rows, -1, model.p)
@@ -249,7 +247,7 @@ class FixedForecast:
 
     @torch.inference_mode()
     def run(self, context, *, prevalidated=False):
-        """Run one forecast; a serving caller may have already checked finiteness."""
+        """Run one forecast. Set ``prevalidated`` only after checking that all values are finite."""
         if self._closed:
             raise ValueError('Full-forecast owner is closed')
         if (not isinstance(context, torch.Tensor) or tuple(context.shape) != self.shape
@@ -275,6 +273,7 @@ class FixedForecast:
         return output
 
     def close(self):
+        """Finish pending work and destroy the graph before releasing its buffers and pages."""
         self._close(synchronize=True)
 
     def _close(self, *, synchronize):

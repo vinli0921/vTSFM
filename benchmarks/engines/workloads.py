@@ -36,8 +36,8 @@ def chiller_cases(adapter, path, batch_cap):
     digest = hashlib.sha256(content).hexdigest()
     if digest != CHILLER_SHA256:
         raise ValueError(f'Unexpected Chiller 6 fixture SHA256 {digest}; expected {CHILLER_SHA256}')
-    # The benchmark's original parsing/sorting logic accepts an AOB_ROOT.
-    # Keep that logic when the pinned file is staged without its full checkout.
+    # Override only the file path. This keeps the same parser and sort order
+    # when the fixture is available without the full AssetOpsBench checkout.
     with patch.object(workload, 'data_path', return_value=path):
         source = workload.load_series()
     if not len(source) or not np.isfinite(source).all():
@@ -111,7 +111,7 @@ def metropt_long_cases(data_dir, batch_cap):
 
 
 def _timesfm_launch_policies(cases, limits):
-    """Exercise public launch validation and standalone block-call admission."""
+    """Check launch limits for both modes and verify block admission for each case alone."""
     from vtsfm.cli import build_vllm_command
     from vtsfm.stepping import BlockRequest, CONTINUOUS_ENV, plan_block_calls
 

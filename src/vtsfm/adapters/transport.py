@@ -1,8 +1,8 @@
-"""CPU-safe wire metadata for one whole-forecast request per placeholder.
+"""Transport one forecast request per multimodal item.
 
-vLLM owns field batching and host-to-device copies. Numerical contexts remain
-separate, unnormalized [series, time] tensors, including their left NaN padding.
-This boundary transports requests; it does not collate model execution.
+vLLM batches the fields and copies contexts to the model device. Each
+[series, time] tensor keeps its original values and left NaN padding.
+The worker decides which requests can share a model call.
 """
 
 from dataclasses import dataclass
@@ -44,7 +44,7 @@ def _validate_metadata(data):
 
 
 def encode_metadata(request_id, item_ids, context_lengths, horizon, quantile_levels) -> bytes:
-    """Encode small CPU metadata; never serialize the numerical context here."""
+    """Encode the request fields as UTF-8 bytes. Keep the context separate."""
     data = dict(version=1, request_id=request_id, item_ids=list(item_ids),
                 context_lengths=list(context_lengths), horizon=horizon,
                 quantile_levels=list(quantile_levels))
@@ -53,7 +53,7 @@ def encode_metadata(request_id, item_ids, context_lengths, horizon, quantile_lev
 
 
 def decode_metadata(encoded) -> dict:
-    """Decode the small CPU field, also used to identify cached worker slots."""
+    """Read a CPU byte vector and validate its request fields."""
     if (str(getattr(encoded, 'device', 'cpu')) != 'cpu'
             or str(encoded.dtype).removeprefix('torch.') != 'uint8'
             or len(encoded.shape) != 1):
@@ -67,11 +67,10 @@ def decode_metadata(encoded) -> dict:
 
 
 def decode_requests(context, request_metadata) -> tuple[TransportRequest, ...]:
-    """Read vLLM batched fields: stacked tensors if shapes match, lists otherwise.
+    """Read requests in transport order. Worker slots can have a different order.
 
-    Contexts stay on their existing execution device. Metadata must stay on CPU
-    (the processor sets keep_on_cpu=True); only this small byte tensor is read.
-    The returned order is transport order, not a guarantee about pooling slots.
+    vLLM stacks tensors with equal shapes and keeps other tensors in lists.
+    Contexts stay on the model device. Only the metadata must be on the CPU.
     """
     contexts, metadata = list(context), list(request_metadata)
     if not contexts or len(contexts) != len(metadata):

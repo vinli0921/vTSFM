@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def arrival_offsets(count, scenario, *, sparse_interval=1.0, saturated_interval=0.001,
                     burst_size=16, burst_interval=0.25):
-    """Absolute offered times; arrival generation never waits for responses."""
+    """Return arrival times in seconds from replay start, independent of response times."""
     if type(count) is not int or count < 1 or type(burst_size) is not int or burst_size < 1:
         raise ValueError('count and burst_size must be positive integers')
     if any(not math.isfinite(value) or value < 0 for value in
@@ -42,10 +42,10 @@ def arrival_offsets(count, scenario, *, sparse_interval=1.0, saturated_interval=
 
 
 def case_indices(count, scenario, case_count=4):
-    """Include homogeneous saturation and fixed mixed arrivals/departures.
+    """Select a case for each arrival before timing starts.
 
-    The burst trace interleaves long/short forecasts and context sizes before
-    any measurement is taken; the exact assignments are saved in the manifest.
+    Saturation repeats the last case. Bursts mix context lengths and forecast
+    horizons in a fixed order. The manifest records the order for each scenario.
     """
     if count < 1 or case_count < 1:
         raise ValueError('count and case_count must be positive')
@@ -60,7 +60,10 @@ def case_indices(count, scenario, case_count=4):
 
 
 def summarize(samples, elapsed):
-    """Keep rejection/error counts beside latency; report accepted throughput."""
+    """Calculate throughput and latency for completed requests.
+
+    Use the full replay time for throughput. Count rejections and failures separately.
+    """
     if elapsed <= 0 or not math.isfinite(elapsed):
         raise ValueError('elapsed must be finite and positive')
     completed = [sample for sample in samples if sample['status'] == 'passed']
@@ -87,10 +90,10 @@ def _canonical(identity):
 
 
 def queue_delays(path, samples):
-    """Correlate explicit admission/scheduling timestamps, never infer GPU queue time.
+    """Measure the time from engine enqueue to the first scheduled block.
 
-    Trace events can identify one request through request_id or multiple through
-    request_ids. A wire_request_ids list takes precedence over internal IDs.
+    Match trace events by wire_request_ids, then by request_ids or request_id.
+    Do not use these timestamps to estimate time in the GPU queue.
     """
     entered, first = {}, {}
     if not Path(path).exists():
@@ -125,11 +128,11 @@ def queue_delays(path, samples):
 
 def replay(url, arrivals, *, model, request_prefix, monitor=None, send=None, timeout=120,
            cancel=None, record_path=None):
-    """Replay pre-encoded bodies; one worker per arrival prevents closed-loop throttling.
+    """Send pre-encoded requests on schedule without waiting for earlier replies.
 
-    Latency starts immediately before HTTP submission and ends after JSON decode.
-    Offered sojourn additionally includes dispatch lateness, recorded separately.
-    Errors remain in raw samples. No success-dependent cancellation hides tail work.
+    Measure latency from HTTP submission through JSON decoding. Measure sojourn
+    time from the scheduled arrival. Record dispatch delay separately.
+    Keep errors in the samples and wait for all requests to finish.
     """
     if not arrivals:
         raise ValueError('At least one arrival is required')
@@ -195,7 +198,7 @@ def replay(url, arrivals, *, model, request_prefix, monitor=None, send=None, tim
                 samples.append(future.result())
     except BaseException as error:
         interrupted = error
-        # Stop the owned service before draining clients blocked in its HTTP call.
+        # Stop only this server so blocked HTTP clients can exit.
         if cancel is not None:
             cancel()
         raise
@@ -226,7 +229,7 @@ def replay(url, arrivals, *, model, request_prefix, monitor=None, send=None, tim
 
 
 def _queue_counter(url):
-    """Optional built-in metric fallback for mean server queue delay."""
+    """Read queue time counters and request counts from vLLM metrics."""
     import requests
     with requests.Session() as session:
         session.trust_env = False
@@ -263,7 +266,7 @@ def _allocator_stats(url, *, reset=False):
 
 
 def _drain_requests(url, path, timeout=30.):
-    """Record an empty engine and worker before primary counters/allocator peaks."""
+    """Verify that the engine and worker have no warmup requests before timing."""
     import requests
 
     began = time.monotonic()
@@ -300,9 +303,8 @@ def _drain_requests(url, path, timeout=30.):
 
 
 def _cases(data_dir, count):
-    # This is a serving workload, not an observed-label accuracy task. The
-    # fixture has no fully observed 513/1024-step future span; requiring one
-    # would incorrectly prevent timing those supported forecasting horizons.
+    # The fixture lacks complete future observations for 513 and 1,024 steps.
+    # These cases measure serving performance only. They need no future labels.
     from .model_evaluation import _assetops_data
     from .prepare_data import COLUMNS
 
@@ -444,7 +446,8 @@ def main(argv=None):
             control.trust_env = False
             child = owner.spawn(command, environment, 'server')
             wait_ready(child, url, control, timeout=180)
-            # Both passes warm the same cases; numerical checks are outside replay.
+            # Warm up the same cases before each replay. The first mode supplies
+            # the reference forecasts for all later checks.
             for index, case in enumerate(cases):
                 response = control.post(url + '/pooling', json={
                     'model': spec.model_id, 'task': 'plugin', 'data': case['data']}, timeout=args.warmup_timeout)
@@ -474,7 +477,7 @@ def main(argv=None):
             with server(mode, directory / 'primary', False) as (owner, child, trace):
                 for scenario in scenarios:
                     if args.warmup_requests:
-                        # Exercise shared cohorts before capturing primary counters/peaks.
+                        # Warm up with the scenario's arrival pattern before resetting memory peaks.
                         warmup_path = directory / f'warmup-{scenario}.json'
                         warmup = replay(url, make_arrivals(scenario, args.warmup_requests),
                             model=spec.model_id, request_prefix=f'warmup-{mode}-{scenario}',

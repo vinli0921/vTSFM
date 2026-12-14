@@ -1,4 +1,4 @@
-"""Whole-forecast pooling, following the Chronos plugin's execution pattern."""
+"""Run numerical forecasts through the vLLM pooling interface."""
 
 import os
 import uuid
@@ -24,11 +24,11 @@ from .routing import order_requests, validate_forecast
 
 
 class ForecastPooler(Pooler):
-    """Crop padded forecasts and attach their small, self-describing IO metadata.
+    """Remove the padding and pack a result for each worker slot.
 
-    Forward and pooling run consecutively in the pinned eager V1 worker. Only
-    CPU metadata is retained between them; pooling consumes it once, including
-    on failure. GPU outputs live in the returned tensor, never in a pending dict.
+    In eager V1, pooling immediately follows the forward pass. Only the CPU
+    routing data persists in the pooler. Each call consumes it once, even
+    if the call fails.
     """
 
     def __init__(self):
@@ -58,11 +58,14 @@ class ForecastPooler(Pooler):
                 for index, (rows, horizon, metadata) in enumerate(routes)]
 
 
-# Attention stays inside the upstream model; vLLM does not manage its KV cache.
+# The model manages its own attention and KV cache.
 @attn_type('attention_free')
 class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
-    """Runtime owns `model` and `forecast(context, horizon)`; context is left-NaN-padded
-    [series, time], and output is [series, adapter quantiles, horizon]."""
+    """Run forecasts in worker slot order.
+
+    The adapter receives [series, time] values with NaN padding on the left.
+    It returns [series, native quantiles, horizon] on the model device.
+    """
     supports_multimodal_raw_input_only = True
     is_pooling_model = True
     packed_modules_mapping = {}
@@ -135,8 +138,7 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
         if limits is not None:
             costs = [self.admission_cost(len(request.item_ids), request.context.shape[1], request.horizon)
                      for request in requests]
-            # Frontend admission + startup slot checks guarantee these bounds.
-            # These assertions protect internal callers, not normal overload handling.
+            # Direct engine calls can bypass the frontend admission checks.
             for cost in costs:
                 limits.validate_request(cost)
             if len(requests) > limits.max_scheduled_requests or forward_resident_bytes(costs) > limits.max_forward_bytes:
@@ -149,7 +151,6 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
             forecasts = (self.runtime.forecast(request.context, request.horizon) for request in requests)
         outputs = []
         for request, forecast in zip(requests, forecasts, strict=True):
-            # Keep the shared output boundary explicit for each tensor runtime.
             output = forecast.to(request.context.device)
             validate_forecast(request, output, len(self.settings.quantiles))
             outputs.append(output)
@@ -196,15 +197,13 @@ class ForecastIOProcessor(IOProcessor):
         item_ids = [item.get('item_id') for item in inputs]
         # Reject oversized output metadata here, before submitting GPU work.
         encode_result_metadata(item_ids, horizon, levels)
-        # parse_request supplies FP32 arrays, so asarray is a no-op there. Row
-        # copies stay in NumPy; one from_numpy call avoids torch.tensor(list).
+        # Pad the FP32 rows in NumPy so Torch can share one array.
         targets = [np.asarray(item['target'], dtype=np.float32) for item in inputs]
         context = np.full((len(targets), max(map(len, targets))), np.nan, dtype=np.float32)
         for row, target in zip(context, targets):
             row[len(row) - len(target):] = target
         context = torch.from_numpy(context)
-        # HTTP headers can repeat and offline calls omit IDs. Each numerical
-        # payload therefore needs an invocation ID independent of either case.
+        # HTTP request IDs can repeat. Offline calls can omit them.
         identity = f'{request_id or "vtsfm"}:{uuid.uuid4().hex}'
         metadata = encode_metadata(identity, item_ids,
             [len(item['target']) for item in inputs], horizon, levels)
@@ -220,5 +219,4 @@ class ForecastIOProcessor(IOProcessor):
         output, item_ids, horizon, levels = unpack_result(model_output[0].outputs.data)
         if horizon > self.settings.max_horizon or any(q not in self.settings.quantiles for q in levels):
             raise ValueError('Forecast result metadata does not match adapter settings')
-        # vLLM wraps plugin data with the HTTP request ID and creation time.
         return format_predictions(output, item_ids, levels, horizon, self.settings)

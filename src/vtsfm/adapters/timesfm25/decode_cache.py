@@ -1,9 +1,9 @@
-"""Call-local, copy-only CUDA append/pack for independent dense decode caches.
+"""Append and gather K/V for independent dense CUDA caches during decode.
 
-Attention still uses the native masks and FP32 kernel. Only new K/V patches are
-written into owned caches; full-width gathers go into scratch reused across the
-layers of one forward. Prefill, CUDA graphs and unequal capacities stay on the
-reference path. No pointer table or scratch is retained by a request or model.
+Write only new patches to each request's cache. Gather the full cache width
+for the native FP32 attention kernel and its masks. All layers reuse the
+same scratch buffers and pointer table for one forward pass. Prefill, CUDA
+graphs and caches with different capacities use the reference implementation.
 """
 
 import torch
@@ -23,9 +23,8 @@ class _DecodeCachePack:
                     layer_rows.append((key.data_ptr() + row * key.stride(0) * 4,
                                        value.data_ptr() + row * value.stride(0) * 4, start))
             pointers.append(layer_rows)
-        # This is the sole metadata H2D copy, once per forward rather than layer.
-        # Blocking staging keeps the host source alive through its copy. The
-        # device table and scratch then live on the caller's executing stream.
+        # Copy the table once per forward pass. A blocking copy keeps the host
+        # data alive until the transfer ends. Use the caller's CUDA stream.
         self.pointers = torch.tensor(pointers, dtype=torch.int64, device='cpu').to(inputs.device)
         self.scratch = torch.empty((2, self.rows, self.capacity, self.heads, self.dim),
                                    device=inputs.device, dtype=torch.float32)
@@ -39,12 +38,12 @@ class _DecodeCachePack:
 
 
 def prepare_decode_cache_pack(groups, inputs):
-    """Return CUDA FP32 packing scratch or ``None`` for the reference path.
+    """Prepare CUDA FP32 buffers or return ``None`` to use the reference path.
 
-    ``groups`` has the validated ``(row_slice, layer_caches, CPU_write_position)``
-    structure from block_decode. Metadata is O(layers * rows); scratch is exactly
-    two packed K/V buffers, the same payload as the reference's two ``cat`` calls.
-    Row-strided views of owned caches are supported; each row must be dense.
+    Each group contains ``(row_slice, layer_caches, CPU_write_position)``.
+    Rows can have gaps between them, but each row must be contiguous.
+    The pointer table has one entry per layer and row. The two scratch
+    buffers use the same space as the two reference ``cat`` results.
     """
     if inputs.device.type != 'cuda' or inputs.dtype != torch.float32:
         return None

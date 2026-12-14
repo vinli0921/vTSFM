@@ -1,7 +1,7 @@
-"""Benchmark-only CUDA allocator counters for a vLLM worker extension.
+"""Read CUDA memory counters from a benchmark worker.
 
-Use --worker-extension-cls vtsfm.benchmark_memory.MemoryMetrics and invoke methods through
-the development /collective_rpc endpoint only at benchmark point boundaries.
+Set --worker-extension-cls vtsfm.benchmark_memory.MemoryMetrics.
+Call the development /collective_rpc endpoint only between measurements.
 """
 
 import torch
@@ -51,9 +51,8 @@ class MemoryMetrics:
         torch.cuda.empty_cache()
         return self.bench_memory_stats()
 
-
     def bench_request_state(self):
-        """Live numerical-worker request/slot counts; no allocator reset or tracing."""
+        """Count active requests and slots without resetting the allocator."""
         runner = self.model_runner
         state = {'worker_requests': len(runner.requests),
                  'worker_slots': runner.input_batch.num_reqs}
@@ -63,21 +62,21 @@ class MemoryMetrics:
         return state
 
     def bench_timesfm_forecast(self):
-        """Experimental fixed-owner counters from the model that serves /pooling."""
+        """Read the fixed TimesFM forecast counters from the serving model."""
         return self.model_runner.get_model().fixed_forecast_snapshot()
 
     def bench_toto_block_graph_stats(self):
-        """Untimed routing counters for the experimental Toto block owner."""
+        """Return the Toto block counters or an empty dictionary if unavailable."""
         stepper = getattr(self.model_runner.get_model(), 'stepper', None)
         snapshot = getattr(stepper, 'graph_snapshot', None)
         return snapshot() if snapshot is not None else {}
 
     def bench_toto_forecast(self):
-        """Experimental Toto CUDA graph counters from the model that serves /pooling."""
+        """Read the Toto CUDA Graph counters from the serving model."""
         return self.model_runner.get_model().fixed_forecast_snapshot()
 
     def bench_toto_compile_scope(self):
-        """Get the worker's actual Toto compile target for an untimed diagnostic."""
+        """Identify the methods that Torch compiled in the Toto worker."""
         import inspect
         from vtsfm.adapters.toto2 import fast_scaling
 

@@ -1,4 +1,4 @@
-"""Batch sktime Toto-2 origins with matching native padding and decode schedules."""
+"""Group compatible calibration origins for the sktime Toto-2 forecaster."""
 
 from dataclasses import dataclass
 import math
@@ -10,12 +10,11 @@ from sktime.forecasting.base import ForecastingHorizon
 
 @dataclass(frozen=True)
 class TotoCalibrationBatcher:
-    """Reuse the cached native model and sktime's exact context alignment.
+    """Reuse the cached model and preserve the context alignment from sktime.
 
-    Group only equal aligned contexts, mask paths, seeds and full output-patch
-    counts. Other forecasters or unsupported shapes retain their serial calls.
-    The point budget bounds aligned input and dense quantile output values;
-    individual oversized origins use the native serial path.
+    Group origins with the same aligned width, mask path, seed and output
+    patch count. Count aligned inputs and dense quantile outputs against the
+    point limit. Run unsupported or oversized forecasts separately.
     """
 
     max_batch_points: int = 1_048_576
@@ -52,7 +51,7 @@ class TotoCalibrationBatcher:
                 import torch
                 from sktime.forecasting.toto2 import _CachedToto2Forecaster
 
-                # Keep sktime's seed-before-load order for the first lookup.
+                # Match sktime by setting the seed before the first load.
                 torch.manual_seed(fc._seed)
                 models[key] = _CachedToto2Forecaster(key=key,
                     model_path=fc.model_path, device=fc._device).load_from_checkpoint()

@@ -1,4 +1,4 @@
-"""CPU-safe selection of worker-local experimental numerical precision."""
+"""Select the numerical precision for one worker."""
 
 import os
 
@@ -21,10 +21,10 @@ def validate_precision(adapter: str, precision: str | None) -> str | None:
 
 
 def configure_precision(adapter: str, precision: str | None = None) -> str:
-    """Set a dedicated model worker's matmul policy before its first forecast.
+    """Set matrix multiplication precision before the first forecast.
 
-    The server owns one adapter and precision per worker. This is not a
-    per-request switch: Torch's FP32 matmul setting is process-global.
+    Torch applies the setting to the entire process. All requests in the
+    worker must use the same precision.
     """
     if precision is None:
         precision = os.environ.get(PRECISION_ENV)

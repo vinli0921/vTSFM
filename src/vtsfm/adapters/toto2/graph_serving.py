@@ -19,6 +19,7 @@ class TotoForecastGraph:
 
     @torch.inference_mode()
     def warm(self, runtime):
+        """Warm up and capture the configured forecast once before serving requests."""
         with self.lock:
             if self.graph is not None:
                 return
@@ -30,9 +31,9 @@ class TotoForecastGraph:
             if self.shape[-1] <= DECODE_BLOCK_SIZE:
                 self._capture(runtime, device)
                 return
-            # Multi-block forecasts reuse model-owned KV buffers. The graph
-            # holds captured pointers even when an eager fallback needs a new
-            # cache, so retain the graph cache separately until graph teardown.
+            # A multi-block forecast reuses the model's KV buffers. Eager
+            # fallback can replace them. Keep the captured buffers alive
+            # until graph teardown so their addresses stay valid.
             model = runtime.model
             eager_cache, eager_key = model._kv_cache, model._kv_cache_key
             model._kv_cache = model._kv_cache_key = None
@@ -69,12 +70,18 @@ class TotoForecastGraph:
                 'allocated_delta_bytes': torch.cuda.memory_allocated(device) - allocated_before,
                 'reserved_delta_bytes': torch.cuda.memory_reserved(device) - reserved_before,
             }
-        # Publish only a complete capture. A failed startup retains no owner buffers.
+        # Keep the buffers only after capture succeeds.
         self.device, self.stream = device, stream
         self.context, self.observed, self.output = context, observed, output
         self.graph, self.setup = graph, setup
 
     def try_forecast(self, context, observed, horizon):
+        """Replay for an exact shape match or return None for eager execution.
+
+        Supply FP32 values and a boolean mask of shape [rows, width] on the
+        capture device. The width includes left padding. Each replay returns
+        its own [rows, 9, horizon] tensor.
+        """
         with self.lock:
             if (*context.shape, horizon) != self.shape:
                 self.fallbacks += 1
@@ -94,7 +101,7 @@ class TotoForecastGraph:
                 self.context.copy_(context)
                 self.observed.copy_(observed)
                 self.graph.replay()
-                # Pooling can outlive this call. The next replay will overwrite the static output.
+                # Pooling can still use this result when the next replay overwrites the buffer.
                 output = self.output.clone()
             caller.wait_stream(self.stream)
             output.record_stream(caller)
@@ -102,6 +109,7 @@ class TotoForecastGraph:
             return output
 
     def snapshot(self):
+        """Return setup costs and the number of model calls that used replay or fallback."""
         with self.lock:
             return {
                 'mode': 'cuda-graph', 'shape': self.shape, 'setup': self.setup,

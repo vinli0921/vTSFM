@@ -1,8 +1,7 @@
-"""Pinned vLLM V1 worker bridge; imported only in a serving environment.
+"""Read the current request order from the vLLM V1 worker.
 
-vLLM owns scheduling, slot compaction, execution and result association. Its
-pooling metadata omits IDs, so a load-time callback exposes the current slot
-order to our model. No vLLM source file or runner method is patched.
+Pooling metadata omits request IDs. A callback reads the slots after
+vLLM schedules requests and compacts the batch.
 """
 
 import vllm
@@ -14,7 +13,7 @@ from vtsfm.config import VLLM_VERSION
 
 
 def slot_request_ids(runner):
-    """Return original numerical IDs in current worker order; None for profiling."""
+    """Return numerical request IDs in slot order or None during profiling."""
     if runner.input_batch.num_reqs == 0:
         return None
     result = []

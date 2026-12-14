@@ -33,13 +33,13 @@ class TotoRuntime:
             self._precision_handles = prepare_native_bf16(
                 self.model, RMSNorm, RotaryProjection, attention_type=SelfAttention)
         else:
-            # FP32 and TF32: vLLM builds the model on CUDA, whose sin/cos can differ from the official CPU-built rotary tables by one ulp (#85).
+            # Match the native CPU rotary tables for FP32 and TF32. CUDA
+            # sine and cosine values can differ by one ulp (#85).
             from toto2.model import RotaryProjection
             from .precision import prepare_native_rotary_tables
 
             prepare_native_rotary_tables(self.model, RotaryProjection)
-        # Inference-only unit-scaling shims (#74); set
-        # VTSFM_TOTO_FAST_UNIT_SCALING=0 to keep the upstream autograd wrappers.
+        # Set VTSFM_TOTO_FAST_UNIT_SCALING=0 to keep the native autograd wrappers (#74).
         self.fixed_forecast = None
         self.fast_unit_scaling = self.unit_scaling_mode != '0'
         if self.fast_unit_scaling:
@@ -48,20 +48,27 @@ class TotoRuntime:
                     and set(installed) != set(fast_scaling.PINNED_SCALE_SOURCES)):
                 raise ValueError('Toto CUDA graphs require both pinned unit-scaling sources')
         if scope == 'whole':
-            # Both single-request forecast() and cross-request execute() call this
-            # tensor boundary, including mask preparation and recursive decoding.
+            # Both single and fused calls share mask preparation and recursive decoding.
             compile_method(self, '_forecast')
         elif mode == 'compile':
             compile_model(self.model)
 
     @torch.inference_mode()
     def forecast(self, context, horizon):
+        """Forecast independent histories and return [rows, 9, horizon] on the model device.
+
+        Supply FP32 histories of shape [rows, width] with NaN padding on the left.
+        """
         context = context.to(device=next(self.model.parameters()).device, dtype=torch.float32)
         return self._run_forecast(context, torch.isfinite(context), horizon)
 
     @torch.inference_mode()
     def execute(self, batch: PreparedBatch) -> ExecutionResult:
-        """Forecast all prepared rows in one call; returns [rows, requested quantiles, horizon]."""
+        """Forecast independent rows in one call on the model device.
+
+        The result contains [rows, requested quantiles, horizon] values
+        in the original row order.
+        """
         key = batch.plan.key
         if (key.adapter, key.model_id, key.model_revision) != (TOTO2.name, MODEL_ID, MODEL_REVISION):
             raise ValueError('Batch key does not match the Toto checkpoint')
@@ -69,13 +76,13 @@ class TotoRuntime:
         capabilities.validate_key(key)
         if batch.requests[0].capabilities != capabilities:
             raise ValueError('Prepared batch must use the Toto execution capabilities')
-        # Multi-row groups would let Toto's variate attention mix independent series.
+        # A group with multiple rows lets variate attention mix independent series.
         if any(size != 1 for request in batch.requests for size in request.metadata.group_sizes):
             raise ValueError('Toto execution requires independent single-row groups')
         if batch.requests[0].context.device != next(self.model.parameters()).device:
             raise ValueError('Prepared Toto inputs must be on the model device')
 
-        # Crop extra left padding so a wider prepared width matches the isolated forecast.
+        # Remove extra left padding to match the width of the isolated forecast.
         length = max(n for request in batch.requests for n in request.context_lengths)
         context = torch.cat([request.context[:, -length:] for request in batch.requests])
         observed = torch.cat([request.observed_mask[:, -length:] for request in batch.requests])
@@ -94,7 +101,10 @@ class TotoRuntime:
         return self._forecast(context, observed, horizon)
 
     def _forecast(self, context, observed, horizon):
-        """[rows, width] values and mask on the model device -> [rows, 9, horizon]."""
+        """Run Toto on [rows, width] values and a mask on the model device.
+
+        Return a compact [rows, 9, horizon] tensor.
+        """
         inputs = self._forecast_inputs(context, observed)
         with fast_scaling.fast_unit_scaling(self.fast_unit_scaling, mode=self.unit_scaling_mode):
             quantiles = self.model.forecast(inputs, horizon=horizon, decode_block_size=DECODE_BLOCK_SIZE)
@@ -102,8 +112,8 @@ class TotoRuntime:
 
     def _forecast_inputs(self, context, observed):
         left = -context.shape[-1] % self.model.config.patch_size
-        # Zero unobserved values like upstream's nan_to_num inputs; Toto forces the
-        # final context patch to observed, so filler there would leak in otherwise.
+        # Match native nan_to_num by setting unobserved values to zero.
+        # Toto treats the final context patch as observed, including any padding.
         target = F.pad(context.masked_fill(~observed, 0), (left, 0))
         mask = F.pad(observed, (left, 0), value=False)
         # One variate per batch element keeps every row an independent series.
@@ -112,14 +122,14 @@ class TotoRuntime:
 
 
 def _forecast_output(quantiles):
-    # Upstream returns [9 quantiles, rows, variates, horizon]. The FP32 return
-    # owns only the requested horizon, even if the upstream crop is contiguous.
+    # Convert [9, rows, variates, horizon] to [rows, 9, horizon]. Copy even
+    # a contiguous slice so the FP32 result retains only the requested horizon.
     return quantiles[:, :, 0, :].permute(1, 0, 2).to(
         dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
 
 
 def compile_model(model):
-    """Compile the transformer, retaining native unit-scaling and attention math."""
+    """Compile the transformer and preserve native unit scaling and attention arithmetic."""
     from dd_unit_scaling import RMSNorm
     from toto2.model import GatedLinearUnitFeedForwardNetwork, SelfAttention
 
@@ -146,7 +156,7 @@ def compile_model(model):
 def _native_residual_forward(layer):
     # Derived from Datadog Toto's SelfAttentionTransformerLayer.forward,
     # Copyright 2026 Datadog, Inc., Apache-2.0 (pinned upstream in spec.py).
-    # Only residual_add stays native: fusion otherwise changes BF16 rounding.
+    # Keep residual_add native because fusion changes BF16 rounding.
     from dd_unit_scaling import functional as U
 
     residual_add = torch.compiler.disable(U.residual_add, recursive=True)

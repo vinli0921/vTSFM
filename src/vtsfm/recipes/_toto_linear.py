@@ -1,7 +1,7 @@
-"""Scoped native GEMM geometry for independent Toto calibration origins.
+"""Keep the native matrix size for each Toto calibration origin.
 
-Imported only for an actual multi-origin forecast. Larger FP32 GEMMs can round
-differently from native single-origin calls, which affects small residuals.
+Larger FP32 matrix products can round differently and change small
+residuals. Import this module only for forecasts with multiple origins.
 """
 
 import torch
@@ -14,11 +14,11 @@ class _OriginLinearShapeError(ValueError):
 
 
 class _OriginLinearMode(TorchFunctionMode):
-    """Keep each origin's contiguous linear input without changing the model.
+    """Run each linear projection on contiguous rows for one origin at a time.
 
-    Toto retains origins along dimension zero, including variate layers that
-    flatten it with time. Splitting equally restores each native GEMM shape.
-    The mode stack is thread-local; other calls and threads retain their paths.
+    Toto keeps origins on axis zero, even when it combines that axis with
+    time. Equal splits restore the native matrix size. The mode applies
+    only to the current thread.
     """
 
     def __init__(self, num_origins):
@@ -39,7 +39,7 @@ class _OriginLinearMode(TorchFunctionMode):
             raise _OriginLinearShapeError('Linear inputs must preserve independent origin groups')
         outputs = []
         for part in inputs.split(inputs.shape[0] // self.num_origins, dim=0):
-            # Calls inside this handler forward to the next mode, not this one.
+            # Torch passes these calls to the next mode on the stack.
             if args:
                 outputs.append(func(part.contiguous(), *args[1:], **kwargs))
             else:
