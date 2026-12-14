@@ -105,6 +105,23 @@ def test_flip_summary_keeps_packed_misses_separate_from_split_linear(tmp_path):
             assert run['job_type'] == 'optimized'
 
 
+def test_timesfm_direct_and_http_identify_the_same_native_reference(tmp_path):
+    native = dict(model_id='timesfm', model_revision='weights')
+    save(tmp_path / 'timesfm-flip-decode/flip.json', revision='abcdef', geometry=[5, 512, 96],
+         archive_sha256='fixture', native=native, arms={'split-linear-vector-assembly': {}})
+    base = tmp_path / 'timesfm-chiller-graph'
+    save(base / 'manifest.json', git_revision='abcdef', provenance={'archived_native_sha256': 'fixture'})
+    save(base / 'native-reference.json', **native)
+    save(base / 'repetition-1-split-linear-eager/point.json', mode='split-linear-eager',
+         repetition=1, geometry=[5, 512, 96], parity={}, measurements={'1': {'measurement': {'completed': 10}}})
+    _, runs = dry_upload(tmp_path)
+    assert len(runs) == 2
+    for run in runs:
+        cfg = run['config']
+        assert (cfg['model'], cfg['checkpoint'], cfg['native_archive_sha256']) == ('timesfm', 'weights', 'fixture')
+        assert cfg['parity_reference'] == 'native-fp32'
+
+
 def test_chiller_worker_must_use_requested_packed_layout():
     from benchmarks import timesfm_chiller_graph_http as probe
 

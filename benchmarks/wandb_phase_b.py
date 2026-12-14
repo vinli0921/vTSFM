@@ -137,9 +137,15 @@ def cuda_graph_replay(root):
     for directory, adapter, harness in harnesses:
         base = root / directory
         manifest = _optional(base / 'manifest.json')
+        environment = _environment(manifest)
+        if directory == 'timesfm-chiller-graph':
+            native = _optional(base / 'native-reference.json')
+            if native:
+                environment.update(model=native['model_id'], checkpoint=native['model_revision'])
+            environment['native_archive_sha256'] = (manifest.get('provenance') or {}).get('archived_native_sha256')
         for path in sorted(base.glob('repetition-*-*/point.json')):
             p = _json(path)
-            config = _environment(manifest)
+            config = environment.copy()
             config.update(harness=harness, status=p.get('status'), run_status=manifest.get('status'),
                           execution='cuda-graph' if p['mode'].endswith('graph') else 'eager',
                           slots=1, parity_reference='native-fp32')
@@ -409,7 +415,8 @@ def timesfm_flip_decode(root):
     doc = _json(path)
     native = doc.get('native') or {}
     config = _environment(native.get('runtime') or {})
-    config.update(_environment(native), commit=doc.get('revision'))
+    config.update(_environment(native), commit=doc.get('revision'), parity_reference='native-fp32',
+                  native_archive_sha256=doc.get('archive_sha256'))
     b, c, h = doc.get('geometry') or (None, None, None)
     for arm, result in (doc.get('arms') or {}).items():
         parity = result.get('parity') or {}
