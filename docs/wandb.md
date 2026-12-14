@@ -69,7 +69,7 @@ including preparation and calibration.
 | Group | Measurement |
 | --- | --- |
 | `cuda-graph-replay` | TimesFM dense and paged execution with and without replay |
-| `timesfm-chiller-graph` | Packed eager, split eager and split graph execution on Chiller 6 |
+| `timesfm-chiller-graph` | Split-linear eager, split eager and split graph execution on Chiller 6 |
 | `toto-graph` | Toto eager and graph execution on the same Chiller 6 series |
 | `whole-fusion` | One slot and four slots on W1 and W3 |
 | `toto-unit-scaling` | Upstream wrappers, legacy fast scaling and the stride-aware default |
@@ -77,8 +77,18 @@ including preparation and calibration.
 | `precision` | FP32, TF32 and supported BF16 cases against native at the same precision |
 | `moirai-fused-attention` | Direct univariate attention on synthetic inputs |
 | `continuous-batching` | Single, whole and block modes for all three adapters on sparse, saturated and bursty arrivals |
-| `timesfm-flip-decode` | Split and packed flips with native and vector assembly |
+| `timesfm-flip-decode` | Split and split-linear flips with native and vector assembly |
 | `anomaly-calibration` | Serial and batched Toto conformal calibration |
+
+Both Chiller 6 probes use [split-linear](timesfm-full-graph.md#serving-with-strict-native-parity)
+for the packed decoder. It processes both signs together and runs each linear
+projection at the native batch size. The timed input must have five complete
+512-point histories, a 96-point horizon and an SM80 GPU. The HTTP checks also
+test full split execution on a shorter history and a different horizon.
+
+Use `timesfm_flip_layout` to distinguish these records from older `packed`
+measurements. To reproduce the original control, run either TimesFM probe
+directly with `--packed-layout packed`. Keep any parity failures in the report.
 
 Toto and Moirai block modes are experimental. The driver enables each only
 for that adapter's continuous run. For a separate run with block graphs,

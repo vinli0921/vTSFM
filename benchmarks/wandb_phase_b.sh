@@ -85,10 +85,12 @@ chiller_graph() {
   local group="$1" adapter="$2" harness="$3"
   step "$group" py "$adapter" -m "$harness" --cases "$results/prep/accuracy-signals-5w.json" \
     --archived-native "$results/prep/$adapter-native.json" --output "$results/$group" \
-    --requests "$requests" --gpu "$gpu"
+    --requests "$requests" --gpu "$gpu" "${@:4}"
 }
 
-timesfm-chiller-graph() { chiller_graph timesfm-chiller-graph timesfm25 benchmarks.timesfm_chiller_graph_http; }
+timesfm-chiller-graph() {
+  chiller_graph timesfm-chiller-graph timesfm25 benchmarks.timesfm_chiller_graph_http --packed-layout split-linear
+}
 toto-graph() { chiller_graph toto-graph toto2 benchmarks.toto_graph_http; }
 
 cuda-graph-replay() {
@@ -216,7 +218,7 @@ timesfm-flip-decode() {
   local native="$results/prep/timesfm25-native.json"
   [[ -f $native ]] || { note "FAILED timesfm-flip-decode: missing $native"; failures=$((failures + 1)); return 1; }
   step timesfm-flip-decode on_gpu .venv-timesfm25/bin/python -m benchmarks.timesfm_flip_ablation --archived-native "$native" \
-    --output "$d/flip.json" --timed-calls "$flip_calls"
+    --output "$d/flip.json" --timed-calls "$flip_calls" --packed-layout split-linear
 }
 
 anomaly-calibration() {  # Toto conformal recipe, serial sktime calibration vs batched (one fresh process per arm).

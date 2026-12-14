@@ -1,4 +1,4 @@
-"""Compare TimesFM stock and fixed-shape paths over HTTP for Chiller 6."""
+"""Compare TimesFM eager and fixed-shape paths over HTTP for Chiller 6."""
 
 import argparse
 from copy import deepcopy
@@ -23,9 +23,8 @@ from benchmarks.timesfm_native_kv import _sha, _source_metadata, _write
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKED_EAGER = 'packed-eager'
+EAGER_LAYOUTS = {PACKED_EAGER: 'packed', 'split-linear-eager': 'split-linear'}
 SPLIT_MODES = ('dense-eager', 'dense-graph')
-MODES = (PACKED_EAGER, *SPLIT_MODES)
-ORDERS = (MODES, MODES[::-1])
 GEOMETRY = (5, 512, 96)
 LEVELS = [.1, .2, .3, .4, .5, .6, .7, .8, .9]
 RUN_LABELS = ('A', 'B-values', 'C-mask', 'A-repeat', 'shape-fallback', 'A-after-fallback')
@@ -75,6 +74,10 @@ def _cases(args):
         raise ValueError('The selected archived payload differs from the serving manifest')
     if _shape(original) != GEOMETRY:
         raise ValueError(f'The selected fixture must have geometry {GEOMETRY}')
+    if args.packed_layout == 'split-linear' and any(
+            len(row['target']) != GEOMETRY[1] or not np.isfinite(row['target']).all()
+            for row in original['data']['inputs']):
+        raise ValueError('The split-linear timing case must contain five fully observed histories')
     if original['data']['parameters']['quantile_levels'] != LEVELS:
         raise ValueError('The selected fixture must request all nine native quantiles')
     case_b, case_c = _value_and_mask_variants(original)
@@ -166,7 +169,7 @@ def _comparison(body, case, expected, record, *, allow_packed_mismatch=False):
 def _server(args, mode, shape):
     from vtsfm.cli import build_vllm_command
 
-    fixed = {} if mode == PACKED_EAGER else dict(timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
+    fixed = {} if mode in EAGER_LAYOUTS else dict(timesfm_forecast_mode=mode, timesfm_forecast_shape=shape)
     command, environment = build_vllm_command(adapter='timesfm25', port=args.port, benchmark=True,
                                               max_num_seqs=1, forecast_precision='fp32',
                                               forecast_execution='eager', **fixed)
@@ -174,8 +177,8 @@ def _server(args, mode, shape):
         command.remove('--no-async-scheduling')
     command += ['--no-async-scheduling', '--gpu-memory-utilization', str(args.gpu_memory_utilization)]
     environment.update(_environment(args))
-    if mode == PACKED_EAGER:
-        environment[FLIP_LAYOUT_ENV] = 'packed'
+    if mode in EAGER_LAYOUTS:
+        environment[FLIP_LAYOUT_ENV] = EAGER_LAYOUTS[mode]
     return command, environment
 
 
@@ -192,11 +195,14 @@ def _route(session, url):
 
 
 def _check_route(state, mode, *, ready=False):
-    if mode == PACKED_EAGER:
-        if (state['mode'] != 'default' or state['setup'] is not None or state['shape'] is not None
+    if mode in EAGER_LAYOUTS:
+        if (state['mode'] != 'default' or state['flip_layout'] != EAGER_LAYOUTS[mode]
+                or state['setup'] is not None or state['shape'] is not None
                 or any(state[key] for key in ('calls', 'graph_replays', 'fallbacks', 'capture_attempts',
                                               'fixed_pool_bytes', 'leased_cache_bytes'))):
-            raise AssertionError(f'Packed eager must run without a fixed-shape owner: {state}')
+            raise AssertionError(f'Unexpected worker state for {mode}: {state}')
+        if mode == 'split-linear-eager' and state['device_capability'] != [8, 0]:
+            raise AssertionError('The split-linear timing case requires SM80')
         return
     _route_state(state, mode, ready=ready)
     if state.get('shape') != list(GEOMETRY):
@@ -204,7 +210,7 @@ def _check_route(state, mode, *, ready=False):
 
 
 def _check_delta(before, after, mode, *, calls, fallbacks=0):
-    if mode == PACKED_EAGER:
+    if mode in EAGER_LAYOUTS:
         _check_route(after, mode)
         return {key: after[key] - before[key] for key in ('calls', 'graph_replays', 'fallbacks', 'capture_attempts')}
     return _route_delta(before, after, mode, calls=calls, fallbacks=fallbacks)
@@ -363,12 +369,12 @@ def _point(args, owner, monitor, mode, repetition, native):
     return record
 
 
-def _timings(points, output, concurrency):
+def _timings(points, output, concurrency, modes):
     summary = {str(clients): {} for clients in concurrency}
     if len({point['timed_payload_sha256'] for point in points}) != 1:
         raise AssertionError('Eager and graph timings must use identical requests')
     for clients in concurrency:
-        for mode in MODES:
+        for mode in modes:
             group = [point for point in points if point['mode'] == mode]
             measured = [json.loads((output / f'repetition-{p["repetition"]}-{mode}' /
                                    f'requests-c{clients}.json').read_bytes()) for p in group]
@@ -387,6 +393,7 @@ def main():
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--archived-native', type=Path, required=True)
     parser.add_argument('--case-filter', default='condenser_water_flow')
+    parser.add_argument('--packed-layout', choices=tuple(EAGER_LAYOUTS.values()), default='packed')
     parser.add_argument('--output', type=Path, required=True, help='New result directory')
     parser.add_argument('--requests', type=int, default=100, help='Requests per process and order')
     parser.add_argument('--clients', nargs='+', type=int, choices=(1, 4), default=(1, 4))
@@ -411,12 +418,15 @@ def main():
     sys.path.insert(0, str(ROOT / 'tests'))
     from benchmarks.run import GpuMonitor, OwnedProcesses
 
+    modes = (f'{args.packed_layout}-eager', *SPLIT_MODES)
+    orders = (modes, modes[::-1])
     record = dict(_source_metadata(), probe_sha256=_sha(Path(__file__)), status='running',
-                  orders=ORDERS, ownership_method=OWNERSHIP_METHOD, points=[],
+                  orders=orders, ownership_method=OWNERSHIP_METHOD, points=[],
                   timing_boundary='One or four keep-alive clients, one vLLM slot, through response JSON decode '
                                   'and light identity and shape checks. '
                                   'Cold start, warmups, parity and RPCs are outside timing.',
-                  packed_eager_policy='Performance context only if the stock packed arm misses native tolerance.',
+                  packed_layout=args.packed_layout,
+                  packed_eager_policy='Only the stock packed control can retain timing on a parity failure.',
                   smoke_only=args.requests < 100)
     monitor = None
     default = signal.getsignal(signal.SIGTERM)
@@ -436,7 +446,7 @@ def main():
             native = _reference(args, owner, monitor, cases, dict(os.environ, **_environment(args),
                                 VLLM_PLUGINS=''))
             record['archived_native_reproduced_sha256'] = _verify_reference(native, archived)
-            for repetition, order in enumerate(ORDERS, 1):
+            for repetition, order in enumerate(orders, 1):
                 for mode in order:
                     point = _point(args, owner, monitor, mode, repetition, native)
                     record['points'].append(point)
@@ -444,17 +454,18 @@ def main():
                     print(json.dumps({'mode': mode, 'repetition': repetition,
                                       'native_parity_qualified': point['native_parity_qualified'],
                                       'measurements': point['measurements']}), flush=True)
-        split = [point for point in record['points'] if point['mode'] in SPLIT_MODES]
+        strict_modes = tuple(mode for mode in modes if mode != PACKED_EAGER)
+        strict = [point for point in record['points'] if point['mode'] in strict_modes]
         record['bit_exact_across_arms'] = {
-            label: len({point['parity'][label]['served_forecast_sha256'] for point in split}) == 1
-            for label in split[0]['parity']
+            label: len({point['parity'][label]['served_forecast_sha256'] for point in strict}) == 1
+            for label in strict[0]['parity']
         }
-        record['bit_exact_modes'] = SPLIT_MODES
+        record['bit_exact_modes'] = strict_modes
         record['native_parity_qualified'] = {
             mode: all(point['native_parity_qualified'] for point in record['points'] if point['mode'] == mode)
-            for mode in MODES
+            for mode in modes
         }
-        record['timings'] = _timings(record['points'], args.output, args.clients)
+        record['timings'] = _timings(record['points'], args.output, args.clients, modes)
         record['status'] = 'ok'
         return 0
     except BaseException as error:

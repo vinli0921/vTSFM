@@ -48,6 +48,7 @@ def test_continuous_keeps_adapter_and_reference_mode(tmp_path, adapter):
 
 @pytest.mark.parametrize('group,adapter,modes', [
     ('timesfm-chiller-graph', 'timesfm25', ('packed-eager', 'dense-eager', 'dense-graph')),
+    ('timesfm-chiller-graph', 'timesfm25', ('split-linear-eager', 'dense-eager', 'dense-graph')),
     ('toto-graph', 'toto2', ('eager', 'graph')),
 ])
 def test_chiller_graph_expands_client_counts_and_records_routes(tmp_path, group, adapter, modes):
@@ -79,7 +80,45 @@ def test_chiller_graph_expands_client_counts_and_records_routes(tmp_path, group,
         assert p['metrics']['graph_replays_including_warmups'] == (105 if p['arm'].endswith('graph') else 0)
         if adapter == 'toto2':
             assert p['config']['toto_unit_scaling_mode'] == 'stride-aware'
+        else:
+            layouts = {'packed-eager': 'packed', 'split-linear-eager': 'split-linear'}
+            assert p['config']['timesfm_flip_layout'] == layouts.get(p['arm'], 'split')
     assert dry_upload(tmp_path)[0]['summaries'] == {'cuda-graph-replay': 2}
+
+
+def test_flip_summary_keeps_packed_misses_separate_from_split_linear(tmp_path):
+    arms = {}
+    for layout in ('packed', 'split-linear', 'split'):
+        for assembly in ('native', 'vector'):
+            arms[f'{layout}-{assembly}-assembly'] = dict(
+                direct_samples_ms=[1., 2.], direct_p50_ms=1.5,
+                parity=dict(status='failed' if layout == 'packed' else 'passed',
+                            values=4320, misses=69 if layout == 'packed' else 0))
+    save(tmp_path / 'timesfm-flip-decode/flip.json', revision='abcdef', geometry=[5, 512, 96], arms=arms)
+    result, runs = dry_upload(tmp_path)
+    assert result['summaries'] == {'timesfm-flip-decode': 3}
+    for run in runs:
+        layout = run['config']['timesfm_flip_layout']
+        assert run['config']['arm'].startswith(layout + '-')
+        assert ('parity-fail' in run['tags']) == (layout == 'packed')
+        if run['config']['arm'] == 'split-linear-vector-assembly':
+            assert run['job_type'] == 'optimized'
+
+
+def test_chiller_worker_must_use_requested_packed_layout():
+    from benchmarks import timesfm_chiller_graph_http as probe
+
+    args = SimpleNamespace(port=18579, gpu=0, gpu_memory_utilization=.35)
+    _, env = probe._server(args, 'split-linear-eager', probe.GEOMETRY)
+    assert env[probe.FLIP_LAYOUT_ENV] == 'split-linear'
+    assert probe.GRAPH_MODE_ENV not in env
+    ready = dict(mode='default', flip_layout='split-linear', device_capability=[8, 0], setup=None, shape=None, calls=0,
+                 graph_replays=0, fallbacks=0, capture_attempts=0, fixed_pool_bytes=0, leased_cache_bytes=0)
+    probe._check_route(ready, 'split-linear-eager', ready=True)
+    with pytest.raises(AssertionError):
+        probe._check_route(dict(ready, flip_layout='packed'), 'split-linear-eager', ready=True)
+    with pytest.raises(AssertionError):
+        probe._check_route(dict(ready, device_capability=[9, 0]), 'split-linear-eager', ready=True)
 
 
 def test_timesfm_original_graph_format_and_smoke(tmp_path):

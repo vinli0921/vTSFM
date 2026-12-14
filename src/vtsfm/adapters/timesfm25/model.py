@@ -82,6 +82,11 @@ class VTSFMTimesFMForForecasting(ForecastModel):
     def fixed_forecast_snapshot(self):
         policy = self.runtime.fixed_forecast
         if policy is None:
-            return {'mode': 'default', 'calls': 0, 'fallbacks': 0, 'graph_replays': 0,
+            import torch
+
+            device = next(self.runtime.model.parameters()).device
+            capability = list(torch.cuda.get_device_capability(device)) if device.type == 'cuda' else None
+            return {'mode': 'default', 'flip_layout': self.runtime.flip_layout, 'device_capability': capability,
+                    'calls': 0, 'fallbacks': 0, 'graph_replays': 0,
                     'capture_attempts': 0, 'setup': None, 'shape': None, 'fixed_pool_bytes': 0, 'leased_cache_bytes': 0}
         return policy.snapshot()

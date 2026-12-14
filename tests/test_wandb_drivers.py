@@ -68,6 +68,21 @@ def test_phase_b_missing_native_archive_is_a_failure(driver):
     assert result.returncode == 1 and 'failures=1' in result.stdout
 
 
+def test_phase_b_uses_split_linear_only_for_the_two_timesfm_probes(driver, tmp_path):
+    prep = tmp_path / 'results/prep'
+    prep.mkdir(parents=True)
+    (prep / 'timesfm25-native.json').touch()
+    smi = tmp_path / 'nvidia-smi'
+    smi.write_text('#!/bin/sh\nexit 0\n')
+    smi.chmod(0o755)
+    result = driver('phase-b', 'timesfm-flip-decode', 'timesfm-chiller-graph', 'toto-graph')
+    assert result.returncode == 0, result.stderr
+    direct, http, toto = (tmp_path / 'calls').read_text().splitlines()
+    assert 'benchmarks.timesfm_flip_ablation' in direct and '--packed-layout split-linear' in direct
+    assert 'benchmarks.timesfm_chiller_graph_http' in http and '--packed-layout split-linear' in http
+    assert '--packed-layout' not in toto
+
+
 def test_upload_rejects_mixed_revisions_before_sdk_init(driver, tmp_path):
     folder = tmp_path / 'results'
     folder.mkdir()

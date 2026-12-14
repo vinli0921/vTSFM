@@ -34,7 +34,8 @@ ROLES = {
     'precision': {'fp32': 'baseline'},
     'moirai-fused-attention': {'unpatched': 'baseline', 'patched': 'optimized'},
     'continuous-batching': {'whole': 'baseline', 'continuous': 'optimized'},
-    'timesfm-flip-decode': {'split-native-assembly': 'baseline', 'packed-vector-assembly': 'optimized'},
+    'timesfm-flip-decode': {'split-native-assembly': 'baseline', 'packed-vector-assembly': 'optimized',
+                            'split-linear-vector-assembly': 'optimized'},
     'anomaly-calibration': {'serial': 'baseline', 'batched': 'optimized'},
 }
 # group -> [(baseline arm, optimized arm)] for the summary ratio table.
@@ -48,7 +49,9 @@ PAIRS = {
     'moirai-fused-attention': [('unpatched', 'patched')],
     'continuous-batching': [('whole', 'continuous')],
     'timesfm-flip-decode': [('split-native-assembly', 'packed-vector-assembly'),
+                            ('split-native-assembly', 'split-linear-vector-assembly'),
                             ('split-native-assembly', 'split-vector-assembly'),
+                            ('split-linear-native-assembly', 'split-linear-vector-assembly'),
                             ('packed-native-assembly', 'packed-vector-assembly')],
     'anomaly-calibration': [('serial', 'batched')],
 }
@@ -157,7 +160,10 @@ def cuda_graph_replay(root):
                     config['toto_unit_scaling_mode'] = (p.get('worker_environment') or {}).get(
                         'VTSFM_TOTO_FAST_UNIT_SCALING')
                 else:
-                    config['timesfm_flip_layout'] = 'packed' if p['mode'] == 'packed-eager' else 'split'
+                    config['timesfm_flip_layout'] = {
+                        'packed-eager': 'packed', 'split-linear-eager': 'split-linear',
+                        'dense-eager': 'split', 'dense-graph': 'split',
+                    }[p['mode']]
             rows, context, horizon = shape
             config.update(batch_rows=rows, context=context, horizon=horizon)
             parity = p.get('native_parity_qualified', _parity_ok(checks))
@@ -415,6 +421,7 @@ def timesfm_flip_decode(root):
         yield _point('timesfm-flip-decode', 'timesfm25', arm, f'b{b}-c{c}-h{h}', 1,
                      {k: v for k, v in metrics.items() if v is not None},
                      config=dict(config, batch_rows=b, context=c, horizon=h, case=doc.get('case'),
+                                 timesfm_flip_layout=arm.rsplit('-', 2)[0],
                                  boundary='direct runtime call', smoke_only=len(result.get('direct_samples_ms', [])) == 1,
                                  harness='benchmarks.timesfm_flip_ablation', parity_status=parity.get('status')),
                      max_abs_error=parity.get('max_abs_error'),
