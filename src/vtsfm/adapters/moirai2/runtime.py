@@ -38,6 +38,8 @@ class MoiraiRuntime:
             from .precision import prepare_native_rotary_tables
 
             prepare_native_rotary_tables(self.model)
+        # Each row has one variate, so the attention bias cancels in softmax (#24).
+        # The patched layers reject rows with multiple variate IDs.
         if self.attention_mode == 'univariate':
             from .attention import install_univariate_attention
 

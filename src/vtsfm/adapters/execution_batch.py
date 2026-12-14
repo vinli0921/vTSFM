@@ -68,7 +68,8 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
                     for request in group:
                         yield single(by_id[request.request_id])
                     continue
-                # The scheduler already limits the number of requests in this step.
+                # The scheduler already limits requests per step. A second cap would
+                # split batches that fit the row and work limits (#75).
                 for plan in plan_batches(group, max_rows=row_cap, max_requests=len(requests)):
                     members = tuple(by_id[part.request_id] for part in plan.request_slices)
                     if len(members) == 1:

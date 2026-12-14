@@ -77,11 +77,15 @@ def _parity(name, actual, expected):
     }
 
 
-def _load_trace(path):
+def _load_trace(path, device):
     import torch
 
     # Keep shape constants on the CPU and weights on the device used for the trace.
-    return torch.jit.load(path).eval()
+    model = torch.jit.load(path).eval()
+    for name, parameter in model.named_parameters():
+        if parameter.device != device:
+            raise ValueError(f'TorchScript parameter {name} is on {parameter.device}, expected {device}')
+    return model
 
 
 def trace_and_validate(module, cases, directory, reference_metadata, *, optimize_graph=True):
@@ -115,7 +119,7 @@ def trace_and_validate(module, cases, directory, reference_metadata, *, optimize
     del traced
 
     started = time.perf_counter()
-    reloaded = _load_trace(directory / MODEL_FILE)
+    reloaded = _load_trace(directory / MODEL_FILE, device)
     with torch.inference_mode(), torch.jit.optimized_execution(optimize_graph):
         saved = {name: _parity(name, reloaded(context), expected)
                  for name, context, expected in cases}
@@ -211,7 +215,7 @@ class ExportedForecaster:
                 'torch_allow_tf32': torch.backends.cuda.matmul.allow_tf32,
             },
         }
-        self.model = _load_trace(artifact)
+        self.model = _load_trace(artifact, self.device)
 
     def metadata(self):
         return self.manifest

@@ -80,6 +80,7 @@ class _VariateCheck:
 def _univariate_forward(self, query, key, value, attn_mask=None, query_var_id=None, kv_var_id=None,
                         query_time_id=None, kv_time_id=None, *, state, variates, verify):
     if verify:
+        # Check the IDs on every call, even if the same tensor was modified in place.
         variates.ref = None
     variates.check(query_var_id, kv_var_id)
     groups, per_group = self.num_groups, self.heads_per_group
