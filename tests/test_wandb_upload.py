@@ -154,3 +154,21 @@ def test_perf_parity_record_mode():
     result = compare_or_record(body, case, expected, environment={'VTSFM_PERF_PARITY': 'record'})
     assert result['status'] == 'failed' and result['max_abs_error'] == pytest.approx(0.5)
     assert result['rtol'] == result['atol'] == 1e-4
+
+
+def test_record_mode_keeps_tolerance_and_rejects_malformed_data():
+    from model_integration_support import compare_or_record
+
+    case = {'name': 'c', 'data': {'inputs': [{'target': [1., 2.]}],
+                                  'parameters': {'prediction_length': 2, 'quantile_levels': [0.5]}}}
+    expected = [[[0., 0.]] * 9]
+    values = [0.01, 2e10]
+    body = {'data': {'predictions': [{'0.5': values}]}}
+    env = {'VTSFM_PERF_PARITY': 'record'}
+    record = compare_or_record(body, case, expected, environment=env)
+    assert record['status'] == 'failed' and record['compared_values'] == 2
+    assert record['rtol'] == record['atol'] == 1e-4
+    assert record['max_abs_error'] == 2e10
+    values[1] = float('nan')
+    with pytest.raises(AssertionError, match='finite number'):
+        compare_or_record(body, case, expected, environment=env)

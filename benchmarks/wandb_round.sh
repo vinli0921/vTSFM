@@ -24,7 +24,7 @@ if marker.is_file():
     commits.add(marker.read_text().strip())
 for path in root.rglob('manifest.json'):
     doc = json.loads(path.read_bytes())
-    if commit := doc.get('commit') or doc.get('source_commit'):
+    if commit := doc.get('commit') or doc.get('source_commit') or doc.get('git_revision'):
         commits.add(commit)
 requested = os.environ.get('REVISION')
 if requested:
@@ -41,8 +41,8 @@ PY
 case "$command" in
   phase-a)
     results="${RESULTS:-$root/results/wandb-round/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD)}"
-    adapters=("$@")
-    (( ${#adapters[@]} )) || adapters=(timesfm25 toto2 moirai2)
+    adapters=(timesfm25 toto2 moirai2)
+    if (( $# )); then adapters=("$@"); fi
     mkdir -p "$results/engine-cases" "$results/logs"
     chiller="$data/source/chiller_6.json"
     if [[ ! -f "$chiller" ]]; then
@@ -76,18 +76,18 @@ case "$command" in
     [[ -d "$dir" ]] || { echo "No results directory $dir" >&2; exit 2; }
     export WANDB_DIR="${WANDB_DIR:-$root/results/wandb-round}"
     mkdir -p "$WANDB_DIR"
-    flags=()
-    if [[ ${DRY_RUN:-0} == 1 ]]; then flags+=(--dry-run); fi
+    upload=("$upload_python" -m benchmarks.wandb_upload)
+    if [[ ${DRY_RUN:-0} == 1 ]]; then upload+=(--dry-run); fi
     if [[ $command == upload ]]; then
       shopt -s nullglob
       runs=("$dir"/engine-runs/*)
       (( ${#runs[@]} )) || { echo "No engine runs under $dir/engine-runs" >&2; exit 2; }
       revision="$(recorded_revision "$dir/engine-runs")"
-      "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" engines "${runs[@]}" \
+      "${upload[@]}" engines "${runs[@]}" \
         --revision "$revision" --report-json "$dir/engines-report.json"
     else
       revision="$(recorded_revision "$dir")"
-      "$upload_python" -m benchmarks.wandb_upload "${flags[@]}" phase-b "$dir" --revision "$revision"
+      "${upload[@]}" phase-b "$dir" --revision "$revision"
     fi
     ;;
   *) echo "Unknown command: $command" >&2; exit 2 ;;
