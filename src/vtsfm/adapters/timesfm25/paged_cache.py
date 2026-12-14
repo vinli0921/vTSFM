@@ -1,9 +1,9 @@
-"""Experimental direct-backend proof of vLLM-owned TimesFM KV block leases.
+"""Manage experimental TimesFM KV page leases with vLLM.
 
-This is not a GPUModelRunner or HTTP integration. The arena uses the pinned
-vLLM block manager and physical allocator, then calls its Triton attention
-backend directly. A logical token is one TimesFM patch, not one forecast block.
-All calls and releases must use one CUDA stream; prefix reuse is disabled.
+The arena uses the pinned vLLM block manager and allocator. It calls Triton
+attention directly, outside the GPUModelRunner cache lifecycle. Each logical
+token represents one TimesFM patch. Prefix reuse is disabled. Use one CUDA
+stream for all calls, including page release.
 """
 
 from dataclasses import dataclass, field
@@ -21,12 +21,7 @@ class _Lease:
 
 
 class PagedCacheArena:
-    """Independent FP32 caches for each configured stream and decoder layer.
-
-    ``attend`` accepts packed CUDA tensors [sum(query_lengths), heads, head_size].
-    ``starts`` are already-cached patch counts, separately checked for each
-    sequence/layer/stream. Scale is one because TimesFM scales Q upstream.
-    """
+    """Keep a separate FP32 cache for each decoder layer and sign stream."""
 
     def __init__(self, layers, heads, head_size, max_sequences, max_tokens,
                  block_size=16, device='cuda', dtype=torch.float32, streams=2):
@@ -64,8 +59,8 @@ class PagedCacheArena:
                        for stream in range(streams) for layer in range(layers)}
         spec = FullAttentionSpec(block_size=block_size, num_kv_heads=heads,
                                  head_size=head_size, dtype=dtype)
-        # Block zero is the manager's null block. Every real sequence can reserve
-        # its complete rounded capacity without borrowing a peer's pages.
+        # Reserve block zero for the null block and round each sequence up to
+        # whole blocks. Sequences do not share pages.
         count = max_sequences * ((max_tokens + block_size - 1) // block_size) + 1
         self._page_bytes = spec.page_size_bytes
         names = list(self._names.values())
@@ -80,8 +75,8 @@ class PagedCacheArena:
         self.manager = KVCacheManager(
             config, max_model_len=max_tokens, scheduler_block_size=block_size,
             hash_block_size=block_size, enable_caching=False)
-        # vLLM 0.33 has no backend.get_kv_cache_shape: its official allocator
-        # returns logical [blocks, heads, block_size, 2*head_size] views instead.
+        # vLLM 0.33 has no backend.get_kv_cache_shape. The allocator returns
+        # views of shape [blocks, heads, block_size, 2*head_size].
         self.caches = allocate_kv_cache(config, self.device, KVCacheLayout.LBHNC)
         self.impl = TritonAttentionImpl(
             num_heads=heads, head_size=head_size, scale=1.0,
@@ -105,11 +100,12 @@ class PagedCacheArena:
 
     @property
     def cache_bytes(self):
-        """Fixed physical pool bytes, retained even when all leases are free."""
+        """Return the physical pool size in bytes, including unused pages."""
         return sum(cache.numel() * cache.element_size() for cache in self.caches.values())
 
     @property
     def leased_cache_bytes(self):
+        """Return the bytes in active leases across all layers and sign streams."""
         return sum(len(ids) for ids in self.allocated.values()) * self._page_bytes * self.streams * self.layers
 
     def reserve(self, sequence_id, capacity):
@@ -144,7 +140,7 @@ class PagedCacheArena:
             self.manager.free(lease.request)
 
     def close(self):
-        """Return all leases and drop the owned physical pool between probes."""
+        """Return all leases and release the physical pool on the original CUDA stream."""
         if self._closed:
             return
         self._check_stream()
@@ -171,9 +167,9 @@ class PagedCacheArena:
         table = torch.tensor([list(ids) + [0] * (width - len(ids)) for ids in block_ids],
                              dtype=torch.int32, device=self.device)
         mapping = torch.tensor(slots, dtype=torch.int64, device=self.device)
-        # All layer/flip views share block IDs, so one cohort plan serves every
-        # attention layer. Retain only this plan; lease changes invalidate it.
-        # None scratch selects 2D attention; tuned split-K is a separate probe.
+        # All layers and sign streams share the block IDs. Reuse the latest
+        # plan until the requests or leases change. Leave the scratch buffers
+        # unset for 2D attention. The split-K experiment uses separate settings.
         metadata = TritonAttentionMetadata(
             num_actual_tokens=cumulative[-1], max_query_len=max(query_lengths),
             query_start_loc=torch.tensor(cumulative, dtype=torch.int32, device=self.device),
@@ -186,6 +182,13 @@ class PagedCacheArena:
 
     @torch.inference_mode()
     def attend(self, layer, stream, query, key, value, sequence_ids, starts, query_lengths):
+        """Append K/V and run attention on packed CUDA FP32 tensors.
+
+        Each Q/K/V tensor has shape ``[sum(query_lengths), heads, head_size]``.
+        Each start must match the cached patch count for that sequence, layer
+        and sign stream. The attention scale is one because TimesFM already
+        scales the queries.
+        """
         self._check_stream()
         if self._closed:
             raise ValueError('Arena is closed')

@@ -41,8 +41,8 @@ def _value_and_mask_variants(case):
     width = max(len(item['target']) for item in inputs)
     max_other = max((len(item['target']) for index, item in enumerate(inputs) if index != changed_row),
                     default=0)
-    # Multi-row windows can vary their mask and keep graph eligibility when a
-    # different row still supplies the original context width.
+    # If another row keeps the original width, the graph can replay the
+    # changed mask. Otherwise, keep the same number of patches.
     crop = min(48, len(target) - 1) if max_other == width else (len(target) - 1) % PATCH_SIZE
     if crop < 1:
         raise ValueError('The selected fixture cannot vary its observation mask within its native patch count')
@@ -125,7 +125,7 @@ def _comparison(body, case, expected):
 def _server(args, mode, shape):
     from vtsfm.cli import build_vllm_command
 
-    # Ignore any caller-supplied graph shape so the eager arm is a true baseline.
+    # Clear the inherited graph shape to prevent replay in the eager baseline.
     previous = os.environ.pop(GRAPH_SHAPE_ENV, None)
     try:
         command, environment = build_vllm_command(adapter='toto2', port=args.port, benchmark=True,
@@ -259,6 +259,7 @@ def _point(args, owner, monitor, mode, repetition, native):
                 if mode == 'graph':
                     record['routes'][label] = _route(control, url)
 
+            # Repeat A to detect stale outputs after input changes and eager fallback.
             entries = (case_a, case_b, case_c, case_a, fallback, case_a)
             for label, entry in zip(RUN_LABELS, entries, strict=True):
                 checked(label, entry, change_ids=label in ('A-repeat', 'A-after-fallback'))

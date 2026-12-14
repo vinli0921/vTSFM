@@ -263,6 +263,8 @@ def _source(root, revision):
 
 
 def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
+    # A complete set of repeats can include rejected requests. The W3 SLO
+    # also requires every request to finish in each repeat.
     workload, case, rate, load = key
     accepted = [repeat for repeat in repeats if "error" not in repeat]
     round_ids = [repeat["round"] for repeat in accepted]
@@ -280,6 +282,7 @@ def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
         "repeats": [{key: value for key, value in repeat.items() if not key.startswith("_")} for repeat in repeats],
     }
     if accepted:
+        # Pool individual latencies. Use the total wall time for throughput.
         elapsed = sum(repeat["wall_s"] for repeat in accepted)
         for metric in ("offered", "completed", "rejected", "failed"):
             row[metric] = sum(repeat[metric] for repeat in accepted)
@@ -301,6 +304,7 @@ def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
 
 
 def _gap_candidates(rows):
+    """Compare each HTTP baseline with the best matched vTSFM result for each metric."""
     groups = defaultdict(dict)
     for row in rows:
         rotated = len({repeat.get("http_position") for repeat in row["repeats"]}) >= MIN_REPEATS
@@ -327,6 +331,7 @@ def _gap_candidates(rows):
 
 
 def summarize(roots, revision):
+    """Check the run records and report failed, partial and missing cells alongside valid results."""
     sources, issues, startup = [], [], []
     records, identity, plans, native_plans = defaultdict(list), {}, defaultdict(list), defaultdict(list)
     reference_hashes = defaultdict(dict)

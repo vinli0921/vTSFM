@@ -1,31 +1,26 @@
-"""Inference-only fast path for Toto's unit-scaling wrappers (issue #74).
+"""Reduce the cost of Toto unit scaling during inference (issue #74).
 
-Toto's layers call ``scale_fwd(x, s)`` / ``scale_bwd(x, s)`` about 720 times per
-forecast. Both run through a ``torch.autograd.Function`` whose ``apply`` binds
-arguments with ``inspect`` on every call, which dominates batch-1 host time.
-Without autograd those functions only compute ``s * x`` (forward scale) or
-``x`` (backward scale), so inside :func:`fast_unit_scaling` with grad disabled
-the shims below return exactly that. Everywhere else, including any official
-Toto model sharing the process, the original ``Function`` still runs.
+Toto calls ``scale_fwd`` and ``scale_bwd`` about 720 times per forecast.
+Their autograd wrappers use ``inspect`` to bind arguments on each call.
+This accounts for most of the host time at batch size one.
 
-One patch point per library covers every importer of ``scale_fwd`` /
-``scale_bwd``:
+The shortcuts apply only inside :func:`fast_unit_scaling` with gradients
+disabled. Forward scaling computes ``s * x``. Backward scaling returns ``x``.
+All other calls use the original functions.
 
-- ``dd_unit_scaling.scale._ScaledGrad`` (Toto's compile-friendly copy), looked
-  up by its ``scale_fwd`` / ``scale_bwd`` at call time;
-- ``unit_scaling.scale._scale`` (Graphcore upstream, used by ``U.silu`` and
-  ``uu.Dropout``), which upstream's own ``scale_fwd`` / ``scale_bwd`` call.
+Both scaling functions look up their implementation at call time. The patch
+replaces ``dd_unit_scaling.scale._ScaledGrad`` in Toto and ``unit_scaling.scale._scale``
+in Graphcore's library. The latter also covers ``U.silu`` and ``uu.Dropout``.
+If a source digest changes, the installer skips that library and logs a warning.
 
-Each library is patched only when its ``scale`` module source matches the
-digest recorded here; otherwise it stays native and a warning names it.
+The default ``stride-aware`` mode skips multiplication only for contiguous
+floating-point inputs with a Python scalar scale of 1.0. Multiplying a
+strided input can change its layout and affect rounding in later kernels.
+The ``native-layout`` mode keeps every forward multiplication. Both modes
+bypass autograd and keep tensor scales on the device.
 
-Toto's default ``stride-aware`` shim skips the multiply only for contiguous inputs
-with a Python scalar scale of 1.0. Other inputs use the upstream multiplication,
-which can materialize a different layout from a strided input. A later kernel
-can round differently if that layout changes. ``native-layout`` keeps every
-forward multiplication while bypassing autograd bookkeeping. Both modes keep
-tensor scales on device. Set ``VTSFM_TOTO_FAST_UNIT_SCALING=0`` for the upstream
-autograd wrappers or ``=1`` for the legacy identity shortcut on any layout.
+Set ``VTSFM_TOTO_FAST_UNIT_SCALING=0`` for upstream autograd wrappers or
+``=1`` for the legacy identity shortcut on any layout.
 """
 
 import contextlib
@@ -65,7 +60,7 @@ def _fast(input, fwd_scale, bwd_scale):
 
 
 class _InferenceScaledGrad:
-    """Stands in for ``dd_unit_scaling.scale._ScaledGrad``; only ``apply`` is used."""
+    """Replace only the ``apply`` interface of ``dd_unit_scaling.scale._ScaledGrad``."""
 
     original = None
 
@@ -89,7 +84,7 @@ def source_digest(module):
 
 
 def install():
-    """Patch each pinned library once; returns the module names now patched."""
+    """Patch each pinned library once and return the names of all patched modules."""
     for name, attribute in (('dd_unit_scaling.scale', '_ScaledGrad'), ('unit_scaling.scale', '_scale')):
         if name in _installed:
             continue
@@ -100,8 +95,8 @@ def install():
                            'wrappers there. Revalidate the #74 fast path before updating the pin.',
                            name, digest)
             continue
-        # Importing and hashing may overlap another constructor. Capture each
-        # upstream object exactly once so the fallback never calls our own shim.
+        # Another constructor can install the patch during import or hashing.
+        # Check again under the lock so fallback always calls the original.
         with _install_lock:
             if name in _installed:
                 continue
@@ -118,7 +113,7 @@ def install():
 
 
 def uninstall():
-    """Restore the original objects (tests and A/B measurements)."""
+    """Restore the original objects for tests and A/B measurements."""
     with _install_lock:
         for name, (attribute, original) in _installed.items():
             setattr(importlib.import_module(name), attribute, original)

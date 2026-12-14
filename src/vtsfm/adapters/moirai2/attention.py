@@ -1,26 +1,19 @@
-"""Opt-in univariate attention for the pinned Moirai 2.0 encoder (issue #24).
+"""Optional univariate attention for the pinned Moirai 2.0 encoder (issue #24).
 
-Pinned uni2ts calls ``F.scaled_dot_product_attention`` with 5-D tensors
-``[*batch, group, heads_per_group, L, dim]`` and a dense float bias
-``[*batch, heads, 1, L, L]``, rebuilt in every layer from ``BinaryAttentionBias``.
-PyTorch's fused SDPA kernels accept only 4-D inputs, so that call takes the math
-path and materializes several ``O(batch * heads * L^2)`` tensors per layer.
+Each uni2ts layer passes 5-D tensors of shape [*batch, group, heads_per_group,
+L, dim] to ``F.scaled_dot_product_attention``. It also builds a dense float bias
+of shape [*batch, heads, 1, L, L] with ``BinaryAttentionBias``. The fused SDPA
+kernels require 4-D inputs. The 5-D call uses the math backend and allocates
+several tensors of size O(batch * heads * L^2) per layer.
 
-For univariate rows every token has the same variate ID. The binary variate bias
-is then one constant per head for every (query, key) pair, and softmax is
-invariant to a constant shift, so the bias cannot change the output. This module
-replaces each layer's attention on one model instance with a 4-D call that keeps
-only the boolean packed-causal mask, or uses ``is_causal`` when that mask is a
-plain lower triangle (no padding).
+Moirai forecasts each series independently (``target_dim=1``). All tokens
+in a row have the same variate ID. Each head adds a constant bias to all
+attention scores. In exact arithmetic this leaves the softmax unchanged.
+FP32 results can differ. The 4-D call omits this bias and keeps the boolean
+mask. For a lower triangular mask without padding, it sets ``is_causal`` instead.
 
-Univariate only. The vTSFM Moirai runtime forecasts each series independently
-(``target_dim=1``), so every row it builds is univariate. Multivariate input is
-not supported: there the bias differs between same-variate and cross-variate
-pairs and changes the result, so the patched forward raises ``ValueError``
-instead of dropping it. The check runs once per module forward pass (every layer
-receives the same variate-ID tensor). Supporting multivariate input would need
-the bias kept, for example FlexAttention with a block mask plus a ``score_mod``
-for the per-head variate bias.
+Multivariate rows need different biases for pairs with different variate
+IDs. The patched layers raise ``ValueError`` for these rows.
 """
 
 import hashlib
@@ -44,11 +37,10 @@ def upstream_forward_digest():
 
 
 class _MaskState:
-    """Remember whether the current packed mask is a plain causal triangle.
+    """Cache the causal mask check across layers for one encoder call.
 
-    The encoder passes the same mask object to every layer, so the check runs
-    once per module call. A weak reference avoids keeping the mask alive and
-    cannot match a different tensor that reuses freed memory.
+    A weak reference identifies the mask without keeping it alive. A new
+    tensor at the same address requires a new check.
     """
 
     def __init__(self):
@@ -70,13 +62,7 @@ MULTIVARIATE_ERROR = ('VTSFM_MOIRAI_ATTENTION=univariate is exact only for univa
 
 
 class _VariateCheck:
-    """Reject multivariate rows once per module call.
-
-    The encoder passes the same variate-ID tensor object to every layer, so a
-    weak reference lets later layers reuse the result: one host sync per pass.
-    A forward pre-hook on the module clears it before every call, so a caller
-    that reuses an ID buffer and edits it in place is validated again.
-    """
+    """Check the shared variate IDs once per module call to limit host synchronization."""
 
     def __init__(self):
         self.ref = None
@@ -94,7 +80,7 @@ class _VariateCheck:
 def _univariate_forward(self, query, key, value, attn_mask=None, query_var_id=None, kv_var_id=None,
                         query_time_id=None, kv_time_id=None, *, state, variates, verify):
     if verify:
-        variates.ref = None  # force the check on every call
+        variates.ref = None
     variates.check(query_var_id, kv_var_id)
     groups, per_group = self.num_groups, self.heads_per_group
     query = self.q_norm(rearrange(self.q_proj(query), '... l (g h d) -> ... g h l d', g=groups, h=per_group))
@@ -123,14 +109,13 @@ def _univariate_forward(self, query, key, value, attn_mask=None, query_var_id=No
 
 
 def install_univariate_attention(module, *, verify=False, check_source=True):
-    """Patch one ``Moirai2Module`` instance in place; return a function that undoes it.
+    """Patch one ``Moirai2Module`` instance and return a function to restore it.
 
-    Multivariate rows always raise ``ValueError``, checked once per module call:
-    a forward pre-hook on ``module`` clears the per-call caches, so every call is
-    validated even if the caller reuses and mutates its ID tensors. Calling a
-    patched attention layer directly (not through ``module``) checks on its first
-    call only. ``verify=True`` repeats the check in every layer (one host sync
-    per layer).
+    A forward pre-hook clears the mask and variate checks before each module
+    call. This forces a new check even if the caller changed the IDs in place.
+    Direct calls to a patched layer bypass the hook. They can reuse the first
+    check for the same ID tensor. Set ``verify=True`` to check the IDs in
+    every layer. This synchronizes with the host in each layer.
     """
     if check_source:
         digest = upstream_forward_digest()

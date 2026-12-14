@@ -33,7 +33,10 @@ RAY_PIN = '2.60.0'
 
 
 class ForecastBatchCore:
-    """CPU-testable compatibility, row budgets and demux around an official model."""
+    """Group compatible requests within the row limit and return each forecast in request order.
+
+    Tests can use a CPU forecaster without starting Ray.
+    """
 
     def __init__(self, adapter, forecaster, *, max_requests=4, trace_file=None):
         from vtsfm.adapters import get_adapter
@@ -64,7 +67,10 @@ class ForecastBatchCore:
                 'key': (max(lengths), horizon)}
 
     def groups(self, requests):
-        """FIFO-compatible dense groups; ragged requests retain isolated math."""
+        """Group adjacent requests with the same context length and horizon.
+
+        Keep each request with unequal history lengths in a separate group.
+        """
         pending, rows, key = [], 0, None
         for index, request in enumerate(requests):
             if request['ragged']:
@@ -168,11 +174,9 @@ def deployment(serve, args, provenance):
 
         @serve.batch(max_batch_size=4, batch_wait_timeout_s=.002, max_concurrent_batches=1)
         async def batched(self, requests):
-            # Serial GPU calls run off the actor event loop, allowing new HTTP
-            # arrivals to fill the next dynamic batch while the current one runs.
-            # Native TimesFM reconfigures its forecast wrapper with compile()
-            # for every call. Keep configuration and forecast on this one thread;
-            # NativeForecaster enters thread-local torch.inference_mode itself.
+            # Run GPU calls on one thread so the event loop can fill the next batch.
+            # TimesFM calls compile() before each forecast. Keep both operations
+            # on that thread. NativeForecaster sets torch.inference_mode there.
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(self.executor, self.core.predict_batch, requests)
 
@@ -183,8 +187,7 @@ def deployment(serve, args, provenance):
 
         @app.get('/metadata')
         async def metadata(self):
-            # Snapshot counters on their owner thread while an HTTP batch may
-            # still be running; Counter iteration must not race new widths.
+            # Read counters on the forecast thread to prevent updates during iteration.
             diagnostics = await asyncio.get_running_loop().run_in_executor(
                 self.executor, self.core.diagnostics)
             return {**self.native.metadata(), **provenance,
@@ -269,8 +272,8 @@ def main():
                        'VTSFM_FORECAST_EXECUTION': 'eager', 'NVIDIA_TF32_OVERRIDE': '0',
                        'OMP_NUM_THREADS': '4'}.items():
         os.environ[key] = value
-    # Ray replica processes must find the independent reference helper even if
-    # their working directory differs. Keep an installed dependency overlay first.
+    # Use absolute paths because Ray replicas can have different working directories.
+    # Preserve the order of the inherited paths, including the dependency overlay.
     inherited = [str(Path(path).resolve()) for path in os.environ.get('PYTHONPATH', '').split(os.pathsep) if path]
     os.environ['PYTHONPATH'] = os.pathsep.join(dict.fromkeys(
         [*inherited, str(ROOT / 'tests'), str(ROOT / 'src'), str(ROOT)]))
@@ -290,8 +293,8 @@ def main():
         probe.bind(('127.0.0.1', args.port))
     revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, check=True,
                               capture_output=True, text=True).stdout.strip()
-    # Ray adds session/sockets suffixes, so a long benchmark artifact path can
-    # exceed the Unix socket limit. This freshly created short root is ours alone.
+    # Use a private directory for this run. Keep the path short because Ray
+    # adds session and socket names to the Unix socket path.
     session_root = Path(tempfile.mkdtemp(prefix='r51-', dir='/tmp'))
     provenance = {'source_revision': revision,
                   'owned_ray_session_root': str(session_root),
@@ -306,16 +309,15 @@ def main():
 
     def terminate(signum, frame):
         done.set()
-        # Also unwind initialization/deployment waits so the owned cluster can
-        # be cleaned up if the parent cancels before readiness.
+        # Interrupt startup waits so cleanup can run if the parent cancels early.
         raise SystemExit(128 + signum)
 
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, terminate)
     cluster_started = serve_started = False
     try:
-        # address=local always creates this driver's own cluster. Never attach
-        # to an existing service or issue the global `ray stop` command.
+        # Start a private cluster. Never attach to an existing service or run
+        # the global `ray stop` command.
         ray.init(address='local', num_cpus=args.ray_cpus, num_gpus=1,
                  include_dashboard=False, namespace=f'issue51-{uuid4().hex}',
                  _node_ip_address='127.0.0.1', _temp_dir=str(session_root))

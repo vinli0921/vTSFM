@@ -4,25 +4,20 @@
 # implementation (Copyright 2025 Google LLC), licensed under Apache-2.0.
 # https://github.com/google-research/timesfm/tree/e51928e27119cb17bebc005be2696b75e0a9e688
 # See the repository LICENSE.
-"""Batched neural layers with request-local native attention for block decoding.
+"""Decode TimesFM blocks in batches with a separate KV cache for each request.
 
-Inputs are FP32 ``[sum(request_rows), 4, 32]`` with matching boolean masks.
-``cache_groups[request][layer]`` owns that request's original full-width K/V;
-``positions[request]`` is its CPU-known physical write position. Each request's
-layer caches share their geometry and counters, maintained by the stepper's
-initialization and identical per-layer updates. No counter is read back to CPU.
+Batch the tokenizer, QKV projections, RoPE, normalization, MLP, output
+projection and forecast heads. Even a single request batches both signs.
+Compute masks, positions and counts once per forward pass for all layers.
 
-Tokenizer, QKV, RoPE, normalization, output projection, MLP and forecast heads
-stay batched. Native masks and integer position/count metadata are built once
-per forward and reused across layers. Each request updates its own K/V in place.
-Equal-width CUDA FP32 caches use one copy-only append/gather dispatch per layer
-with call-local scratch; other paths retain temporary K/V concatenation or
-separate native calls. Packs never replace owned caches or require copyback.
+Each request updates its cache in place. For eligible CUDA FP32 caches of
+equal width, one kernel per layer appends new patches and gathers K/V for
+attention. Other paths concatenate K/V temporarily or run attention separately.
+The temporary buffers never replace the original caches.
 
-The caller owns inference mode and request lifetimes. This helper never changes
-model methods or weights. Prefill and whole-forecast calls keep the original
-native path; singleton AR also batches its two flip groups through this helper.
-Call ``validate_block_decode_source`` once in the stepper constructor.
+The caller controls inference mode and request lifetimes. The model methods
+and weights stay unchanged. Call ``validate_block_decode_source`` once in the
+stepper constructor.
 """
 
 import hashlib
@@ -41,10 +36,9 @@ _PINNED_FORWARD_SHA256 = {
 
 
 def validate_block_decode_source(model):
-    """Reject changed native forward algorithms before enabling the copied path.
+    """Check the source of each native forward method against the pinned version.
 
-    Check class methods deliberately: an execution policy may wrap an instance's
-    forward without changing the pinned algorithm used by this private helper.
+    Inspect the class because execution policies can wrap individual instances.
     """
     methods = [('model', type(model).forward)]
     for layer in model.stacked_xf:
@@ -64,7 +58,7 @@ def validate_block_decode_source(model):
 
 
 def _decode_groups(model, inputs, masks, cache_groups, positions, *, prefill=False):
-    """Validate CPU geometry before any cache can be changed."""
+    """Check row counts and write positions on the CPU before updating any cache."""
     if (inputs.ndim != 3 or inputs.shape[1] < 1 or inputs.shape[2] != model.p
             or (not prefill and inputs.shape[1] != model.m) or masks.shape != inputs.shape):
         if prefill:
@@ -76,8 +70,8 @@ def _decode_groups(model, inputs, masks, cache_groups, positions, *, prefill=Fal
     for caches, position in zip(cache_groups, positions, strict=True):
         if type(position) is not int or position < 0 or len(caches) != model.x:
             raise ValueError('Block cache groups need nonnegative integer positions and every layer')
-        # The stepper constructs every layer with identical request geometry;
-        # dtype, device and independent ownership do not change between blocks.
+        # All layers use the same row count and capacity for this request.
+        # The dtype, device and cache owner stay fixed across blocks.
         rows, capacity = caches[0].key.shape[:2]
         if rows < 1 or position + inputs.shape[1] > capacity:
             raise ValueError('Block cache request rows or write capacity are invalid')
@@ -91,11 +85,10 @@ def _decode_groups(model, inputs, masks, cache_groups, positions, *, prefill=Fal
 
 
 def _decode_positions(inputs, masks, groups):
-    """Layer-invariant native positions/counters, shared by attention backends.
+    """Compute positions for all layers from the counters in layer zero.
 
-    All layers start with identical counters, see the same patch masks and
-    advance once. Reading layer zero therefore gives the native values for
-    every layer; each layer still updates its own independent counters below.
+    Each layer has its own counters. Their values match because all layers
+    start at the same position, use the same masks and advance once per call.
     """
     n_patches = inputs.shape[1]
     next_index = torch.cat([caches[0].next_index for _, caches, _ in groups]).clone()
@@ -107,7 +100,7 @@ def _decode_positions(inputs, masks, groups):
 
 
 def _decode_metadata(inputs, masks, groups):
-    """Build request-local dense causal masks once per neural forward."""
+    """Build a dense causal mask for each request once per forward pass."""
     n_patches = inputs.shape[1]
     position, num_masked, next_index = _decode_positions(inputs, masks, groups)
     attn_masks = [make_attn_mask(
@@ -122,7 +115,7 @@ def _decode_metadata(inputs, masks, groups):
 def _attention_forward(attention, inputs_q, groups, layer_index, position, num_masked, attn_masks,
                        batched_mask, attention_backend=None, attention_state=None,
                        cache_pack=None, defer_counters=False):
-    # Follow pinned MultiHeadAttention.forward math through the scaled Q/K/V.
+    # Preserve the operation order in the pinned MultiHeadAttention.forward.
     b, n_patches, _ = inputs_q.shape
 
     if attention.fuse_qkv:
@@ -147,8 +140,7 @@ def _attention_forward(attention, inputs_q, groups, layer_index, position, num_m
         query = attention.per_dim_scale(query)
 
     if attention_backend is not None:
-        # The experimental boundary sees already transformed Q/K/V. It owns
-        # cache append and attention only; every neural operation is shared.
+        # The backend handles only cache writes and attention.
         x = attention_backend.attend(layer_index, query, key, value, attention_state)
         for section, caches, _ in groups:
             caches[layer_index].next_index += n_patches
@@ -160,8 +152,7 @@ def _attention_forward(attention, inputs_q, groups, layer_index, position, num_m
         for section, caches, start in groups:
             cache = caches[layer_index]
             stop = start + n_patches
-            # Python integer slices use known request geometry, avoiding the native
-            # CUDA-scalar slice-bound synchronization as well as full-cache copies.
+            # Python indices avoid a CUDA scalar read. Copy only the new patches.
             cache.key[:, start:stop].copy_(key[section])
             cache.value[:, start:stop].copy_(value[section])
             if not defer_counters:
@@ -169,8 +160,8 @@ def _attention_forward(attention, inputs_q, groups, layer_index, position, num_m
                 cache.num_masked = num_masked[section].clone()
 
         if batched_mask is not None:
-            # Full native widths and per-row masks are unchanged. Only these
-            # temporary gathers combine independent owners; no K/V is scattered back.
+            # Keep the full cache width and each row's mask. The temporary
+            # tensors combine rows for attention and need no copy back.
             key = torch.cat([caches[layer_index].key for _, caches, _ in groups])
             value = torch.cat([caches[layer_index].value for _, caches, _ in groups])
             x = attention.attention_fn(query, key, value, mask=batched_mask)
@@ -203,31 +194,35 @@ def _transformer_forward(layer, input_embeddings, groups, layer_index, position,
 
 def block_decode_forward(model, inputs, masks, cache_groups, positions, *, attention_backend=None,
                          prefill=False, optimize_cache=True):
-    """Batch neural layers while native attention updates each owned cache.
+    """Process four input patches per row and update each request's cache in place.
 
-    Return the native ``((input_embeddings, output_embeddings, point, spread),
-    cache_groups)`` structure, keeping the supplied request-major cache objects.
-    This function advances four input patches by default. Experimental
-    ``prefill=True`` accepts any positive static patch count, using the same
-    neural expressions and CPU-known cache slices to support graph capture.
-    Normal serving retains the upstream prefill path.
+    Supply FP32 inputs of shape ``[sum(request_rows), 4, 32]`` and matching
+    boolean masks. Each ``cache_groups[request][layer]`` holds one layer's
+    cache. Supply the physical write index in ``positions[request]`` as a
+    Python integer to avoid reading a counter back from the GPU.
 
-    ``optimize_cache=False`` preserves the historical append/pack and counter
-    path for matched CUDA-graph controls and targeted diagnostic comparisons.
+    Return ``((input_embeddings, output_embeddings, point, spread), cache_groups)``
+    with the original cache objects.
 
-    ``attention_backend`` is an experimental cache/attention boundary. Its
-    ``prepare(model, inputs, masks, cache_groups, positions)`` validates geometry
-    and returns ``(groups, position, num_masked, opaque_state)``. Groups contain
-    ``(row_slice, layer_caches, physical_position)``; counters retain native
-    semantics even when their dense K/V payloads are empty. Preparation runs
-    once, before model calls. ``attend(layer, q, k, v, state)`` receives scaled,
-    normalized/rotated Q/K and V, all ``[rows,patches,heads,head_dim]``, and returns an
-    attended tensor of the same shape. It must not mutate the supplied counters;
-    this shared helper advances them. Normal serving omits the argument.
+    For graph capture, ``prefill=True`` accepts any fixed positive patch count.
+    Standard serving uses upstream prefill. Set ``optimize_cache=False`` to
+    keep the original cache writes, packing and counter updates for comparisons.
+
+    An experimental attention backend must supply two methods. Before the forward pass,
+    ``prepare(model, inputs, masks, cache_groups, positions)`` checks the shapes
+    and returns ``(groups, position, num_masked, state)``. Each group contains
+    ``(row_slice, layer_caches, physical_position)``. The counters keep their
+    native meaning even when the dense K/V tensors are empty.
+
+    ``attend(layer, q, k, v, state)`` receives Q/K/V tensors of shape
+    ``[rows, patches, heads, head_dim]``. The caller normalizes Q and K
+    after optional RoPE. Only Q can receive per-dimension scaling.
+    V stays as projected. Return the same shape and leave the counters
+    unchanged. The caller advances them.
     """
     cache_pack = None
-    # Captured graphs and experimental backends keep their existing counter
-    # storage/update behavior. Ordinary AR counters are layer invariant.
+    # Defer counter updates only when all layers can share one update.
+    # Graph capture and experimental backends keep per-layer updates.
     defer_counters = (optimize_cache and attention_backend is None and not prefill
                       and (inputs.device.type != 'cuda' or not torch.cuda.is_current_stream_capturing()))
     if attention_backend is None:
@@ -260,8 +255,7 @@ def block_decode_forward(model, inputs, masks, cache_groups, positions, *, atten
 
     if defer_counters:
         for section, caches, _ in groups:
-            # One batched update per owner, with disjoint layer slices. Native
-            # fallbacks may still increment layer counters independently in place.
+            # Give each layer a separate slice so fallback calls can update it in place.
             next_index = caches[0].next_index.expand(len(caches), -1) + inputs.shape[1]
             masked = num_masked[section].repeat(len(caches), 1)
             for layer, cache in enumerate(caches):

@@ -15,7 +15,7 @@ FORECAST_SETTINGS = ForecastSettings(
     default_horizon=96, default_quantiles=(0.1, 0.5, 0.9),
 )
 DECODE_BLOCK_SIZE = 768
-PATCH_SIZE = 32  # From config.json at MODEL_REVISION; GPU tests check the loaded model.
+PATCH_SIZE = 32  # GPU tests check this config.json value against the pinned model.
 COMPILE_SCOPE_ENV = 'VTSFM_TOTO_COMPILE_SCOPE'
 UNIT_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
 BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH'
@@ -32,7 +32,7 @@ def unit_scaling_mode(environment):
 
 
 def compile_scope(environment, execution, precision):
-    """Select the experimental FP32 whole forecast or the established guarded core."""
+    """Select the transformer core or the experimental FP32 whole forecast for compilation."""
     scope = environment.get(COMPILE_SCOPE_ENV, 'core')
     if scope not in ('core', 'whole'):
         raise ValueError(f'{COMPILE_SCOPE_ENV} must be core or whole, got {scope!r}')
@@ -53,7 +53,7 @@ TOTO2 = AdapterSpec(
     ),
     supports_group_attention=True,
     admission_limits=DEFAULT_LIMITS,
-    # The wider A100 profile covers a full forward of sixteen maximum requests.
+    # The wider A100 profile covers 16 maximum-size requests in one worker step.
     eager_fp32_admission_ceiling=replace(
         DEFAULT_LIMITS,
         max_scheduled_requests=16,

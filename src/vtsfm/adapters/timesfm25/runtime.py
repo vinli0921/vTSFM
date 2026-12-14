@@ -1,4 +1,4 @@
-"""Tensor-only forecasting around the pinned TimesFM 2.5 decoder."""
+"""Run tensor forecasts with the pinned TimesFM 2.5 decoder."""
 
 import os
 from contextvars import ContextVar
@@ -19,7 +19,7 @@ from .patch_statistics_config import EAGER_PATCH_GEOMETRIES, EAGER_PATCH_STATS_E
 from .spec import FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, TIMESFM25, compile_scope, flip_layout
 
 
-# Keep explicit graph replay under the adapter’s separate buffer owner.
+# The adapter manages CUDA graph replay and the fixed buffers.
 _WIDER_INDUCTOR_OPTIONS = {'triton.cudagraphs': False}
 
 
@@ -70,7 +70,11 @@ class TimesFMRuntime:
 
     @torch.inference_mode()
     def forecast(self, context, horizon):
-        """Forecast [rows, 9, horizon] from finite histories with left NaN padding."""
+        """Return forecasts of shape ``[rows, 9, horizon]`` on the model device.
+
+        Supply finite histories of shape ``[rows, context]``. Use NaN only for
+        left padding.
+        """
         context = context.to(device=next(self.model.parameters()).device, dtype=torch.float32)
         policy = getattr(self, 'fixed_forecast', None)
         if policy is not None:
@@ -83,7 +87,10 @@ class TimesFMRuntime:
 
     @torch.inference_mode()
     def execute(self, batch: PreparedBatch) -> ExecutionResult:
-        """Collate prepared independent rows with a common dense history length."""
+        """Forecast independent rows with equal history lengths on the model device.
+
+        Return the requested quantiles in batch order as ``[rows, quantiles, horizon]``.
+        """
         if getattr(self, 'flip_layout', 'packed') != 'packed' and len(batch.requests) > 1:
             raise ValueError('TimesFM split flips require one independent forecast request per model call')
         key = batch.plan.key
@@ -97,8 +104,8 @@ class TimesFMRuntime:
         if batch.requests[0].context.device != device:
             raise ValueError('Prepared TimesFM inputs must be on the model device')
 
-        # A wider padded row changes upstream normalization even if its mask
-        # hides the added points. Use the same history width as isolated forecasts.
+        # Extra padding changes normalization even when masked. Keep the
+        # history width that each row would have in a separate forecast.
         length = batch.requests[0].context_lengths[0]
         if any(n != length for request in batch.requests for n in request.context_lengths):
             raise ValueError('Prepared TimesFM batches require equal history lengths')
@@ -159,7 +166,7 @@ class TimesFMRuntime:
             finally:
                 self._split_linear_rows.reset(token)
         else:
-            # A fixed graph can require separate sign passes independently of the runtime layout.
+            # A fixed graph can override the default layout to run each sign separately.
             if split_flips is None:
                 split_flips = layout == 'split'
             forecast, flipped_forecast, spread, flipped_spread = self._decode_flips(
@@ -179,8 +186,8 @@ class TimesFMRuntime:
 
     def _decode_flips(self, normalized, padding, horizon, *, packed, decode_quantiles=None):
         if not packed:
-            # Use the same batch size as upstream for both x and -x. Packing
-            # the passes can change FP32 reductions in geometry-sensitive GEMMs.
+            # Use the native batch size for each sign. Packing both signs can
+            # change how matrix multiplication rounds FP32 results.
             decode = self._decode_quantiles if decode_quantiles is None else decode_quantiles
             forecast, spread = decode(normalized, padding, horizon)
             flipped_forecast, flipped_spread = decode(-normalized, padding, horizon)
@@ -193,17 +200,17 @@ class TimesFMRuntime:
 
 
 def _supports_split_linear(context, observed, horizon):
-    # The measured A100 geometry uses one native prefill per sign and no AR.
+    # The A100 test covered only this prefill shape with no autoregressive steps.
     return (context.shape == (5, 512) and horizon == 96 and context.is_cuda
             and context.dtype == torch.float32 and torch.cuda.get_device_capability(context.device) == (8, 0)
             and bool(observed.all()))
 
 
 def _install_split_linear(model):
-    """Keep each Linear's native per-sign GEMM geometry inside a packed decode."""
-    # Keep these per-instance forward overrides eager-only. They read a ContextVar
-    # set for each decode. Compilation can specialize the Python branch, and
-    # CUDA Graph replay runs the kernels selected during capture.
+    """Run each linear layer at its native batch size for each sign during packed decode."""
+    # Use these overrides only in eager mode. The branch depends on a ContextVar
+    # set for each decode. Compilation can specialize the branch, and CUDA
+    # graphs replay the kernels selected during capture.
     active_rows = ContextVar('timesfm_split_linear_rows', default=0)
 
     def wrap(linear):
@@ -226,7 +233,7 @@ def _install_split_linear(model):
 
 
 def compile_model(model):
-    """Keep native norm, activation and SDPA arithmetic inside the neural core."""
+    """Compile the neural core and keep normalization, activations and SDPA eager."""
     from timesfm.torch.normalization import RMSNorm
     from timesfm.torch.transformer import MultiHeadAttention
 

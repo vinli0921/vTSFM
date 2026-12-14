@@ -1,8 +1,8 @@
-"""Resumable eager FP32 Moirai 2 quantile forecasts for independent univariate rows.
+"""Resume Moirai 2 quantile forecasts between 64-point blocks in eager FP32.
 
-Each owner keeps the native true-length batch geometries. The first call
-has one trajectory per row; subsequent calls carry nine and reduce all 81
-candidates. No attention KV or token-prefix reuse is assumed.
+Group rows by history length within each request. The first call uses one
+trajectory per row. Later calls use nine and reduce 81 candidates per point.
+Each call processes the full sequence without a KV cache.
 """
 from dataclasses import dataclass
 import hashlib
@@ -42,8 +42,8 @@ class MoiraiBlockState:
 
     @property
     def bucket(self):
-        # Even equal-shape *additional* rows can change GEMM rounding enough to
-        # diverge after 16 autoregressive rounds. Preserve each native batch.
+        # Keep requests separate. Adding rows of the same shape can change
+        # GEMM rounding enough to break native parity after 16 rounds.
         return (id(self),)
 
     @property
@@ -79,6 +79,11 @@ class MoiraiStepper:
 
     @torch.inference_mode()
     def initialize(self, context, horizon, *, context_lengths=None):
+        """Group FP32 histories of shape [rows, context] by length on the model device.
+
+        Use NaN only for left padding. Graph replay requires two full
+        512-point histories and a horizon of 1024 points.
+        """
         model_device = next(self.runtime.model.parameters()).device
         if context.ndim != 2 or context.dtype != torch.float32 or context.device != model_device:
             raise ValueError('Moirai block input must be FP32 [rows, context] on the model device')
@@ -86,7 +91,7 @@ class MoiraiStepper:
         if (not 1 <= rows <= DEFAULT_LIMITS.max_request_rows or not 1 <= width <= DEFAULT_LIMITS.max_context
                 or type(horizon) is not int or not 1 <= horizon <= DEFAULT_LIMITS.max_horizon):
             raise ValueError('Moirai block shape exceeds the admission envelope')
-        if context_lengths is None:  # Direct numerical callers lack the transport's CPU lengths.
+        if context_lengths is None:  # Direct calls can omit the CPU lengths.
             context_lengths = torch.isfinite(context).sum(dim=1).tolist()
         if (len(context_lengths) != rows or any(type(n) is not int or not 1 <= n <= width for n in context_lengths)):
             raise ValueError('Moirai block lengths must match the numerical rows')
@@ -98,7 +103,7 @@ class MoiraiStepper:
         groups = []
         for length in sorted(set(context_lengths)):
             indices = tuple(i for i, n in enumerate(context_lengths) if n == length)
-            # Uniform requests (including the eight-row maximum) need no gather.
+            # Skip the gather when all rows have the same length.
             values = context[:, -length:] if len(indices) == rows else context[list(indices), -length:]
             key = (length, horizon, context.device)
             cached = self.runtime._cached_runner
@@ -151,7 +156,8 @@ class MoiraiStepper:
         start = round_index * per_call
         count = min(per_call, group.prediction_tokens - start)
         absolute = group.context_tokens + start
-        # Shape [rows, (previous trajectories), future patches, quantiles, patch].
+        # Recursive rounds add a trajectory axis after the row axis in
+        # [rows, future patches, quantiles, points per patch].
         block = predictions[..., absolute - 1, :].unflatten(-1, (per_call, 9, PATCH_SIZE))[..., :count, :, :]
         if round_index:
             candidates = block.permute(0, 2, 1, 3, 4).flatten(2, 3)
@@ -161,7 +167,7 @@ class MoiraiStepper:
             group.inputs = ()
             return
         if not round_index:
-            # Only targets and prediction masks are modified by future rounds.
+            # Clone only the targets and prediction masks. Later rounds write to both.
             expanded = tuple(field.unsqueeze(1).expand(-1, 9, *field.shape[1:]) for field in group.inputs)
             group.inputs = (expanded[0].clone(), *expanded[1:5], expanded[5].clone())
         group.inputs[0][:, :, absolute:absolute + count].copy_(block.transpose(1, 2))
@@ -176,6 +182,7 @@ class MoiraiStepper:
         return state.blocks_done * self.block_size >= state.horizon
 
     def finalize(self, state):
+        """Return a compact [rows, 9, horizon] tensor in the original row order."""
         if not self.complete(state) or not state.groups:
             raise ValueError('Cannot finalize an unfinished or released Moirai forecast')
         if len(state.groups) == 1:

@@ -33,16 +33,14 @@
 #
 
 
-"""Bounded calibration batches for sktime's existing interval calculations.
+"""Limit the work per calibration origin in sktime 1.2.0.
 
-Only the sliding-origin forecast loop changes. sktime retains interval quantiles,
-coverage, the final fitted forecast, and its signed-residual convention.
+sktime still computes the intervals and the final forecast. It keeps
+the same coverage, quantiles and sign convention for residuals.
 
-Lead indexing (sktime 1.2.0): residual row ``origin`` comes from a fit on
-``y.iloc[:origin]``, so column ``origin`` is lead 1. ``_predict_interval_series``
-reads ``np.diagonal(residuals, offset=k)`` for relative step ``k``, which is
-lead ``k + 1``. Intervals for ``fh = 1..H`` therefore read leads ``2..H + 1``;
-lead 1 and leads beyond ``H + 1`` are computed but never read.
+The fit at each origin uses ``y.iloc[:origin]``. Column ``origin`` therefore
+holds lead 1. For step ``k``, sktime reads diagonal ``k`` of the residual
+matrix. This gives lead ``k + 1``. Steps 1 through H need leads 2 through H + 1.
 """
 
 from numbers import Integral
@@ -54,28 +52,22 @@ from sktime.forecasting.conformal import ConformalIntervals
 
 
 class BatchedConformalIntervals(ConformalIntervals):
-    """Use an explicit point-forecast batch callback during initial calibration.
+    """Batch point forecasts during initial calibration.
 
-    ``batch_predict(forecasters, future_indexes)`` receives fitted, independent clones
-    and their original future indexes. It must return one point-forecast Series
-    per clone, with exactly the target index. Contexts and horizons can differ;
-    the callback owns any model-specific collation or grouping restrictions.
+    ``batch_predict(forecasters, future_indexes)`` receives independent fitted
+    clones and their original future indexes. Return one Series per clone
+    with the exact target index. The callback groups compatible contexts
+    and horizons. ``batch_size`` limits the clones per callback.
 
-    With ``cap_calibration_horizon=True`` (#19), each calibration origin
-    forecasts only ``max(fh) + 1`` steps, the longest lead any interval method
-    reads, instead of the whole remaining history. Residual-matrix entries
-    beyond that lead stay NaN. The cap works with or without a callback; it
-    requires a known positive horizon, and a later interval request that needs a
-    longer lead raises instead of reading the missing residuals. Without a
-    callback, each origin is fitted, scored and released before the next fit, so
-    at most one calibration forecaster is alive at a time; ``batch_size`` bounds
-    only callback batches.
+    If ``cap_calibration_horizon=True``, forecast at most ``max(fh) + 1``
+    steps per origin. Later residuals stay NaN. The cap needs a known
+    positive horizon. A capped fit rejects longer intervals and parameter
+    updates. Refit in either case. Without a callback, the capped path
+    fits, scores and releases one origin at a time.
 
-    With no callback and no cap, or with covariates, origin sampling, explicit
-    ``n_jobs``, updates or a multi-index series, sktime's original uncapped
-    implementation runs. ``update`` after a capped fit is rejected, so a capped
-    fit keeps no per-origin forecasters in ``forecasters_``. Existing
-    constructor arguments retain their original order and defaults.
+    The original sktime calculation handles covariates, sampled origins,
+    explicit ``n_jobs``, uncapped updates and multi-index series. It also
+    applies when both the callback and cap are absent.
     """
 
     def __init__(self, forecaster, method='empirical', initial_window=None,
@@ -95,7 +87,7 @@ class BatchedConformalIntervals(ConformalIntervals):
                          verbose=verbose, n_jobs=n_jobs)
 
     def _needed_lead(self, fh):
-        """Longest residual lead the intervals for ``fh`` read (see module docstring)."""
+        """Return the last residual lead that sktime reads for this horizon."""
         steps = np.asarray(fh.to_relative(self.cutoff))
         return int(steps.max()) + 1 if len(steps) and steps.max() >= 1 else None
 
@@ -120,16 +112,12 @@ class BatchedConformalIntervals(ConformalIntervals):
         residuals = pd.DataFrame(index=index, columns=index, dtype=float)
 
         if batch_predict is None:
-            # Serial capped calibration (horizon is set here): fit, score and release
-            # each origin before fitting the next, as sktime's native loop does. A
-            # wrapper that loads weights on every fit (sktime's Moirai 2) then holds
-            # one calibration copy beside the full-history model, and forecasters that
-            # draw random numbers in both fit and predict keep sktime's draw order.
+            # Keep sktime's random draw order and only one extra copy of the weights.
             for origin in range(first, len(y)):
                 target = y.iloc[origin:origin + horizon]
                 fitted = forecaster.clone().fit(y.iloc[:origin], fh=target.index)
                 residuals.loc[y.index[origin]] = fitted.predict_residuals(target)
-                del fitted  # Otherwise it stays alive through the next origin's fit.
+                del fitted  # Release the model before the next fit.
             return residuals
 
         for start in range(first, len(y), self.batch_size):
@@ -167,16 +155,14 @@ class BatchedConformalIntervals(ConformalIntervals):
                     else:
                         difference = target.to_numpy(dtype=float) - values
                     residuals.loc[y.index[origin], target.index] = difference
-                # Native sktime updates reuse these fitted origin forecasters. Capped fits
-                # reject updates, so they keep none: wrappers that load a model on every
-                # fit (sktime's Moirai 2) would otherwise hold one GPU copy per origin.
+                # Only uncapped updates need these models. Retaining them can
+                # keep one GPU copy of Moirai per origin.
                 if horizon is None:
                     self.forecasters_.append({'id': str(y.index[origin]), 'forecaster': fitted})
         return residuals
 
     def _update(self, y, X=None, update_params=True):
-        # Native updates extend rows with origin forecasters fitted for the capped
-        # horizon, which would mix capped and uncapped residuals. Refit instead.
+        # An update would mix capped and uncapped residuals.
         if update_params and getattr(self, 'calibration_horizon_', None) is not None:
             raise NotImplementedError('update after capped calibration is unsupported; refit instead')
         return super()._update(y, X, update_params=update_params)

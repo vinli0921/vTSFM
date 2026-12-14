@@ -168,7 +168,11 @@ def _top_processes(intervals, processes, top):
 
 
 def summarize(path, *, window_ns=None, device=None, host_pids=(), completed=None, top=8):
-    """Return one report without changing the profiler export."""
+    """Summarize the selected time window without changing the Nsight export.
+
+    Overlapping GPU events count once toward active time. Host API time can
+    include waits, and calls on different threads can overlap.
+    """
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         available = tables(db)
         window = _capture_window(db, available, window_ns)

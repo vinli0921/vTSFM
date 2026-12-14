@@ -19,9 +19,8 @@ MODALITY = 'timeseries'
 
 
 def fields():
-    # Shared fields split distinct requests into separate vLLM groups; the raw
-    # runner's dict.update then retains only the final group's values. Batched
-    # fields keep every request, stacking equal shapes and retaining ragged lists.
+    # With shared fields, the runner's dict.update overwrites earlier groups.
+    # Batched fields preserve every request, even when the shapes differ.
     return {'context': MultiModalFieldConfig.batched(MODALITY),
             'request_metadata': MultiModalFieldConfig.batched(MODALITY, keep_on_cpu=True)}
 
@@ -51,7 +50,7 @@ class ForecastInputBuilder(BaseDummyInputsBuilder):
         return ''
 
     def get_dummy_mm_data(self, seq_len, mm_counts, mm_options=None):
-        # Minimal warmup input; this does not represent peak request memory.
+        # This small warmup input cannot measure peak request memory.
         metadata = encode_metadata('vtsfm-dummy', [None], [32], 1, [0.5])
         return {MODALITY: {'context': [torch.ones(1, 32)],
                           'request_metadata': [torch.tensor(list(metadata), dtype=torch.uint8)]}}
@@ -73,7 +72,7 @@ class ForecastMultiModalProcessor(BaseMultiModalProcessor):
         data = mm_items[MODALITY].get(0)
         values = {name: MultiModalFieldElem(data=data[name], field=config.field)
                   for name, config in fields().items()}
-        # In block mode each marker is one forecast block, never a numeric value.
+        # In block mode each marker represents one forecast block.
         blocks = (forecast_blocks(decode_metadata(data['request_metadata'])['horizon'])
                   if os.environ.get(CONTINUOUS_ENV) == '1' else 1)
         return mm_input(

@@ -20,7 +20,7 @@ FLIP_LAYOUT_ENV = 'VTSFM_TIMESFM_FLIP_LAYOUT'
 
 
 def compile_scope(environment, execution, precision, *, continuous=False):
-    """Select the default guarded core or an experimental wider FP32 scope."""
+    """Select the default neural core or an experimental FP32 execution scope."""
     scope = environment.get(COMPILE_SCOPE_ENV, 'core')
     if scope not in COMPILE_SCOPES:
         raise ValueError(f'{COMPILE_SCOPE_ENV} must be one of {COMPILE_SCOPES}, got {scope!r}')
@@ -32,7 +32,7 @@ def compile_scope(environment, execution, precision, *, continuous=False):
 
 
 def flip_layout(environment, precision, *, execution, independent_whole_forecast):
-    """Select TimesFM's flip geometry without loading the numerical runtime."""
+    """Select how to batch the two signs without loading the model."""
     layout = environment.get(FLIP_LAYOUT_ENV, 'packed')
     layouts = ('packed', 'split', 'split-linear')
     if layout not in layouts:
@@ -57,7 +57,7 @@ TIMESFM25 = AdapterSpec(
     ),
     supports_group_attention=False,
     admission_limits=DEFAULT_LIMITS,
-    # The A100 whole-forecast probe held sixteen maximum-size requests in one forward.
+    # One A100 worker step ran 16 maximum-size requests, one model call per request.
     eager_fp32_admission_ceiling=replace(
         DEFAULT_LIMITS, max_scheduled_requests=16, max_forward_bytes=88_081_408),
     admission_cost='vtsfm.adapters.timesfm25.admission:forecast_cost',

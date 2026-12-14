@@ -1,4 +1,4 @@
-"""Whole forecasts with CPU-known KV positions and an optional compiled neural stage."""
+"""Run whole forecasts with KV positions on the CPU and optional compilation of prefill."""
 
 from vtsfm.compilation import compile_method
 
@@ -11,13 +11,13 @@ INDUCTOR_OPTIONS = {'triton.cudagraphs': False}
 
 
 class PositionedForecast(TimesFMStepper):
-    """Serialize prefill and decode with each call owning its normal/flipped KV."""
+    """Run prefill and decode in sequence with separate KV caches for each sign."""
 
     def __init__(self, runtime, *, compiled):
         super().__init__(runtime)
         if compiled:
-            # Prefill always writes at position zero. Compile that stage once per
-            # input shape and keep the later CPU positions on the eager path.
+            # Prefill always writes at position zero. Compile it once per input
+            # shape. Run decode eagerly to avoid compiling each write position.
             compile_method(self, '_prefill_forward', inductor_options=INDUCTOR_OPTIONS)
 
     def _forward(self, inputs, masks, caches, positions, *, prefill):

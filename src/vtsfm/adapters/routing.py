@@ -1,13 +1,12 @@
-"""CPU-safe validation at the worker's forecast routing boundary."""
+"""Match forecasts to worker slots without reading tensor values."""
 
 
 def order_requests(requests, request_ids):
-    """Match transport payloads to actual worker slots, never arrival order."""
+    """Return each request once in worker slot order."""
     requests, request_ids = tuple(requests), tuple(request_ids)
     by_id = {request.request_id: request for request in requests}
     if (not requests or len(by_id) != len(requests)
-            or len(set(request_ids)) != len(request_ids)
-            or len(request_ids) != len(requests) or set(request_ids) != set(by_id)):
+            or len(request_ids) != len(requests) or set(request_ids) != by_id.keys()):
         raise ValueError('Worker request IDs must match transported requests exactly once')
     return tuple(by_id[identity] for identity in request_ids)
 

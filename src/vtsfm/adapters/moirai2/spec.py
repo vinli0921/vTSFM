@@ -15,7 +15,7 @@ FORECAST_SETTINGS = ForecastSettings(
     quantiles=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
     default_horizon=96, default_quantiles=(0.1, 0.5, 0.9),
 )
-# Patch/block constants come from the pinned config; GPU tests check the loaded checkpoint.
+# GPU tests check the patch and block sizes against the pinned checkpoint.
 MOIRAI2 = AdapterSpec(
     name='moirai2', model_id=MODEL_ID, model_revision=MODEL_REVISION,
     architectures=('VTSFMMoiraiForForecasting',),
@@ -29,7 +29,7 @@ MOIRAI2 = AdapterSpec(
     ),
     supports_group_attention=False,
     admission_limits=DEFAULT_LIMITS,
-    # The wider A100 profile covers a full forward of sixteen maximum requests.
+    # The wider A100 profile covers 16 maximum-size requests in one worker step.
     eager_fp32_admission_ceiling=replace(
         DEFAULT_LIMITS,
         max_execution_rows=16,
@@ -43,24 +43,18 @@ MOIRAI2 = AdapterSpec(
         quantiles=FORECAST_SETTINGS.quantiles, supports_point_forecast=False,
         input_patch_size=PATCH_SIZE, output_block_size=OUTPUT_BLOCK_SIZE,
         supports_ragged_batching=True, supports_block_stepping=True,
-        # Horizons beyond one block recurse on all 9 quantile trajectories (9x rows).
-        # Ragged rows are masked as padding; tests/test_moirai_runtime.py checks
-        # them against isolated official forecasts on the GPU.
+        # tests/test_moirai_runtime.py compares masked rows with separate native GPU forecasts.
     ),
 )
 
-# Experimental attention implementation for the Moirai runtime (issue #24).
-# 'upstream' (default) runs pinned uni2ts attention unchanged. 'univariate'
-# replaces it on the loaded model with an exact 4-D fused-SDPA path that drops
-# the per-head constant variate bias; valid because this adapter serves only
-# univariate rows. Univariate only: multivariate input raises ValueError.
-# The server inherits the variable from the launching shell.
+# The server inherits this setting from the shell. The experimental univariate
+# mode uses 4-D SDPA and rejects multivariate rows (see attention.py, issue #24).
 MOIRAI_ATTENTION_ENV = 'VTSFM_MOIRAI_ATTENTION'
 MOIRAI_ATTENTION_MODES = ('upstream', 'univariate')
 
 
 def resolve_attention_mode(environ=None):
-    """Return the selected attention mode; reject unknown values explicitly."""
+    """Validate the attention mode and default to pinned uni2ts attention."""
     import os
 
     value = (os.environ if environ is None else environ).get(MOIRAI_ATTENTION_ENV, 'upstream')
@@ -70,7 +64,7 @@ def resolve_attention_mode(environ=None):
 
 
 def resolve_attention_config(execution: str, precision: str | None, environ=None) -> tuple[str, str | None]:
-    """Resolve the attention mode and pin the opt-in path to eager FP32."""
+    """Require eager FP32 for univariate attention and return the mode and precision."""
     attention = resolve_attention_mode(environ)
     if attention == 'univariate':
         if execution != 'eager' or precision not in (None, 'fp32'):

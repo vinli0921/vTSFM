@@ -1,4 +1,4 @@
-"""Whole-forecast TimesFM pooling adapter."""
+"""Serve TimesFM through vLLM pooling in whole forecasts or 128-point blocks."""
 
 import os
 

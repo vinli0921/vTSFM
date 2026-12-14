@@ -3,11 +3,12 @@
 # Attention transformations are derived from Google LLC's TimesFM Torch code
 # (Copyright 2025 Google LLC), Apache-2.0. Decoder progression remains in the
 # existing TimesFMStepper. See repository LICENSE and google-research/timesfm.
-"""Experimental #14 attention/block-allocator proof, not a serving runner.
+"""Test TimesFM with vLLM's Triton attention and KV block manager (issue #14).
 
-An owned model instance uses vLLM's Triton backend and KV block manager. The
-normalization, transformer layers, heads and forecast assembly stay upstream.
-No CLI serving flag selects this implementation. Use only the manual harness.
+Use the manual harness for the stepper that patches attention. It requires a
+dedicated model instance. The fixed-shape serving subclass passes the backend
+explicitly and leaves the model's attention methods in place. Both paths keep
+TimesFM normalization, transformer layers, output heads and forecast assembly.
 """
 
 from functools import partial
@@ -24,7 +25,7 @@ _NO_FORWARD_OVERRIDE = object()
 
 
 def _run_cleanups(actions, primary_error=None):
-    """Attempt every cleanup and keep the original error as the one raised."""
+    """Run all cleanup actions and preserve the first error."""
     first_error = primary_error
     for action in actions:
         try:
@@ -39,14 +40,13 @@ def _run_cleanups(actions, primary_error=None):
 
 
 class PagedTimesFMStepper(TimesFMStepper):
-    """Keep original forecast state; replace dense KV payloads with page leases.
+    """Store TimesFM K/V in leased pages and keep the original forecast state.
 
-    Each (series, sign) owns a separate lease in one physical layer view. This
-    lets normal/flipped rows share one attention call, just as they share all
-    neural layers in the optimized dense control. Signs never share KV bytes.
-    Dummy DecodeCaches contain only position counters and empty K/V tensors.
-    ``state.cache_bytes`` therefore excludes the arena; report arena.cache_bytes
-    and leased_cache_bytes explicitly. All work is on one CUDA stream.
+    Each series has a separate lease for each sign. Both signs share one
+    attention call per layer and use separate KV storage. Each ``DecodeCache``
+    holds only counters and empty K/V tensors. Thus ``state.cache_bytes``
+    excludes the arena. Report ``arena.cache_bytes`` and
+    ``arena.leased_cache_bytes`` separately. Use one CUDA stream for all work.
     """
 
     _arena_type = None
@@ -146,8 +146,8 @@ class PagedTimesFMStepper(TimesFMStepper):
         state = super().initialize(context, horizon)
         attempted = []
         try:
-            # Drop whole masked PATCH tokens only. Trimming raw histories before
-            # original outer/running normalization would change forecast semantics.
+            # Skip only fully masked patches. Trimming the raw history before
+            # normalization changes the forecast.
             observed = ~state.padding
             starts = observed.shape[1] - observed.sum(-1)
             expected = torch.arange(observed.shape[1], device=context.device) < starts[:, None]
@@ -195,8 +195,8 @@ class PagedTimesFMStepper(TimesFMStepper):
     def _block_decode_forward(self, states, inputs, masks, cache_groups, positions):
         from .block_decode import block_decode_forward
 
-        # The parent's unchanged _advance_passes fuses flip statistics, neural
-        # calls and output storage. Only cache preparation/attention differ.
+        # The parent batches both signs. This backend changes only the cache
+        # preparation and attention.
         self._activate(states, (0, 1))
         try:
             return block_decode_forward(self.model, inputs, masks, cache_groups, positions,
@@ -226,20 +226,18 @@ class PagedTimesFMStepper(TimesFMStepper):
         identities, starts, cuts = self._active
         if cursor != inputs.shape[0] or cursor != len(identities) or any(cuts):
             raise ValueError('Native decode routes must partition the unmasked neural batch')
-        # Counter arithmetic is the exact same helper used by the dense control.
         position, num_masked, _ = _decode_positions(inputs, masks, groups)
         return groups, position, num_masked, (identities, starts, (model.m,) * cursor)
 
     def attend(self, layer_index, query, key, value, metadata):
-        """One packed attention call per layer, including both independent signs."""
+        """Run attention for both signs in one call per layer."""
         identities, starts, sizes = metadata
         shape = query.shape
         packed = [tensor.reshape(-1, self.model.h, self.model.hd) for tensor in (query, key, value)]
         return self.arena.attend(layer_index, 0, *packed, identities, starts, sizes).reshape(shape)
 
     def _new_caches(self, rows, capacity, device):
-        # Native KV lives in arena layer views. These are only upstream-compatible
-        # counters, not hidden dense-cache allocations.
+        # The arena stores K/V. Keep empty tensors for the native cache interface.
         return [DecodeCache(
             next_index=torch.zeros(rows, dtype=torch.int32, device=device),
             num_masked=torch.zeros(rows, dtype=torch.int32, device=device),
@@ -253,8 +251,8 @@ class PagedTimesFMStepper(TimesFMStepper):
             return super()._cohort(states, phase)
         if not states or len({id(state) for state in states}) != len(states):
             raise ValueError('Native decode requires nonempty unique states')
-        # The native backend uses per-row positions. Keep each state's phase,
-        # ownership and completion checks, without dense-cache index equality.
+        # Rows can have different cache positions. Check the phase, owner and
+        # completion of each request separately.
         for state in states:
             super()._cohort([state], phase)
         return states

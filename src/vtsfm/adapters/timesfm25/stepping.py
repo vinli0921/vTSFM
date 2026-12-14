@@ -3,11 +3,10 @@
 # Decoder progression is derived from Google LLC's TimesFM 2.5 Torch decoder
 # (Copyright 2025 Google LLC), distributed under the Apache License, Version 2.0.
 # See https://github.com/google-research/timesfm and the repository LICENSE.
-"""Resumable TimesFM forecasts with adapter-owned, request-local decode caches.
+"""Advance TimesFM forecasts in blocks with separate caches for each request.
 
-Shared decode calls batch neural layers while preserving each request's owned
-caches. Temporary attention gathers never replace those caches, and retired
-requests retain no peer storage.
+Requests can share a decode call. When attention combines requests, it uses
+temporary copies of K/V. Each request retains only its own cache.
 """
 
 from dataclasses import dataclass, field
@@ -18,7 +17,7 @@ from timesfm.torch.util import DecodeCache, revin, update_running_stats
 
 
 # W4: 20 layers × K/V × 2 rows × 44 positions × 16 heads × 80 FP32 values, per flip.
-# Larger slabs increased CUDA allocator reservation at the four-request admission limit.
+# Larger allocations increased reserved CUDA memory at the four-request limit.
 _MAX_PACKED_PREFILL_KV_BYTES = 18_022_400
 
 
@@ -39,7 +38,7 @@ class _PassState:
 
 @dataclass
 class TimesFMForecastState:
-    """CPU geometry plus owned CUDA tensors; never shared between requests."""
+    """Keep shape metadata on the CPU and forecast tensors on the model device for one request."""
 
     rows: int
     context_length: int
@@ -85,7 +84,7 @@ class TimesFMForecastState:
 
 
 def _split_prefill_caches(caches, rows, capacity):
-    """Copy one owner's prefill rows into storage private to this flip."""
+    """Copy one request's prefill rows into separate storage for this sign."""
     key = caches[0].key
     _, width, heads, head_dim = key.shape
     owner_width = min(capacity, width)
@@ -97,10 +96,10 @@ def _split_prefill_caches(caches, rows, capacity):
                             value=cache.value[rows, :owner_width].clone()) for cache in caches]
     kv = [tensor[rows] for cache in caches for tensor in (cache.key, cache.value)]
     if owner_width < width:
-        # Mixed horizons share the widest prefill cache. Retain only this owner's capacity.
+        # Mixed horizons share the widest prefill cache. Keep only the width this request needs.
         kv = [tensor[:, :owner_width] for tensor in kv]
-    # Each layer gets disjoint contiguous views. Native prefill can produce
-    # int64 mask counts while its write indices remain int32.
+    # Give each layer a separate contiguous view. Store the counters separately
+    # because native prefill can use int64 mask counts and int32 write indices.
     kv = torch.stack(kv).unbind()
     next_indices = torch.stack([cache.next_index[rows] for cache in caches]).unbind()
     mask_counts = torch.stack([cache.num_masked[rows] for cache in caches]).unbind()
@@ -110,13 +109,13 @@ def _split_prefill_caches(caches, rows, capacity):
 
 
 class TimesFMStepper:
-    """Advance original TimesFM algorithms one 128-point forecast block at a time.
+    """Advance TimesFM by one 128-point forecast block per call.
 
-    Inputs are FP32 tensors ``[series, raw padded history]`` with left NaNs for
-    missing history. States and forecasts stay on the model device. Normal and
-    sign-flipped decoders retain independent running stats, feedback and caches.
-    Prefill and AR calls batch both passes, so the internal neural batch has twice the
-    independent series counted by admission; the work bound includes both flips.
+    Supply FP32 inputs of shape ``[series, padded_history]`` with NaN on the left
+    for padding. Forecast tensors stay on the model device. Each sign has its
+    own running statistics, feedback and KV cache. Prefill and decode batch
+    both signs together. Admission counts each series once and includes both
+    signs in the work estimate.
     """
 
     def __init__(self, runtime):
@@ -131,6 +130,7 @@ class TimesFMStepper:
 
     @torch.inference_mode()
     def initialize(self, context, horizon, *, context_lengths=None):
+        """Pad the histories to whole patches and allocate state for one request."""
         if (not isinstance(context, torch.Tensor) or context.ndim != 2
                 or not context.shape[0] or not 1 <= context.shape[1] <= 8192):
             raise ValueError('TimesFM block context must be nonempty [series, history<=8192]')
@@ -158,7 +158,7 @@ class TimesFMStepper:
         return state.blocks_done >= (state.horizon + self.model.o - 1) // self.model.o
 
     def model_call_work(self, states):
-        """Conservative shared-call work bound, including both flips."""
+        """Estimate work for both signs at the largest cache capacity in the batch."""
         states = tuple(states)
         return 2 * sum(state.rows for state in states) * max(state.cache_capacity for state in states) ** 2 if states else 0
 
@@ -207,8 +207,8 @@ class TimesFMStepper:
             cursor += state.rows
 
     def _prefill_passes(self, states):
-        # One stream-major [x; -x] call, as in _advance_passes. Rows (and both
-        # flip streams) stay independent; each stream then stores its own half.
+        # Place the original rows before the sign-flipped rows, as in
+        # _advance_passes. Each sign keeps its own half of the results.
         normalized = torch.cat([state.normalized for state in states])
         masks = torch.cat([state.padding for state in states])
         rows = normalized.shape[0]
@@ -233,8 +233,8 @@ class TimesFMStepper:
         spread = revin(spread, context_mu, context_sigma, reverse=True).reshape(2 * rows, -1, self.model.os, self.model.q)[:, -1]
         for stream in range(2):
             half = slice(stream * rows, (stream + 1) * rows)
-            # Row slices are views. A singleton request keeps both halves of its
-            # own allocation; _store splits shared cohorts into per-request storage.
+            # A single request keeps both views. For a shared prefill, _store
+            # copies each request's rows into separate storage.
             stream_caches = [DecodeCache(
                 next_index=cache.next_index[half], num_masked=cache.num_masked[half],
                 key=cache.key[half], value=cache.value[half],
@@ -242,7 +242,7 @@ class TimesFMStepper:
             self._store(states, stream, stream_caches, (n[half], mu[half], sigma[half]), point[half], spread[half])
 
     def _prefill_forward(self, inputs, masks, caches):
-        """Preserve native prefill; fixed-shape graph experiments override it."""
+        """Run native prefill. Fixed-shape graphs override this method."""
         return self.model(inputs, masks, caches)
 
     def _advance_passes(self, states):
@@ -270,7 +270,6 @@ class TimesFMStepper:
             self._store(states, stream, None, tuple(value[section] for value in (n, mu, sigma)), point[section])
 
     def _block_decode_forward(self, states, inputs, masks, cache_groups, positions):
-        """Keep the optimized executor shared with experimental attention paths."""
         from .block_decode import block_decode_forward
 
         return block_decode_forward(self.model, inputs, masks, cache_groups, positions)
@@ -281,8 +280,8 @@ class TimesFMStepper:
             start = state.blocks_done * self.model.o
             stop = min(start + self.model.o, state.horizon)
             length = stop - start
-            # Each flip already owns its raw point-head median for the next AR
-            # step. Stage their difference in the unpublished output's median row.
+            # Save the difference between the two raw medians in channel 4.
+            # Keep each median for feedback. Assemble all quantiles at completion.
             torch.sub(first.feedback[:, :length], flipped.feedback[:, :length], out=state.output[:, 4, start:stop])
             state.blocks_done += 1
             state.normalized = state.padding = None
@@ -302,23 +301,27 @@ class TimesFMStepper:
 
     @torch.inference_mode()
     def prefill(self, states):
+        """Process requests with the same padded width and predict the first block."""
         states = self._cohort(states, 'prefill')
         self._prefill_passes(states)
         self._finish_block(states)
 
     @torch.inference_mode()
     def advance(self, states):
+        """Predict the next block using each request's cache position and feedback."""
         states = self._cohort(states, 'decode')
         self._advance_passes(states)
         self._finish_block(states)
 
     def finalize(self, state):
+        """Return the completed forecast of shape ``[rows, 9, horizon]`` on the model device."""
         self._owner(state)
         if state.released or not self.complete(state):
             raise ValueError('Only a completed, unreleased TimesFM forecast can finalize')
         return state.output
 
     def release(self, state):
+        """Drop the request's tensor references after completion or cancellation."""
         self._owner(state)
         for stream in state.passes:
             stream.clear()

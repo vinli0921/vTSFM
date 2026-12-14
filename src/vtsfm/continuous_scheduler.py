@@ -1,8 +1,8 @@
-"""Pinned V1 scheduling bridge: one numerical forecast block per prompt marker.
+"""Schedule one forecast block per prompt marker with the vLLM V1 scheduler.
 
-The upstream scheduler still owns queues, slots, completion and cancellation.
-Its existing prefill lookahead hook limits each request to one block and gates
-new requests using numerical capacity. No vLLM source method is patched.
+vLLM manages queues, slots, completion and cancellation. The prefill
+hook limits each request to one block per step and checks capacity
+before it admits new requests.
 """
 
 import json
@@ -27,17 +27,17 @@ def _request_metadata(request):
 
 
 def request_cost(request, forecast_cost):
-    """Read immutable numerical metadata on CPU; never stage a context here."""
+    """Calculate the cost from CPU metadata without copying the context."""
     metadata = _request_metadata(request)
     return forecast_cost(len(metadata['item_ids']), max(metadata['context_lengths']), metadata['horizon'])
 
 
 class ForecastTraceMixin:
-    """Optional CPU-only enqueue/schedule spans for diagnostic benchmark runs.
+    """Record optional CPU timestamps when the scheduler queues or selects requests.
 
-    Disabled tracing does not read request metadata or sample a clock. Each
-    enabled event uses one append write, with bounded IDs/request count, and
-    retains no request dictionary beyond the upstream scheduler's own state.
+    Each event uses one write and limits the number and length of IDs.
+    The trace keeps no request state. When tracing is off, it reads neither
+    the clock nor the request metadata.
     """
 
     def __init__(self, *args, **kwargs):
@@ -51,8 +51,7 @@ class ForecastTraceMixin:
         selected = requests[:64]
         wire_ids = [_request_metadata(request)['request_id'] for request in selected]
         engine_ids = [request.request_id for request in selected]
-        # A project's valid batch has at most four slots. Also bound diagnostic
-        # output if this tracing-only class is used outside that configuration.
+        # Limit the trace size independently of the configured slot count.
         truncated = len(selected) != len(requests) or any(
             len(identity) > 256 for identity in (*wire_ids, *engine_ids))
         payload = (json.dumps({
@@ -92,11 +91,11 @@ class ForecastTracingScheduler(ForecastTraceMixin, Scheduler):
 
 
 class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
-    """FCFS block scheduling with conservative capacity reserved for active state.
+    """Schedule forecast blocks in queue order and reserve space for active requests.
 
-    A virtual prompt marker represents one model-specific forecast block, not
-    a time-series value or text token. Returning zero for a waiting request
-    uses upstream deferral; returning one schedules exactly its next block.
+    The prefill hook returns zero to defer a request. It returns one to
+    schedule the next block. The adapter defines how many points a block
+    contains.
     """
 
     def __init__(self, *args, **kwargs):
@@ -121,12 +120,9 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
         kv_cache_config = kwargs.get('kv_cache_config', args[1] if len(args) > 1 else None)
         if kv_cache_config is not None and kv_cache_config.kv_cache_groups:
             raise ValueError('Forecast blocks require adapter-owned KV state, without vLLM KV groups')
-        # vLLM 0.33 EngineCore disables chunked prefill for every no-KV model
-        # immediately before constructing the scheduler. Here prompt markers
-        # are resumable forecast blocks, and the adapter owns attention/state;
-        # restore the flag before Scheduler caches/uses this configuration.
-        # GPU workers were initialized with the requested flag before that
-        # EngineCore mutation; restoring it also keeps both sides consistent.
+        # In vLLM 0.33, EngineCore disables chunked prefill for models that
+        # manage their own KV cache. Restore the worker setting before the
+        # scheduler reads it so each marker can advance one forecast block.
         scheduler_config.enable_chunked_prefill = True
         super().__init__(*args, **kwargs)
         spec = block_spec()
@@ -158,9 +154,8 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
                                           limits.max_execution_rows)
 
     def schedule(self, throttle_prefills=False):
-        # Upstream FCFS preserves skipped waiting order. Once the oldest waiter
-        # cannot fit, hold later admissions for this iteration, allowing the
-        # finite active forecasts to drain instead of starving a large waiter.
+        # If the oldest request cannot fit, defer later requests for this
+        # step. Active forecasts can then free the space it needs.
         self._forecast_blocked_waiter = None
         if self.prefill_group_steps:
             self._forecast_group_step += 1
@@ -186,7 +181,7 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
                 and forward_resident_bytes(costs) <= limits.max_forward_bytes)
 
     def _prefill_cohort_count(self, active_costs, queued_costs):
-        """Count a FIFO prefix under the unchanged slot/numerical ceilings."""
+        """Count consecutive waiting requests that fit the slot and work limits."""
         costs, count, rows, work_per_row = list(active_costs), 0, 0, 0
         slots = self.scheduler_config.max_num_seqs - len(costs)
         for candidate in queued_costs[:slots]:
@@ -200,19 +195,17 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
             costs.append(candidate)
             count += 1
             rows, work_per_row = combined_rows, combined_work
-            # The worker may execute a request above the optional fusion cap
-            # alone; such a request cannot justify waiting for a larger call.
+            # A request above the fusion limit must run alone.
             if rows > self.prefill_group_rows:
                 break
         return count
 
     def _group_prefill(self, request, candidate, active_costs):
-        """Briefly wait for a larger compatible cohort while decode progresses.
+        """Wait only if active decodes can finish soon enough to enlarge a group.
 
-        The oldest waiter's deadline is absolute across schedule iterations; a
-        changing cohort cannot renew it. No request/queue is removed or reordered.
-        Only already-runnable decode work can justify a hold. One-block requests,
-        lone arrivals and queues without a larger feasible cohort bypass it.
+        Keep the queue in order. The oldest request keeps its original deadline
+        even if the group changes. Never delay a single arrival or a request
+        that needs only one block.
         """
         if request.request_id != self._forecast_group_waiter:
             return False
@@ -223,12 +216,11 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
         queued = []
         if deadline is None or step < deadline:
             if candidate.horizon > 128 and finishing:
-                # Bound metadata work by the finite scheduled slot count. An
-                # incompatible entry ends the prefix; FCFS is never bypassed.
+                # Stop at the first incompatible request to preserve queue order.
                 for waiter in islice(self.waiting, self.scheduler_config.max_num_seqs):
                     cost = request_cost(waiter, self.forecast_cost)
                     if cost.horizon <= 128:
-                        queued.clear()  # Do not add queueing ahead of a short job.
+                        queued.clear()  # Do not delay a short forecast.
                         break
                     if (cost.context + 31) // 32 != (candidate.context + 31) // 32:
                         break
@@ -248,7 +240,7 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
                     current_cohort=current, future_cohort=future, reason='near_completion')
             return True
         if deadline is not None:
-            # Admission/early release also consumes this oldest waiter's budget.
+            # Do not give the same request another wait period.
             self._forecast_group_deadline = min(step, deadline)
             if self._forecast_trace_path and not self._forecast_group_released:
                 self._forecast_trace('prefill_group_release', time.monotonic_ns(), (request,),
@@ -269,8 +261,7 @@ class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):
 
         limits = self.forecast_limits
         candidate = request_cost(request, self.forecast_cost)
-        # The frontend already checks this. Retain an assertion for direct
-        # internal engine callers, rather than executing an invalid request.
+        # Direct engine calls can bypass the frontend checks.
         limits.validate_request(candidate)
         active_costs = [request_cost(active, self.forecast_cost) for active in self.running]
         costs = (*active_costs, candidate)

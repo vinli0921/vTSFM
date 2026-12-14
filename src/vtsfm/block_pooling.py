@@ -1,4 +1,4 @@
-"""Adapter-owned block state behind vLLM V1's chunked pooling lifecycle."""
+"""Run forecast blocks through the V1 pooling interface."""
 
 from dataclasses import dataclass
 import json
@@ -33,11 +33,11 @@ class _ResponseMetadata:
 
 
 class BlockExecutor:
-    """Keep only active request state; completed/cancelled tensors are released.
+    """Keep adapter state until a request completes or the caller cancels it.
 
-    vLLM schedules one virtual prompt marker per forecast block. New contexts
-    arrive through raw multimodal transport once. Later iterations read actual
-    cached slot identities/progress from the pinned worker callback.
+    Each prompt marker represents one forecast block. The worker receives
+    the context once. On later steps, a callback supplies the current slot
+    IDs and the number of completed blocks.
     """
 
     def __init__(self, stepper, limits, cost_for_shape, quantiles, fusion_rows):

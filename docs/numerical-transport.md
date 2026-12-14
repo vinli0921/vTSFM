@@ -1,183 +1,161 @@
 # Numerical request transport and output routing
 
-TimesFM, Toto, and Moirai carry whole-forecast inputs through vLLM's raw
-multimodal interface. This transport targets **vLLM 0.33.0 with Model Runner
-V1** and uses plugin processor hooks and built-in field reducers; it requires no
-vLLM source patch. Chronos-2 keeps its separate upstream integration on 0.16.0.
-The launcher sets `VLLM_USE_V2_MODEL_RUNNER=0`; the released V2 runner excludes
-the `plugin` pooling task.
+TimesFM, Toto and Moirai send forecast requests through the raw multimodal
+interface of vLLM 0.33.0. The launcher sets `VLLM_USE_V2_MODEL_RUNNER=0`
+because Model Runner V2 does not support the `plugin` pooling task.
+The plugin uses V1 on one GPU. Chronos-2 uses its upstream vLLM 0.16.0
+integration.
 
 ## Why batched fields matter
 
-The earlier processor declared `context` and `horizon` as shared fields. vLLM
-groups consecutive multimodal items by shared-field values. Distinct forecasts
-can therefore form separate groups, while `GPUModelRunner._extract_mm_kwargs`
-combines their dictionaries with `update`: later groups overwrite earlier keys.
-Raising `max_num_seqs` alone does not preserve all numerical payloads.
-
-The processor now declares two **batched** fields with a consistent field set:
+Use batched fields for both the context and the request metadata. With
+shared fields, vLLM groups consecutive items by value. The runner then
+merges the groups with `dict.update`. Later values can overwrite earlier
+requests. Increasing `max_num_seqs` alone cannot prevent this loss.
 
 | Field | One request | Worker batch |
 | --- | --- | --- |
-| `context` | FP32 `[series, longest_history]`, left NaN padding | `[requests, series, context]` when shapes match; otherwise a list of 2-D tensors |
-| `request_metadata` | CPU uint8 vector containing UTF-8 JSON | Stacked byte vectors when lengths match; otherwise a list of byte vectors |
+| `context` | FP32 `[series, longest_history]` with NaN padding on the left | A `[requests, series, context]` tensor for equal shapes, or a list of 2-D tensors |
+| `request_metadata` | A CPU uint8 vector of UTF-8 JSON bytes | A stack of equal-length vectors, or a list of vectors |
 
-Before parsing, each field has a singleton outer container (`context=[tensor]`,
-`request_metadata=[bytes_tensor]`), so the parser sees one multimodal item per
-forecast. The processor extracts that item; vLLM subsequently batches items from
-different requests and copies contexts to the worker device. Metadata uses
-`keep_on_cpu=True` and is decoded without copying the numerical context back to
-the CPU.
+Each field starts in a list with one tensor. The parser reads one multimodal
+item per forecast. vLLM batches the items and copies the contexts to the
+worker device. The processor sets `keep_on_cpu=True` for metadata. The
+worker can read it without copying the context back to the CPU.
 
-Version-1 metadata contains an invocation ID, item IDs, true per-series history
-lengths, horizon, and requested quantiles. `decode_requests` validates the wire
-layout, matching row counts/lengths, and unique request IDs. It retains different
-shapes and settings without treating them as execution-compatible. Transport
-order is not a guarantee about vLLM's pooled-output slots. Every preprocessing
-call appends a UUID to its external ID (or `vtsfm` when omitted). Reusing an HTTP
-`X-Request-Id` therefore cannot collide with another numerical payload.
+Version 1 metadata contains the invocation ID, item IDs, history lengths,
+horizon and requested quantiles. The processor appends a UUID to the external
+ID or to `vtsfm` if the caller omits the ID. Two calls with the same
+`X-Request-Id` therefore have distinct invocation IDs.
+
+`decode_requests` checks the field layout, row counts, lengths and invocation
+IDs. A transport batch can include requests that need separate model calls.
 
 ## Output routing
 
-Transport order can differ from worker slot order after scheduling and slot
-reuse. vLLM's pooling metadata does not contain request IDs, and its internal IDs
-can differ from the original numerical IDs. Routing must resolve those identities
-without assuming arrival order or stripping suffixes from internal IDs.
+The scheduler can move requests between slots. Transport order can differ
+from slot order, and the pooling metadata omits request IDs. The worker
+uses the following procedure for whole forecasts.
 
-`vtsfm.worker.ForecastWorker` subclasses the pinned worker. After loading the
-model, it installs a callback that reads the current `input_batch.req_ids` and
-resolves each slot's cached `mm_features` metadata to the original request ID.
-The callback runs when the model executes, after worker state updates. It does
-not edit vLLM source or replace a runner method. This bridge supports **vLLM
-0.33.0 V1, eager execution, and one GPU**; other configurations fail explicitly.
-
-`ForecastModel` then:
-
-1. Matches transported requests to worker slot IDs exactly once, rejecting
-   missing, duplicate, or unknown identities.
-2. Runs each request's upstream forecast separately, stages its output on the
-   context device, then validates `[series, native_quantiles, horizon]` and dtype.
-3. Pads the validated outputs into one worker tensor in slot order, shaped
+1. After vLLM updates the batch, the `ForecastWorker` callback reads
+   `input_batch.req_ids`. It finds each invocation ID in the cached
+   `mm_features` for the corresponding slot.
+2. `ForecastModel` matches each payload to one slot. It rejects missing,
+   duplicate or unknown IDs.
+3. The model runs each request separately or combines compatible requests
+   when batching is enabled. It checks the device, dtype and shape
+   `[series, native quantiles, horizon]` of each result.
+4. The model pads the outputs in slot order. The resulting tensor has shape
    `[requests, maximum_series_count, native_quantiles, maximum_horizon]`.
+5. `ForecastPooler` removes the padding for each slot and packs its forecast
+   and metadata into a versioned uint8 vector. It consumes the routing
+   metadata once, even if pooling fails.
+6. The frontend reads the result, selects the requested quantiles and
+   restores the item IDs. It keeps no pending request map.
 
-`ForecastPooler` crops each slot and packs it with its response metadata into a
-versioned uint8 tensor. Pooling consumes the CPU layout/metadata once; it does
-not retain forecast tensors in a pending dictionary. The frontend has no pending
-map either: IO decodes that result, selects quantiles, and restores item IDs. Wrong
-row counts or output axes produce errors rather than another request's results.
+The worker requires eager execution in vLLM. An adapter can still use its
+own CUDA Graph. See [request lifecycle and offline forecasts](request-lifecycle.md)
+for the result format, cancellation and `LLM.encode`.
 
 ## Current execution boundary
 
-Normal serving retains **`max_num_seqs=1`**. Multiple scheduled requests are an
-explicit experimental option for TimesFM, Toto, and Moirai:
+By default, the worker schedules one request at a time. To allow three
+concurrent Toto requests without combining them, run this command.
 
 ```bash
 ./scripts/serve.sh --adapter toto2 --max-num-seqs 3 --port 8001
 ```
 
-TimesFM can opt into whole-forecast batching for requests vLLM places in the
-same worker forward:
+To let TimesFM combine compatible requests from four slots into calls of
+up to eight rows, run this command.
 
 ```bash
 ./scripts/serve.sh --adapter timesfm25 --max-num-seqs 4 --forecast-batch-rows 8 --port 8001
 ```
 
-The planner combines consecutive requests with matching dense history length
-and horizon. The executor computes all native quantiles and HTTP response
-formatting selects each request's own quantiles. Each batch contains up to
-four requests and the configured row cap. Ragged, oversized, or unmatched
-requests execute individually. The cap bounds fused rows. Numerical workload
-and memory admission use adapter-specific
-[numerical policy](numerical-admission.md), including standalone requests and
-all scheduled slots. Toto/Moirai policies and live fusion were qualified with
-real-checkpoint A100 probes for [issue #12](https://github.com/vinli0921/vTSFM/issues/12).
-Re-run the manual suite when changing the execution path or envelope. TimesFM
-forecast-block scheduling is implemented separately in [issue #15](https://github.com/vinli0921/vTSFM/issues/15).
+All three adapters support whole-forecast batching. The worker looks for
+consecutive requests with the same context width, horizon and execution
+settings. Every row must fill the context width. Clients can request
+different quantiles because the model computes all native channels.
 
-Wire metadata is separate from the [prepared execution contract](execution-contract.md).
-The batch helper builds `PreparedBatch` only when several requests will share
-execution. Validating those prepared masks synchronizes with the GPU.
-Normalization, patching, attention, and output semantics belong to the adapter.
-Moirai's tensor path returns forecasts on the execution device.
+The fusion limit applies to the rows in a shared call. A request with
+unequal lengths or more rows than the fusion limit runs alone if it passes
+admission. The default policy permits up to four slots. Some eager FP32
+configurations permit up to 16. See [numerical admission](numerical-admission.md)
+for each adapter's limits and the [A100 checks](https://github.com/vinli0921/vTSFM/issues/12).
 
-Run the real TimesFM batching check on an idle Linux GPU:
+The worker creates a [prepared batch](execution-contract.md) only when
+several requests share a call. Mask validation synchronizes with the GPU.
+Each adapter manages normalization, patching and attention.
+[Forecast-block scheduling](continuous-batching.md) uses a different worker
+and scheduler.
+
+### Check TimesFM batching
+
+Run this test on an idle Linux GPU in the TimesFM environment.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_TIMESFM_BATCHING=1 PYTHONPATH=src:tests \
   .venv-timesfm25/bin/python -m pytest tests/test_timesfm_http_batching.py -q -s
 ```
 
-The test starts a loopback server, queues distinct HTTP requests, and checks
-the worker's completed execution trace against each isolated forecast.
-
-See [request lifecycle and offline forecasts](request-lifecycle.md) for the
-result format, supported `LLM.encode` input, cancellation behavior, and manual
-TimesFM tests. No vLLM failure callback or frontend metadata registry is needed.
+The test starts a local server and queues distinct HTTP requests. It checks
+the completed worker trace and compares each result with a separate forecast.
 
 ## Manual transport probe
 
-Run on an idle Linux GPU using a configured adapter environment:
+Run this test on an idle Linux GPU with the adapter environment installed.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_TRANSPORT_ENGINE=1 PYTHONPATH=src:tests \
   .venv-timesfm25/bin/python -m pytest tests/test_transport_engine.py -q -s
 ```
 
-The test uses a real spawned vLLM engine with dummy weights and no checkpoint
-download. A test-only worker extension imports/registers a fake architecture;
-normal plugin discovery never registers it. Test-only pinned engine utility calls
-pause scheduling, enqueue distinct one-placeholder requests through real IPC,
-then resume and drain outputs. This makes the same-cycle check deterministic;
-there is no scheduler patch or timing-based sleep. The fake model returns fingerprints of all
-values and metadata, plus a worker invocation counter and received request
-count. These assertions require requests to share a worker forward and survive
-subsequent request-slot reuse. Copying values to the CPU for fingerprinting is
-test instrumentation, not the forecast execution path.
+The test starts a real vLLM engine with dummy weights. A test extension
+registers a fake model. The test pauses scheduling, queues requests through
+the engine and resumes scheduling. This puts the requests in one worker
+step without a timer or a scheduler patch.
 
-A separate check reproduces the old shared-field overwrite through the pinned
-worker extraction function. CPU metadata tests run without importing Torch or
-vLLM:
+The model returns a fingerprint of the values and metadata, the invocation
+count and the number of requests. The test checks that one forward pass
+receives all requests and that later slot reuse preserves their data.
+Only the test copies contexts to the CPU to calculate fingerprints.
+A separate check reproduces the shared-field overwrite.
+
+Run the metadata tests on the CPU without Torch or vLLM.
 
 ```bash
 .venv/bin/python -m pytest tests/test_transport.py -q
 ```
 
-The transport probe remains manual and separate from the bounded Modal contract
-suite. Its synthetic fingerprints validate transport; the routing suite below
-checks output association.
-
 ## Manual routing probe
 
-Run the routing suite on an idle Linux GPU in the same configured environment:
+Run the routing tests on the same idle GPU.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_ROUTING_ENGINE=1 PYTHONPATH=src:tests \
   .venv-timesfm25/bin/python -m pytest tests/test_routing_engine.py -q -s
 ```
 
-This suite uses a deterministic fake runtime with the production worker, model,
-pooler, and IO boundaries. Real-engine cases compare requests with one, two, and
-three series against isolated execution, including different horizons and
-quantiles, reordered submissions, and request-slot reuse. Test-only reversal of
-the received payload order checks that routing follows actual worker identities.
-The HTTP cases check 13 unique responses across isolated, concurrent, reordered,
-and repeated requests. Malformed output-shape checks also cover recovery and
-one-time pooling-layout consumption.
+The fake runtime uses the production worker, model, pooler and IO processor.
+The tests reverse the payload order and reuse slots. They compare isolated
+and concurrent results for requests with one, two or three series and
+different horizons and quantiles. The HTTP cases check 13 distinct responses.
+Malformed shapes test error recovery and single use of the routing metadata.
 
-The fake architecture and its instrumentation are registered only by tests.
-An optional real-model HTTP check compares isolated and concurrent requests in
-the selected model's environment, for example:
+To check routing with a real Toto model, run this command in its environment.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VTSFM_RUN_ROUTING_ENGINE=1 VTSFM_ROUTING_REAL_ADAPTER=toto2 \
   PYTHONPATH=src:tests .venv-toto2/bin/python -m pytest tests/test_routing_engine.py -k real_model -q -s
 ```
 
-This check covers 12 requests with three different series counts, horizons, and
-quantile selections. It compares the serving path to itself under concurrency;
-use the separate native parity suite for an independent model reference. These
-routing checks do not establish forecast accuracy, throughput, or a batching
-speedup. CPU routing checks need neither Torch nor vLLM:
+This test compares 12 requests under isolated and concurrent serving.
+Use [model integration tests](model-integration.md) for an independent
+native reference. The manual probes run separately from the Modal suite.
+They do not measure forecast accuracy or performance.
+
+Run the CPU routing tests without Torch or vLLM.
 
 ```bash
 .venv/bin/python -m pytest tests/test_transport.py tests/test_routing.py -q

@@ -1,9 +1,8 @@
-"""CPU-safe bounds for numerical requests and whole-forecast execution.
+"""Check forecast limits on the CPU before the worker runs a model.
 
-Work units are adapter-defined proxies. The resident byte calculation covers
-transport/result tensors retained by the shared worker, not model weights,
-attention caches, allocator reservation, or temporary model scratch. Those need
-separate GPU measurements for the declared shape envelope.
+Each adapter defines its work units. The byte limit covers the worker's
+shared input and result tensors. Measure model weights, attention caches,
+allocator reserves and temporary storage separately on the GPU.
 """
 
 from dataclasses import dataclass, fields, replace
@@ -19,7 +18,7 @@ FORECAST_LIMITS_ENV = 'VTSFM_FORECAST_LIMITS'
 
 
 def resolve_cost(spec):
-    """Load an adapter's CPU-only shape cost from its lazy descriptor."""
+    """Load the adapter's CPU cost function from its descriptor."""
     path = spec.admission_cost
     if spec.admission_limits is None or not isinstance(path, str):
         raise ValueError(f'Adapter {spec.name!r} has no numerical admission policy')
@@ -39,7 +38,7 @@ def _positive_integer(value, name):
 
 @dataclass(frozen=True, slots=True)
 class ForecastCost:
-    """An adapter's conservative cost for its padded numerical request."""
+    """Estimated work and tensor sizes for one padded request."""
 
     rows: int
     context: int
@@ -54,16 +53,14 @@ class ForecastCost:
 
 
 def forward_resident_bytes(costs: Iterable[ForecastCost]) -> int:
-    """Bound shared FP32 staging/results for all slots in one worker forward.
+    """Estimate the maximum shared memory for one worker forward pass.
 
-    Count two copies of inputs, three of actual outputs, the rectangular packed
-    output, and two metadata/header allowances per request. Mixed row counts and
-    horizons are padded to their independent maxima. Native quantile count is
-    inferred from FP32 output bytes; it is normally identical across one model's
-    requests, but using the maximum remains conservative for mixed metadata.
+    Count two input copies, three output copies, one padded output tensor
+    and two metadata buffers per request. The padded tensor uses the largest
+    row count, horizon and native quantile count across all slots. Derive
+    the quantile count from the size of each FP32 output.
     """
-    # Resolve the shared result constant after admission types are defined:
-    # adapter discovery also imports ForecastLimits into its descriptors.
+    # Import here to avoid a cycle. Adapter discovery imports ForecastLimits.
     from .adapters.result_transport import MAX_METADATA_BYTES
 
     costs = tuple(costs)
@@ -87,7 +84,7 @@ def forward_resident_bytes(costs: Iterable[ForecastCost]) -> int:
 
 @dataclass(frozen=True, slots=True)
 class ForecastLimits:
-    """Independent request, model-call, and scheduled-forward ceilings."""
+    """Limits for one request, one model call and all scheduled slots."""
 
     max_request_rows: int
     max_context: int
@@ -102,7 +99,7 @@ class ForecastLimits:
             _positive_integer(getattr(self, field.name), field.name)
 
     def validate_request(self, cost: ForecastCost) -> None:
-        """Reject before submission, including requests too big to run alone."""
+        """Check that the request can run alone before submitting it."""
         if not isinstance(cost, ForecastCost):
             raise ValueError('Request admission requires a ForecastCost')
         self.validate_request_rows(cost.rows)
@@ -117,22 +114,21 @@ class ForecastLimits:
                 raise ValueError(f'Forecast {name} {actual} exceeds limit {maximum}')
 
     def validate_request_rows(self, rows: int) -> None:
-        """Reject a request's row count on its own, e.g. before its values are decoded."""
+        """Check the row count before decoding the values."""
         if rows > self.max_request_rows:
             raise ValueError(f'Forecast request rows {rows} exceeds limit {self.max_request_rows}')
 
     def execution_row_cap(self, work_per_row: int) -> int:
-        """Rows that fit one compatible call; zero means no row fits."""
+        """Return the number of rows that fit both limits. Zero means none fit."""
         _positive_integer(work_per_row, 'work_per_row')
         return min(self.max_execution_rows, self.max_execution_work // work_per_row)
 
     def validate_launch(self, max_num_seqs: int, worst_request_cost: ForecastCost) -> None:
-        """Bound any scheduled mixture using the caller's worst shape corner.
+        """Check that all slots can hold the largest request at the same time.
 
-        This is deliberately a startup check. Throwing an admission error after
-        vLLM schedules individually valid requests can terminate its V1 worker.
-        The supplied corner can conservatively exceed a tighter work budget;
-        actual requests still pass ``validate_request`` independently.
+        Check this at startup. A failure after scheduling can stop the V1 worker.
+        The estimate can exceed the work limit for a single call. Each request
+        must still pass validate_request.
         """
         _positive_integer(max_num_seqs, 'max_num_seqs')
         if max_num_seqs > self.max_scheduled_requests:
@@ -156,7 +152,7 @@ def _unique_object(pairs):
 def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
                    ceiling: ForecastLimits | None = None,
                    inactive_eager_fp32_ceiling: ForecastLimits | None = None) -> ForecastLimits:
-    """Merge partial overrides within the selected validated ceiling."""
+    """Apply JSON overrides up to the limits for the selected mode."""
     if encoded_json is None:
         return defaults
     if not isinstance(encoded_json, str):
@@ -186,7 +182,7 @@ def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
 
 
 def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
-    """Resolve the same opt-in policy in the launcher, frontend and worker."""
+    """Select the same limits for the launcher, frontend and worker."""
     if spec is None or spec.admission_limits is None:
         return None
     ceiling = None

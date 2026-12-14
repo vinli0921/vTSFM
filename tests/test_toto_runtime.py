@@ -1,28 +1,18 @@
-"""Toto 2 execution-contract tests (issue B1), written ahead of the implementation.
+"""Check the Toto 2 execution contract against the pinned checkpoint (B1).
 
-CPU tests check declared capabilities and run in the normal CPU environment.
-GPU tests load the pinned checkpoint and compare with official Toto:
+CPU tests check adapter capabilities. Run the GPU comparison with this command.
 
     VTSFM_TEST_ADAPTER=toto2 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src:tests \\
       .venv-toto2/bin/python -m pytest -m gpu tests/test_toto_runtime.py -q -s
 
-Assumed TotoRuntime behavior; update these tests if the design changes:
+The reference calls ``Toto2Model.forecast`` with one variate per row and
+``series_ids`` set to zero. It pads each history on the left to a full
+patch and sets ``decode_block_size=768``. This keeps series independent.
 
-- ``forecast(context, horizon)`` is the unchanged live-serving path. ``context``
-  is FP32 ``[rows, width]`` with left NaN padding; the result is
-  ``[rows, 9, horizon]`` on the model device.
-- ``execute(batch: PreparedBatch) -> ExecutionResult`` reads ``observed_mask``
-  and ``context_lengths`` (never NaN detection), replaces unobserved values with
-  zero as official ``nan_to_num`` inputs do, keeps every row an independent
-  batch element, returns only the key's quantiles in key order, and stays on the
-  model device. It rejects another model/revision, different capabilities
-  (including grouped rows, which would enable variate attention), and inputs
-  that are not on the model device.
-- ``spec.py`` declares ``input_patch_size``; a GPU test checks the checkpoint.
-
-The official reference calls ``Toto2Model.forecast`` with each row as its own
-batch element (``series_ids`` zero, one variate), left padding to a patch
-multiple, and ``decode_block_size=768``.
+``forecast`` accepts FP32 histories with NaN padding and returns all nine
+quantiles. ``execute`` reads the mask and lengths, replaces unobserved
+values with zero and returns channels in batch key order. Both paths
+keep the output on the model device.
 """
 
 from contextlib import contextmanager

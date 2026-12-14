@@ -91,7 +91,10 @@ def launch_command(executable, model_repository, port, *, environment=None, metr
 
 
 def ready(child, url, session, timeout, verify=None, *, adapter):
-    """Wait for Triton and the one model without ignoring process ownership."""
+    """Wait for Triton and the model to become ready.
+
+    If supplied, call verify before each poll to check process ownership.
+    """
     import requests
 
     deadline = time.monotonic() + timeout
@@ -121,7 +124,7 @@ def metadata(session, url, *, adapter):
 
 
 def wire_body(identity, case, *, adapter):
-    """Pre-encode the V2 envelope outside the timed path when possible."""
+    """Encode the request as a Triton V2 BYTES tensor before timing starts."""
     if adapter not in ADAPTERS:
         raise ValueError(f'Unsupported Triton adapter {adapter!r}')
     envelope = {
@@ -134,7 +137,10 @@ def wire_body(identity, case, *, adapter):
 
 
 def send(session, url, identity, case, timeout, *, adapter, prepared=None):
-    """Use the real Triton V2 endpoint and preserve that server's request ID."""
+    """Send a V2 request and verify the response ID and tensor format.
+
+    Keep the Triton request ID alongside the ID that the pooling client expects.
+    """
     response = session.post(url.rstrip('/') + f'/v2/models/{adapter}/infer',
                             data=wire_body(identity, case, adapter=adapter) if prepared is None else prepared,
                             headers={'Content-Type': 'application/json'}, timeout=timeout)
@@ -161,7 +167,10 @@ def send(session, url, identity, case, timeout, *, adapter, prepared=None):
 
 
 def _groups(parsed, max_rows):
-    """Yield FIFO contiguous compatible groups, with each ragged request isolated."""
+    """Group adjacent requests with the same context length and horizon.
+
+    Start a new group at the row limit. Keep ragged requests separate.
+    """
     group, rows = [], 0
     for current in parsed:
         if current is None:
@@ -183,7 +192,7 @@ def _groups(parsed, max_rows):
 
 
 class TritonPythonModel:
-    """One official GPU model per Triton Python instance."""
+    """Serve one native model or one TorchScript export per Triton Python instance."""
 
     def initialize(self, args):
         import numpy as np
@@ -246,9 +255,8 @@ class TritonPythonModel:
 
     def _execute(self, group):
         horizon = group[0]['horizon']
-        # The native forecaster handles each ragged history at its true length.
-        # Concatenation changes the batch dimension only. Each item remains an
-        # independent univariate series.
+        # Combine only the batch dimension. Each series stays independent.
+        # The native forecaster uses the true length of each history.
         inputs = [item for request in group for item in request['data']['inputs']]
         values = self.forecaster.predict_array({'inputs': inputs, 'parameters': {'prediction_length': horizon}})
         responses = []

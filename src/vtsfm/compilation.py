@@ -1,4 +1,4 @@
-"""Opt-in neural compilation; importing this module does not import Torch."""
+"""Compile selected model methods. Import Torch only when compilation starts."""
 
 import os
 
@@ -6,8 +6,7 @@ import os
 EXECUTION_ENV = 'VTSFM_FORECAST_EXECUTION'
 EXECUTION_MODES = ('eager', 'compile')
 
-# These settings come from the retained-shape and arithmetic-drift experiments.
-# CUDA Graph replay needs its own buffer lifecycle and is not enabled here.
+# Limit changes to arithmetic. The adapter manages CUDA Graph buffers separately.
 INDUCTOR_OPTIONS = {
     'pattern_matcher': False,
     'epilogue_fusion': False,
@@ -17,7 +16,7 @@ INDUCTOR_OPTIONS = {
 
 
 def execution_mode(value=None):
-    """An explicit selection overrides the environment; eager remains the default."""
+    """Use the explicit mode, then the environment setting, then eager execution."""
     mode = os.environ.get(EXECUTION_ENV, 'eager') if value is None else value
     if mode not in EXECUTION_MODES:
         raise ValueError(f'Unknown forecast execution mode: {mode!r}')
@@ -30,20 +29,18 @@ def compile_core(core, native_calls):
 
 
 def compile_method(owner, method, native_calls=(), *, inductor_options=INDUCTOR_OPTIONS):
-    """Compile one bound method, retaining selected instance-local native calls."""
+    """Compile one method and keep the selected calls in eager mode."""
     if os.environ.get('TRITON_DEFAULT_FP_FUSION') != '0':
         raise ValueError('Compiled forecasts require TRITON_DEFAULT_FP_FUSION=0 before importing Torch')
 
     import torch
     from torch._dynamo import config
 
-    # TimesFM's retained A/B/A decode phases exceed the default eight graphs.
-    # These bounded, process-wide settings persist for the inference worker.
+    # TimesFM needs more than eight graphs when it alternates decode shapes.
+    # These limits apply to the entire worker process.
     config.recompile_limit = 64
     config.accumulated_recompile_limit = 256
-    # A legal new serving shape must not kill the worker after cache exhaustion.
-    # Dynamo warns and runs uncached frames eagerly; genuine compiler errors
-    # still propagate because suppress_errors stays disabled.
+    # If the cache fills, run new shapes eagerly. Keep compiler errors visible.
     config.fail_on_recompile_limit_hit = False
     config.suppress_errors = False
     originals = []

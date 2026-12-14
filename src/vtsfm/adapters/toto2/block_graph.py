@@ -1,4 +1,4 @@
-"""Two fixed-geometry CUDA graphs for Toto's native request-owned blocks."""
+"""Fixed-shape CUDA graphs for Toto prefill and continuation."""
 
 from dataclasses import replace
 from time import perf_counter
@@ -7,7 +7,7 @@ import torch
 
 
 class TotoBlockGraph:
-    """One static KV workspace for both phases; only live prefixes leave it."""
+    """Share one KV workspace between phases and copy only the live prefix for each request."""
 
     def __init__(self, decode, run_block, block_patches):
         self.device = decode.target.device
@@ -36,8 +36,7 @@ class TotoBlockGraph:
             self._prepare_prefill(decode)
             with torch.cuda.graph(self.prefill_graph, stream=warmup):
                 run_block(self._static, 0)
-            # Populate the captured prefill's state and establish the prefix
-            # positions before capturing the dependent continuation.
+            # Replay prefill to set the cache positions before capturing continuation.
             self.prefill_graph.replay()
             with torch.cuda.graph(self.continuation_graph, stream=warmup):
                 run_block(self._static, block_patches)
@@ -73,8 +72,8 @@ class TotoBlockGraph:
         prefix = self.prefix_patches
         for src, dst in zip(source.cache_layers, destination.cache_layers, strict=True):
             if not dst._initialized:
-                # Use native cache layout and capacity so a continuation can
-                # still run eager if the static workspace is ineligible.
+                # Keep the native layout and capacity for eager continuation
+                # if the request no longer matches the graph.
                 dst.register_buffer('keys', torch.empty_like(src.keys), persistent=False)
                 dst.register_buffer('values', torch.empty_like(src.values), persistent=False)
                 dst._initialized = True
@@ -97,8 +96,7 @@ class TotoBlockGraph:
         self._copy_cache_prefix(decode.cache, self._static.cache)
         self._static.cache_valid.copy_(decode.cache_valid)
         self.continuation_graph.replay()
-        # The native first-block result belongs to the suspended request.
-        # Only the final block from this graph replay is used.
+        # The request already holds its first block. Copy only the final block.
         decode.quantiles[..., self.block_patches:, :].copy_(self._static.quantiles[..., self.block_patches:, :])
         self.continuation_replays += 1
 

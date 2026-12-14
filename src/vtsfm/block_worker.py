@@ -1,8 +1,8 @@
-"""Pinned vLLM 0.33 V1 lifecycle/slot bridge for forecast-block execution.
+"""Track forecast blocks in the vLLM 0.33 V1 worker.
 
-GPUModelRunner updates cached request progress before forwarding and removes
-finished IDs even on zero-token housekeeping steps. This worker exposes that
-CPU metadata and releases the adapter's state before upstream removes it.
+The runner updates progress before each forward pass. Release adapter
+state before the runner removes finished requests, even on steps with
+no scheduled tokens.
 """
 
 from vtsfm.adapters.multimodal import MODALITY
@@ -13,11 +13,10 @@ from vtsfm.stepping import forecast_blocks
 
 
 def block_slots(runner):
-    """Read scheduled slots in actual worker order; ``None`` means profiling.
+    """Return slots in worker order or None during profiling.
 
-    Numerical payloads and metadata live in cached mm_features. Contexts are
-    transported only on the first step; ongoing steps need IDs/progress only.
-    ``num_computed_tokens`` counts completed virtual forecast-block markers.
+    The first step transfers the contexts. Later steps use the cached IDs
+    and progress. num_computed_tokens counts completed forecast blocks.
     """
     if runner.input_batch.num_reqs == 0:
         return None
@@ -38,7 +37,7 @@ def block_slots(runner):
 
 
 class ForecastBlockWorker(ForecastWorker):
-    """Keep vLLM's normal execution path; add bounded adapter-state lifecycle."""
+    """Release the state of completed and cancelled forecasts."""
 
     def load_model(self, *, load_dummy_weights=False):
         super().load_model(load_dummy_weights=load_dummy_weights)

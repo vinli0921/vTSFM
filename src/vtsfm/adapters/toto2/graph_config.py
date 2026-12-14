@@ -1,4 +1,4 @@
-"""CPU-safe opt-in settings for Toto's fixed-shape CUDA graph."""
+"""Validate Toto CUDA graph settings without loading CUDA."""
 
 from dataclasses import fields
 
@@ -23,7 +23,8 @@ def parse_graph_shape(value):
 
 
 def validate_graph_shape(shape, limits):
-    # The wider eager envelope was measured without a resident graph pool.
+    """Check the graph shape against the default or tighter admission limits."""
+    # The wider eager measurements excluded the resident graph pool.
     for field in fields(DEFAULT_LIMITS):
         if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
             raise ValueError(f'Toto CUDA graphs require the default numerical admission ceiling ({field.name})')

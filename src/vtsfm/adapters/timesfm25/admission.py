@@ -1,10 +1,10 @@
-"""Pinned FP32 TimesFM shape ceilings and conservative numerical work units."""
+"""Admission limits and work estimates for TimesFM in FP32."""
 
 from vtsfm.admission import ForecastCost, ForecastLimits
 
 
-# These ceilings define the shape envelope; supported hardware, measured scratch
-# memory and safety margin are recorded separately from this metadata-only policy.
+# These limits exclude model scratch memory. See docs/numerical-admission.md
+# for hardware and peak memory measurements.
 DEFAULT_LIMITS = ForecastLimits(
     max_request_rows=16, max_context=8192, max_horizon=1024,
     max_execution_rows=16, max_execution_work=2580992,
@@ -13,13 +13,13 @@ DEFAULT_LIMITS = ForecastLimits(
 
 
 def forecast_cost(rows: int, context: int, horizon: int) -> ForecastCost:
-    """Cost the full padded width, not the sum of ragged observed lengths.
+    """Estimate work and storage at the full padded width of each row.
 
-    The pinned decoder uses 32-point input patches and a 128-point output block.
-    Each later block feeds back four input patches. Two decode passes implement
-    flip invariance. Squared final cache length is a conservative attention-work
-    proxy; it is not an exact FLOP or scratch-memory estimate. All nine native
-    quantiles are computed even when the caller requests fewer output levels.
+    The decoder reads 32-point patches and predicts 128 points per block.
+    Each subsequent block uses four patches from the previous forecast.
+    Estimate attention work from the squared final cache length for both signs.
+    Work units do not measure FLOPs or scratch memory. The decoder computes
+    all nine quantiles even if the caller requests fewer.
     """
     for name, value in (('rows', rows), ('context', context), ('horizon', horizon)):
         if type(value) is not int or value < 1:

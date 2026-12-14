@@ -1,8 +1,4 @@
-"""Chronos-2 model execution and the boundary for family-specific optimizations.
-
-The current forward pass and weight loading remain inherited from upstream.
-Future grouped attention changes belong here, not in the shared batch planner.
-"""
+"""Use the upstream Chronos-2 forward pass and weight loader."""
 
 from chronos.chronos2.vllm.model import Chronos2ForForecasting
 from chronos.chronos2.vllm.multimodal import (
