@@ -172,3 +172,10 @@ def test_record_mode_keeps_tolerance_and_rejects_malformed_data():
     values[1] = float('nan')
     with pytest.raises(AssertionError, match='finite number'):
         compare_or_record(body, case, expected, environment=env)
+
+
+def test_empty_phase_b_rejects_sdk_write(tmp_path):
+    result = subprocess.run([sys.executable, '-m', 'benchmarks.wandb_upload',
+                             'phase-b', str(tmp_path), '--revision', 'abcdef0'],
+                            capture_output=True, text=True, env={'WANDB_MODE': 'offline'})
+    assert result.returncode != 0 and 'No Phase B measurements' in result.stderr

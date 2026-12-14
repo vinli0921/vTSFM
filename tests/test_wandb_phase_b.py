@@ -151,3 +151,37 @@ def test_whole_fusion_requires_matching_slot_counts_and_plans(tmp_path):
     _save(path, manifest)
     with pytest.raises(ValueError, match='slot count'):
         phase_b.collect(tmp_path, '2e13348')
+
+
+@pytest.mark.parametrize('adapter,flag', [('moirai2', 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'),
+                                          ('toto2', 'VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH')])
+def test_block_graph_request_stays_with_the_continuous_arm(tmp_path, adapter, flag):
+    from benchmarks.continuous import execution_settings
+
+    folder = tmp_path / 'continuous-batching' / adapter / 'round1'
+    save(folder / 'manifest.json', adapter=adapter, source_commit='abcdef', parity_reference_mode='whole')
+    for mode in ('whole', 'continuous'):
+        settings = execution_settings(adapter, mode, {flag: '1', 'WANDB_API_KEY': 'unused'})
+        assert 'WANDB_API_KEY' not in settings
+        save(folder / mode / 'saturated.json', offered=10, completed=10, server_execution=settings)
+    points = {p['arm']: p for p in phase_b.continuous_batching(tmp_path)}
+    assert points['continuous']['config']['block_graph_requested'] is True
+    assert 'block_graph_requested' not in points['whole']['config']
+    if adapter == 'toto2':
+        assert points['continuous']['config']['toto_unit_scaling_mode'] == 'stride-aware'
+
+
+def test_continuous_rejects_stale_result(tmp_path):
+    folder = tmp_path / 'continuous-batching/toto2/round1'
+    save(folder / 'manifest.json', adapter='toto2', source_commit='abc')
+    save(folder / 'continuous/bursty.json', manifest_sha256='stale', offered=100, completed=100)
+    with pytest.raises(ValueError, match='manifest'):
+        phase_b.collect(tmp_path, 'abc')
+
+
+def test_scaling_requires_the_referenced_measurement(tmp_path):
+    folder = tmp_path / 'toto-unit-scaling/block1-scaling0'
+    save(folder / 'run.json', arithmetic='0', revision='abc',
+         points=[{'case': 'b1-c512-h96', 'timings': [{'clients': 1, 'raw': 'missing.json', 'request_per_s': 10}]}])
+    with pytest.raises(FileNotFoundError):
+        phase_b.collect(tmp_path, 'abc')

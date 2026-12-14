@@ -8,6 +8,7 @@ Same schema as the phase A engines upload: ``group`` = optimization, ``job_type`
 """
 
 import csv
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -254,7 +255,7 @@ def toto_unit_scaling(root):
         for point in run.get('points', []):
             for timing in point.get('timings', []):
                 raw = run_dir / Path(timing['raw']).name if timing.get('raw') else None
-                measured = _optional(raw) if raw else {}
+                measured = _json(raw) if raw else {}
                 metrics = _measure(measured)
                 metrics.update({k: timing[k] for k in ('request_per_s', 'p50_ms', 'p95_ms', 'peak_resident_gpu_bytes')
                                 if timing.get(k) is not None})
@@ -356,13 +357,22 @@ def continuous_batching(root, modes=('whole', 'continuous')):
             continue
         rep = int(match[1])
         adapter = 'timesfm25' if run_dir.parent == base else run_dir.parent.name
-        manifest = _optional(run_dir / 'manifest.json')
+        manifest_path = run_dir / 'manifest.json'
+        raw = manifest_path.read_bytes() if manifest_path.is_file() else b'{}'
+        manifest = json.loads(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        if manifest.get('adapter', adapter) != adapter:
+            raise ValueError(f'Wrong adapter directory for {run_dir}')
         reference = manifest.get('parity_reference_mode')
         for path in sorted(run_dir.glob('*/*.json')):
             mode, scenario = path.parent.name, path.stem
             if mode not in modes or scenario.startswith(('expected', 'warmup')):
                 continue
             result = _json(path)
+            if result.get('manifest_sha256', digest) != digest:
+                raise ValueError(f'Wrong continuous manifest for {path}')
+            if result.get('mode', mode) != mode or result.get('scenario', scenario) != scenario:
+                raise ValueError(f'Wrong continuous mode or scenario for {path}')
             metrics = _measure(result)
             for key in ('offered_sojourn_p95_ms', 'dispatch_lag_p95_ms', 'rejection_rate', 'metrics_queue_mean_ms'):
                 if result.get(key) is not None:
@@ -371,6 +381,10 @@ def continuous_batching(root, modes=('whole', 'continuous')):
             checked = (reference and mode != reference and result.get('offered')
                        and result.get('completed') == result.get('offered') and not result.get('failed'))
             config = _environment(manifest)
+            selected = result.get('server_execution', {})
+            for key in ('precision', 'execution', 'toto_unit_scaling_mode', 'attention', 'block_graph_requested'):
+                if key in selected:
+                    config[key] = selected[key]
             config.update(checkpoint=manifest.get('revision'), status=result.get('status'),
                           slots=1 if mode == 'single' else 4, forecast_batch_rows=None if mode == 'single' else 8,
                           forecast_mode='block' if mode == 'continuous' else 'whole', requests=result.get('offered'),

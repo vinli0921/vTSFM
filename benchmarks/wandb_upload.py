@@ -172,7 +172,7 @@ def upload_engines(args):
     summaries = _engines_summary(args, report, settings, suffix)
     if not uploaded and not summaries:
         raise SystemExit('No qualified engine points or matched summary rows to upload')
-    print(json.dumps({'uploaded': uploaded, 'summaries': summaries, 'dry_run': args.dry_run, 'issues': []}, indent=2))
+    _print_counts(args, {'uploaded': uploaded, 'summaries': summaries, 'issues': []})
 
 
 def _engines_summary(args, report, settings, suffix):
@@ -237,7 +237,16 @@ def _matched(base, opt, settings):
 def upload_phase_b(args):
     from benchmarks.wandb_phase_b import upload
 
-    print(json.dumps(upload(args, _init), indent=2, default=str))
+    report = upload(args, _init)
+    if not args.dry_run and not report['uploaded']:
+        raise SystemExit(f'No Phase B measurements under {args.root}')
+    _print_counts(args, report)
+
+
+def _print_counts(args, report):
+    mode = 'dry-run' if args.dry_run else os.environ.get('WANDB_MODE', 'sdk-default')
+    count = report.pop('uploaded')
+    print(json.dumps({'mode': mode, 'point_runs': count, **report}, indent=2, default=str))
 
 
 def log_summary(run, columns, rows, speedups, extra=None):

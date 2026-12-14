@@ -176,6 +176,13 @@ if [(p["arm"], p["status"]) for p in rows] != [("unpatched", "ok"), ("patched", 
 ' "$d/points.jsonl"
   else
     step moirai-fused-attention on_gpu .venv-moirai2/bin/python -m benchmarks.moirai_attention grid --output "$d/grid"
+    step moirai-fused-attention py moirai2 -c '
+import csv, sys
+with open(sys.argv[1]) as f:
+    rows = list(csv.DictReader(f))
+if not rows or any(p["status"] not in ("ok", "oom") for p in rows):
+    sys.exit("Moirai attention grid failed. Check grid.csv")
+' "$d/grid/grid.csv"
     step moirai-fused-attention on_gpu .venv-moirai2/bin/python -m benchmarks.moirai_attention parity --output "$d/parity"
   fi
 }
@@ -183,6 +190,7 @@ if [(p["arm"], p["status"]) for p in rows] != [("unpatched", "ok"), ("patched", 
 continuous-batching() {
   local d="$results/continuous-batching" a r k
   local modes=(single whole continuous) order flags
+  local graph="${BLOCK_GRAPHS:-0}"
   for a in "${adapters[@]}"; do
     flags=(VTSFM_EXPERIMENTAL_TOTO_BLOCKS=0 VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS=0)
     case "$a" in
@@ -192,7 +200,10 @@ continuous-batching() {
     for ((r = 1; r <= rounds; r++)); do
       k=$(( (r - 1) % 3 ))
       order=("${modes[@]:k}" "${modes[@]:0:k}")
-      step continuous-batching env "${flags[@]}" ".venv-$a/bin/python" -m benchmarks.continuous \
+      step continuous-batching env "${flags[@]}" VTSFM_PRECISION=fp32 VTSFM_FORECAST_EXECUTION=eager \
+        VTSFM_PREFILL_GROUP_STEPS=0 VTSFM_MOIRAI_ATTENTION=upstream VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware \
+        VTSFM_EXPERIMENTAL_TOTO_BLOCK_GRAPH="$graph" VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH="$graph" \
+        ".venv-$a/bin/python" -m benchmarks.continuous \
         --adapter "$a" --data-dir "$data" --output "$d/$a/round$r" --gpu "$gpu" \
         --requests "$requests" --warmup-requests 5 --modes "$(IFS=,; echo "${order[*]}")" \
         --scenarios sparse,saturated,bursty --diagnostic-requests 0

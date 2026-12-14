@@ -329,6 +329,24 @@ def _cases(data_dir, count):
     return [cases[index % len(cases)] for index in range(count)]
 
 
+def execution_settings(adapter, mode, environment):
+    """Record selected worker options. A graph request does not prove a replay."""
+    from vtsfm.adapters.moirai2 import spec as moirai
+    from vtsfm.adapters.toto2 import spec as toto
+    from vtsfm.stepping import block_graph_enabled
+
+    settings = {'execution': environment.get('VTSFM_FORECAST_EXECUTION', 'eager'),
+                'precision': environment.get('VTSFM_PRECISION', 'fp32')}
+    if adapter == 'toto2':
+        settings['toto_unit_scaling_mode'] = toto.unit_scaling_mode(environment)
+    if adapter == 'moirai2':
+        settings['attention'] = moirai.resolve_attention_mode(environment)
+    if mode == 'continuous' and adapter in ('toto2', 'moirai2'):
+        flag = toto.BLOCK_GRAPH_ENV if adapter == 'toto2' else moirai.BLOCK_GRAPH_ENV
+        settings['block_graph_requested'] = block_graph_enabled(flag, environment)
+    return settings
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adapter', choices=('timesfm25', 'toto2', 'moirai2'), default='timesfm25')
@@ -382,7 +400,7 @@ def main(argv=None):
 
     monitor = GpuMonitor(args.gpu)
     spec = get_adapter(args.adapter)
-    metadata = {'model': spec.model_id, 'revision': spec.model_revision,
+    metadata = {'adapter': args.adapter, 'model': spec.model_id, 'revision': spec.model_revision,
                 'gpu': monitor.metadata(), 'packages': {name: importlib.metadata.version(name)
                     for name in ('torch', 'vllm', {'timesfm25': 'timesfm', 'toto2': 'toto-2',
                                                   'moirai2': 'uni2ts'}[args.adapter])},
@@ -439,6 +457,8 @@ def main(argv=None):
                 command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastTracingScheduler']
         environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu), NVIDIA_TF32_OVERRIDE='0',
                            OMP_NUM_THREADS='4', PYTHONPATH=os.pathsep.join([str(ROOT / 'src'), str(ROOT)]))
+        if not diagnostic:
+            metadata.setdefault('server_execution', {})[mode] = execution_settings(args.adapter, mode, environment)
         metadata['commands'][f'{mode}-{"diagnostic" if diagnostic else "primary"}'] = command
         with OwnedProcesses(directory) as owner, requests.Session() as control:
             control.trust_env = False
@@ -493,6 +513,7 @@ def main(argv=None):
                         cancel=lambda: owner.stop(child), record_path=directory / f'{scenario}.json')
                     after = _queue_counter(url)
                     result.update(mode=mode, scenario=scenario, manifest_sha256=manifest_hash,
+                                  server_execution=metadata['server_execution'][mode],
                                   instrumentation='primary: no scheduler/worker trace writes',
                                   allocator_before=allocator_before,
                                   allocator_after=_allocator_stats(url),
