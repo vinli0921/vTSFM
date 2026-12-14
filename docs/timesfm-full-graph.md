@@ -43,6 +43,70 @@ clone an independently owned output. Validation, staging and cloning remain
 outside the captured graph and inside the measured call. Returned outputs are
 not aliases of the graph's reusable output.
 
+## Serving with strict native parity
+
+Use independent eager FP32 serving for workloads that require native parity.
+Select split flips to run the normal and sign-flipped histories in the native
+batch geometry.
+
+```bash
+VTSFM_TIMESFM_FLIP_LAYOUT=split ./scripts/serve.sh --adapter timesfm25 \
+  --forecast-execution eager --forecast-precision fp32
+```
+
+On the A100 at `e3cef7c8`, this mode matched the independent native GPU
+reference bit for bit across six HTTP integration cases and five AssetOpsBench
+signals (25,290 values). The five-signal check includes all 4,320 values for
+Chiller 6 condenser water flow. It used `atol=rtol=1e-4`.
+
+At B5/C512/H96 on condenser water flow, the default packed eager decoder missed
+69 of 4,320 values at that tolerance. The result was the same with either
+quantile assembly implementation.
+
+The first decoder mismatch was in the tokenizer's hidden linear projection,
+with bit-identical inputs for each half. Packing changed the flattened GEMM
+from 80 to 160 rows on the pinned A100 stack. The split call selected
+`ampere_sgemm_64x32_sliced1x4_tn` and the packed call selected
+`ampere_sgemm_32x128_tn`. The first projection already differed by up to
+`4.77e-7`. Same-input comparisons found differences in 86 of 89 linear calls
+throughout the decoder.
+
+The experimental `split-linear` layout keeps one packed decoder call and a
+packed attention batch. Each linear runs separately for the positive and
+negative inputs so the GEMM keeps the native shape. The fast path requires
+independent eager FP32 serving, a CUDA SM80 device and a fully observed
+B5/C512/H96 input. Other devices, shapes and masked inputs take the full
+split path.
+
+```bash
+VTSFM_TIMESFM_FLIP_LAYOUT=split-linear ./scripts/serve.sh --adapter timesfm25 \
+  --forecast-execution eager --forecast-precision fp32
+```
+
+The A100 condenser-flow comparison used the same loaded model and 30
+synchronized direct runtime calls per arm, in three rotations of ten per
+arm. Warmup and parity checks ran outside timing. Both split layouts
+matched the independent native forecast bit for bit at `atol=rtol=1e-4`.
+
+| Flip layout | Direct p50 | Native tolerance misses |
+| --- | ---: | ---: |
+| Packed | 53.12 ms | 69 / 4,320 |
+| Split | 104.35 ms | 0 / 4,320 |
+| Split linear | 58.25 ms | 0 / 4,320 |
+
+Split linear reduced this direct median by 44% relative to full split.
+Serving revision `2fbaa2d3` matched independent native bit for bit over HTTP
+for all 25,290 values across the six integration cases and all five archived
+AssetOpsBench signals. The integration cases exercise the split fallback.
+The five-signal run includes condenser flow on the SM80 fast path. The
+parity gate remained `atol=rtol=1e-4`.
+
+Whole-forecast cross-request fusion, block scheduling, and this fixed graph
+use their own batch geometries. Qualify them against native separately for
+workloads with parity requirements.
+See the [eager and compile comparison](baselines/2026-11-25-timesfm-compile/README.md)
+and [parity investigation](https://github.com/vinli0921/vTSFM/issues/123).
+
 ## Manual validation
 
 Use the pinned Linux TimesFM environment, cached checkpoint and an idle GPU.

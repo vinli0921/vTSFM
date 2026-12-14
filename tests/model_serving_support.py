@@ -201,9 +201,11 @@ def model_run():
                         timesfm_compile_scope=serve_environment.get(COMPILE_SCOPE_ENV, 'core'),
                         timesfm_flip_layout=serve_environment.get(FLIP_LAYOUT_ENV, 'packed'))
                 if kind == 'vtsfm' and adapter == 'toto2':
-                    scaling_mode = serve_environment.get('VTSFM_TOTO_FAST_UNIT_SCALING', '1')
+                    from vtsfm.adapters.toto2.spec import COMPILE_SCOPE_ENV, unit_scaling_mode
+
+                    scaling_mode = unit_scaling_mode(serve_environment)
                     metadata['server_execution'][kind].update(
-                        toto_compile_scope=serve_environment.get('VTSFM_TOTO_COMPILE_SCOPE', 'core'),
+                        toto_compile_scope=serve_environment.get(COMPILE_SCOPE_ENV, 'core'),
                         toto_unit_scaling_mode=scaling_mode,
                         toto_fast_unit_scaling=scaling_mode != '0')
                 # First use of each static shape may compile lazily. This bound

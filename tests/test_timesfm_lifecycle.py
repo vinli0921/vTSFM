@@ -21,7 +21,7 @@ import time
 import pytest
 
 import test_routing_engine
-from test_timesfm_http_batching import _case, _compare, _post, _wait_for_submission
+from test_timesfm_http_batching import _case, _compare, _post, _run_wave, _wait_for_submission
 
 
 gpu = test_routing_engine.gpu
@@ -89,7 +89,7 @@ def _quiescent(control, url):
 
 
 @contextmanager
-def _server(directory, monitor, timesfm_forecast_mode=None):
+def _server(directory, monitor, timesfm_forecast_mode=None, timesfm_forecast_shape=None, *, forecast_limits=None):
     import requests
     from benchmarks.run import OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.cli import build_vllm_command
@@ -103,7 +103,10 @@ def _server(directory, monitor, timesfm_forecast_mode=None):
     url = f'http://127.0.0.1:{port}'
     options = ({'timesfm_forecast_mode': timesfm_forecast_mode} if timesfm_forecast_mode
                else {'max_num_seqs': 4, 'forecast_batch_rows': 8})
-    command, environment = build_vllm_command(adapter='timesfm25', port=port, benchmark=True, **options)
+    if timesfm_forecast_shape is not None:
+        options.update(timesfm_forecast_shape=timesfm_forecast_shape, max_num_seqs=4, forecast_batch_rows=16)
+    command, environment = build_vllm_command(
+        adapter='timesfm25', port=port, benchmark=True, forecast_limits=forecast_limits, **options)
     # Import instrumentation only in this test's API process and worker.
     command = [sys.executable, '-c',
                'import lifecycle_probe; from vllm.entrypoints.cli.main import main; main()',
@@ -299,13 +302,18 @@ def test_real_timesfm_offline_http_failure_and_cancellation(tmp_path, monkeypatc
     print(json.dumps(evidence))
 
 
-@pytest.mark.parametrize('mode', ['dense-graph', 'paged-graph'])
-def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp_path, gpu, mode):
+@pytest.mark.parametrize('mode,shape', [
+    pytest.param('dense-graph', None, id='dense-graph'),
+    pytest.param('paged-graph', None, id='paged-graph'),
+    pytest.param('dense-graph', (4, 2048, 96), id='dense-fused-graph'),
+])
+def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp_path, gpu, mode, shape):
     from vtsfm.adapters import get_adapter
 
     model = get_adapter('timesfm25').model_id
-    data = _case('graph', (512, 512), -1.5, horizon=1024)
-    with _server(tmp_path / mode, gpu, timesfm_forecast_mode=mode) as (url, control, log, gate, child):
+    widths, horizon = ((shape[1],), shape[2]) if shape else ((512, 512), 1024)
+    data = _case('graph', widths, -1.5, horizon=horizon)
+    with _server(tmp_path / mode, gpu, mode, shape) as (url, control, log, gate, child):
         initial = _rpc(control, url, 'bench_timesfm_forecast')
         assert initial['capture_attempts'] == 1 and initial['calls'] == 0
         baseline = _post(url, model, 'before-graph-disconnect', data)
@@ -316,7 +324,7 @@ def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp
                 control.post(url + '/pause', params={'mode': 'keep'}, timeout=10).raise_for_status()
                 cancel_data = data
             else:
-                cancel_data = _case('__gate__', (512, 512), 3.0, horizon=1024)
+                cancel_data = _case('__gate__', widths, 3.0, horizon=horizon)
             connection = None
             try:
                 identity = f'graph-{phase}-disconnect'
@@ -342,20 +350,52 @@ def test_timesfm_graph_owner_survives_http_disconnect_and_max_shape_fallback(tmp
 
         control.post(url + '/collective_rpc', json={'method': 'bench_memory_reset'}, timeout=20).raise_for_status()
         largest = _case('maximum-fallback', (8192,) * 16, .2, horizon=1024)
-        output = _post(url, model, 'maximum-fallback', largest)
-        assert len(output) == 16
-        assert all(len(entry['0.5']) == 1024 for entry in output)
+        fallback_requests = 4 if shape else 1
+        if shape:
+            wave = _run_wave(url, control, model, log, 'maximum-fallback',
+                             ['largest'] * fallback_requests, {'largest': largest})
+            outputs = [output for _, _, output in wave]
+        else:
+            outputs = [_post(url, model, 'maximum-fallback', largest)]
+        for output in outputs:
+            assert len(output) == 16
+            assert all(len(entry['0.5']) == 1024 for entry in output)
         memory = _rpc(control, url, 'bench_memory_stats')
         _compare(_post(url, model, 'after-maximum-fallback', data), baseline, data)
         _quiescent(control, url)
         final = _rpc(control, url, 'bench_timesfm_forecast')
-        assert final['capture_attempts'] == 1 and final['fallbacks'] == 1
+        assert final['capture_attempts'] == 1 and final['fallbacks'] == fallback_requests
         assert final['graph_replays'] == final['calls'] == 5
         assert child.poll() is None
         (tmp_path / f'{mode}-evidence.json').write_text(json.dumps({
             'initial': initial, 'final': final, 'fallback_memory': memory,
+            'concurrent_maximum_fallbacks': fallback_requests,
             'queued_disconnect': 'passed', 'inflight_disconnect': 'passed',
         }, indent=2))
+
+
+def test_timesfm_fused_graph_batches_univariate_http_requests(tmp_path, gpu):
+    from vtsfm.adapters import get_adapter
+
+    model = get_adapter('timesfm25').model_id
+    limits = tmp_path / 'limits.json'
+    limits.write_text(json.dumps({'max_request_rows': 1, 'max_execution_rows': 4}))
+    cases = {f'row-{row}': _case(f'row-{row}', (2048,), float(row), horizon=96)
+             for row in range(4)}
+    with _server(tmp_path / 'univariate', gpu, 'dense-graph', (4, 2048, 96),
+                 forecast_limits=limits) as (url, control, log, _, _):
+        rejected = _request(url, model, 'too-many-rows', _case('two', (2048, 2048), 0., horizon=96))
+        assert 400 <= rejected.status_code < 500 and 'rows' in rejected.text, rejected.text
+        isolated = {label: _post(url, model, f'isolated-{label}', data) for label, data in cases.items()}
+        for size in (2, 3, 4):
+            before = _rpc(control, url, 'bench_timesfm_forecast')
+            results = _run_wave(url, control, model, log, f'fused-{size}', list(cases)[:size], cases)
+            for _, label, output in results:
+                _compare(output, isolated[label], cases[label])
+            after = _rpc(control, url, 'bench_timesfm_forecast')
+            assert after['graph_replays'] == before['graph_replays'] + 1
+            assert after['fallbacks'] == 0 and after['capture_attempts'] == 1
+        _quiescent(control, url)
 
 
 @pytest.mark.usefixtures('gpu')

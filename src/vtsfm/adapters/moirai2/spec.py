@@ -9,6 +9,7 @@ from .admission import DEFAULT_LIMITS, OUTPUT_BLOCK_SIZE, PATCH_SIZE
 
 MODEL_ID = 'Salesforce/moirai-2.0-R-small'
 MODEL_REVISION = '30f43ff08c8494f4943ae1521e9d4e94a0fbb389'
+BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
 FORECAST_SETTINGS = ForecastSettings(
     max_context=7168, max_horizon=1024,
     quantiles=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
@@ -41,7 +42,7 @@ MOIRAI2 = AdapterSpec(
         max_context=FORECAST_SETTINGS.max_context, max_horizon=FORECAST_SETTINGS.max_horizon,
         quantiles=FORECAST_SETTINGS.quantiles, supports_point_forecast=False,
         input_patch_size=PATCH_SIZE, output_block_size=OUTPUT_BLOCK_SIZE,
-        supports_ragged_batching=True,
+        supports_ragged_batching=True, supports_block_stepping=True,
         # Horizons beyond one block recurse on all 9 quantile trajectories (9x rows).
         # Ragged rows are masked as padding; tests/test_moirai_runtime.py checks
         # them against isolated official forecasts on the GPU.

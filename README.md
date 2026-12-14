@@ -144,6 +144,10 @@ lists using the server's own FP32 cast.
 TimesFM keeps histories and forecast tensors on the model device and uses the
 pinned upstream decoder. It preserves the reference normalization, continuous
 quantile head, flip invariance, positivity, and crossing correction.
+Toto uses 768-point block decoding and defaults to stride-aware unit scaling.
+Set `VTSFM_TOTO_FAST_UNIT_SCALING=0` for upstream scaling or `=1` for the legacy
+inference shim. See [Toto inference unit scaling](docs/precision.md#toto-inference-unit-scaling).
+
 Moirai calls the pinned upstream `Moirai2Forecast.forward`, including its
 recursive quantile forecast. Padding masks mark the start of each history
 when a request contains series of different lengths.
@@ -171,11 +175,11 @@ Toto allow 16 series per request and per model call, and Moirai allows eight.
 Use `--forecast-limits FILE` to tighten these limits. The A100 capacity probes
 establish the tested envelopes. [Admission policies and A100 measurements](docs/numerical-admission.md)
 
-Toto and Moirai can opt into up to 16 scheduled requests with eager FP32.
+TimesFM, Toto, and Moirai can opt into up to 16 scheduled requests with
+eager FP32. For TimesFM, use stock whole-forecast serving for this profile.
 For Moirai's tested mixed workload at 30 offered requests/s, p99 was 673 ms
 with four slots and 846 ms with sixteen. See the
 [numerical admission guide](docs/numerical-admission.md#wider-eager-fp32-profile).
-The wider TimesFM profile is tracked in [PR #102](https://github.com/vinli0921/vTSFM/pull/102).
 
 TimesFM also supports experimental forecast-block continuous batching:
 
@@ -198,8 +202,22 @@ in-process prototype, separate from the serving paths above.
 The [complete-forecast CUDA graph experiment](docs/timesfm-full-graph.md) compares
 fixed-shape dense/paged forecasts with matched eager and captured execution.
 The [TimesFM HTTP graph mode](docs/timesfm-graph-serving.md) exposes this experiment
-through `/pooling` on a single scheduled slot at batch 2, context 512 and horizon
-1024.
+through `/pooling` on a single scheduled slot. The default shape is B2/C512/H1024.
+Dense modes also support B5/C512/H96 with separate flip passes through
+`--timesfm-forecast-shape 5 512 96`.
+
+`--timesfm-eager-patch-stats` enables experimental fused FP32 prefill statistics
+for TimesFM whole forecasts on CUDA SM80. It covers horizon 96 with 1–4 rows
+at a padded width of 2048 or 16 rows at a padded width of 7168. Other calls use
+the ordinary eager path. It works with whole-forecast cross-request batching.
+See the [A100 qualification](https://github.com/vinli0921/vTSFM/issues/111).
+
+Choose fused eager for traffic that includes B16/C7168/H96 (W5) or when startup
+capture and resident graph memory are impractical. For sustained C2048/H96
+traffic with one to four finite, equal-length histories per model call, the
+four-row dense CUDA Graph path in PR #113 captures at startup and replays a
+fixed forecast. Ragged and off-shape calls use eager execution while the graph
+stays resident. Enable one mode per worker. [PR #113 setup and A100 results](https://github.com/vinli0921/vTSFM/pull/113)
 
 Toto also supports an experimental fixed-shape CUDA graph in its vLLM worker.
 
@@ -305,7 +323,7 @@ FP32 remains the default. Toto and Moirai support opt-in native BF16, and
 all three numerical adapters expose a TF32 option. In the five-signal A100
 parity run at `b3b74b0`, Moirai passed in all tested modes. Toto BF16 passed
 all five signals with `VTSFM_TOTO_FAST_UNIT_SCALING=0` and failed all five with
-fast scaling enabled. TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
+legacy fast scaling (`=1`). TimesFM TF32 passed two of five signals. [Precision settings](docs/precision.md) · [Qualification results and remaining work](https://github.com/vinli0921/vTSFM/issues/21)
 
 | Adapter | vLLM | Torch | Torch CUDA runtime | Transformers |
 | --- | --- | --- | --- | --- |

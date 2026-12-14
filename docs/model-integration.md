@@ -301,15 +301,21 @@ paired comparison. Reduced-precision runs for
 manifest and table generator as the FP32 run they are compared with.
 
 An accuracy run scores every usable case before exiting with a nonzero status
-for any parity failure. The table marks affected signals. On the reference A100
-with non-overlapping windows, all three adapters fail the `rtol=atol=1e-4` gate
-on 3 of 13 cases, all on condenser water flow: forecasts near zero in a series
-reaching about 10,000 differ from native by a few FP32 rounding steps. The
-CPU-built rotary-table fix ([#90](https://github.com/vinli0921/vTSFM/pull/90))
-addresses Toto and Moirai only; TimesFM's failure needs the magnitude-aware floor
-in [#71](https://github.com/vinli0921/vTSFM/issues/71). The table reports native
-scores, so the failures do not change the accuracy numbers. See the
-[November 23 baseline](baselines/2026-11-23-assetops-signal-accuracy-nonoverlap/README.md).
+for any parity failure. The table marks affected signals and reports native
+scores. In the November 23 A100 run at `8518a0e`, all three adapters exceeded
+the `rtol=atol=1e-4` gate on 3 of 13 non-overlapping cases, all on condenser
+water flow. Forecasts near zero in a series reaching about 10,000 differed
+from native by a few FP32 rounding steps. The CPU-built rotary-table fix
+applies to Toto and Moirai. TimesFM's magnitude-aware floor is tracked
+separately. See the [November 23 baseline](baselines/2026-11-23-assetops-signal-accuracy-nonoverlap/README.md),
+[#90](https://github.com/vinli0921/vTSFM/pull/90), and
+[#71](https://github.com/vinli0921/vTSFM/issues/71).
+
+Toto's later stride-aware scaling qualification matched every native value
+in the five-signal eager FP32 check on the A100. That check used the
+five-window cases from November 14. The 13-case non-overlapping study used
+the earlier scaling policy. See [Toto inference unit scaling](precision.md#toto-inference-unit-scaling)
+and the [November 14 baseline](baselines/2026-11-14-assetops-signal-accuracy/README.md).
 
 ## Performance profile
 

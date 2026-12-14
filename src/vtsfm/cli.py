@@ -15,22 +15,32 @@ from vtsfm.config import (
     DEFAULT_PORT, FORECAST_BATCH_ROWS_ENV, MAX_FORECAST_BATCH_ROWS, PYTHON_VERSION, serving_pins,
 )
 from vtsfm.adapters import get_adapter, list_adapters
-from vtsfm.adapters.moirai2.spec import MOIRAI_ATTENTION_ENV, resolve_attention_config
+from vtsfm.adapters.moirai2.spec import (
+    BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, MOIRAI_ATTENTION_ENV, resolve_attention_config,
+)
 from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
     compile_scope as timesfm_compile_scope, flip_layout as timesfm_flip_layout,
 )
-from vtsfm.adapters.toto2.spec import compile_scope as toto_compile_scope
-from vtsfm.adapters.timesfm25.graph_config import (
-    FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, validate_fixed_forecast_execution,
+from vtsfm.adapters.toto2.spec import (
+    BLOCK_GRAPH_ENV as TOTO_BLOCK_GRAPH_ENV, UNIT_SCALING_ENV,
+    compile_scope as toto_compile_scope, unit_scaling_mode as toto_unit_scaling_mode,
 )
+from vtsfm.adapters.timesfm25.graph_config import (
+    FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
+    resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
+)
+from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.adapters.toto2.graph_config import (
-    FAST_SCALING_ENV, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
+    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
     parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
-from vtsfm.stepping import CONTINUOUS_ENV
+from vtsfm.stepping import (
+    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, TOTO_BLOCKS_ENV,
+    block_graph_enabled, require_block_opt_in,
+)
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
 
 
@@ -49,6 +59,8 @@ def _environment(benchmark: bool = False) -> dict[str, str]:
     environment['HF_HUB_DISABLE_TELEMETRY'] = '1'
     environment.pop('VLLM_SERVER_DEV_MODE', None)
     environment.pop(FORECAST_MODE_ENV, None)
+    environment.pop(FORECAST_SHAPE_ENV, None)
+    environment.pop(EAGER_PATCH_STATS_ENV, None)
     environment.pop(GRAPH_SHAPE_ENV, None)
     return environment
 
@@ -63,14 +75,19 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        forecast_precision: str | None = None,
                        forecast_execution: str | None = None,
                        timesfm_forecast_mode: str | None = None,
+                       timesfm_forecast_shape: tuple[int, int, int] | None = None,
+                       timesfm_eager_patch_stats: bool = False,
                        toto_forecast_graph: tuple[int, int, int] | None = None,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
     if toto_forecast_graph is None and selected.name == 'toto2':
         toto_forecast_graph = os.environ.get(GRAPH_SHAPE_ENV)
     toto_graph_shape = parse_graph_shape(toto_forecast_graph)
-    if toto_graph_shape is not None and (selected.name != 'toto2' or backend != 'vtsfm'):
-        raise ValueError('--toto-forecast-graph applies to Toto through the vTSFM backend')
+    if toto_graph_shape is not None:
+        if selected.name != 'toto2' or backend != 'vtsfm':
+            raise ValueError('--toto-forecast-graph applies to Toto through the vTSFM backend')
+        if continuous_batching:
+            raise ValueError('--toto-forecast-graph cannot be combined with --continuous-batching')
     if timesfm_forecast_mode is not None:
         if timesfm_forecast_mode not in FORECAST_MODES:
             raise ValueError(f'--timesfm-forecast-mode must be one of {", ".join(FORECAST_MODES)}')
@@ -78,11 +95,17 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             raise ValueError('--timesfm-forecast-mode supports only TimesFM through the vtsfm backend')
         if continuous_batching:
             raise ValueError('--timesfm-forecast-mode cannot be combined with --continuous-batching')
-        if forecast_batch_rows is not None:
-            raise ValueError('--timesfm-forecast-mode cannot be combined with --forecast-batch-rows')
-        if max_num_seqs is not None and (type(max_num_seqs) is not int or max_num_seqs != 1):
-            raise ValueError('--timesfm-forecast-mode requires exactly one scheduled request (--max-num-seqs 1)')
-        max_num_seqs = 1
+    fixed_shape = resolve_fixed_forecast_shape(timesfm_forecast_mode, timesfm_forecast_shape)
+    if timesfm_forecast_mode is not None:
+        max_num_seqs = 1 if max_num_seqs is None else max_num_seqs
+        if fixed_shape == FUSED_GRAPH_SHAPE:
+            if type(max_num_seqs) is not int or not 1 <= max_num_seqs <= FUSED_GRAPH_SHAPE[0]:
+                raise ValueError('TimesFM forecast shape 4 2048 96 requires at most four scheduled requests')
+        else:
+            if forecast_batch_rows is not None:
+                raise ValueError('--timesfm-forecast-mode cannot be combined with --forecast-batch-rows for this shape')
+            if type(max_num_seqs) is not int or max_num_seqs != 1:
+                raise ValueError('--timesfm-forecast-mode requires exactly one scheduled request (--max-num-seqs 1)')
     if forecast_precision is None:
         forecast_precision = os.environ.get(PRECISION_ENV)
     validate_precision(adapter, forecast_precision)
@@ -98,41 +121,76 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     mode = execution_mode(forecast_execution)
     if timesfm_forecast_mode is not None:
         validate_fixed_forecast_execution(forecast_precision, mode)
+    if timesfm_eager_patch_stats and (selected.name != 'timesfm25' or backend != 'vtsfm'):
+        raise ValueError('--timesfm-eager-patch-stats supports only TimesFM through the vtsfm backend')
     if toto_graph_shape is not None:
         validate_graph_execution(forecast_precision, mode)
         forecast_precision = 'fp32'
     if mode == 'compile' and (selected.name == 'chronos2' or backend != 'vtsfm'):
         raise ValueError('Compiled forecasts support TimesFM, Toto and Moirai through vTSFM')
     if continuous_batching:
-        if selected.name != 'timesfm25' or backend != 'vtsfm':
-            raise ValueError('Forecast-block continuous batching currently supports only TimesFM/vtsfm')
+        if selected.name not in BLOCK_ADAPTERS or backend != 'vtsfm':
+            raise ValueError('Forecast-block continuous batching supports TimesFM, Toto and Moirai through vTSFM')
+        require_block_opt_in(selected.name)
+        if selected.name == 'moirai2':
+            if (mode != 'eager' or forecast_precision not in (None, 'fp32')
+                    or os.environ.get(MOIRAI_ATTENTION_ENV, 'upstream') != 'upstream'
+                    or os.environ.get(PREFILL_GROUP_STEPS_ENV, '0') != '0'):
+                raise ValueError('Moirai block mode requires eager FP32 upstream attention without prefill grouping')
+            forecast_precision = 'fp32'
+        if selected.name == 'toto2':
+            if (mode != 'eager' or forecast_precision not in (None, 'fp32')
+                    or os.environ.get(PREFILL_GROUP_STEPS_ENV, '0') != '0'):
+                raise ValueError('Toto block mode requires eager FP32 without prefill grouping')
+            forecast_precision = 'fp32'
         max_num_seqs = 4 if max_num_seqs is None else max_num_seqs
         if type(max_num_seqs) is not int or max_num_seqs < 2:
             raise ValueError('Forecast-block continuous batching requires at least two scheduled slots')
-        forecast_batch_rows = 16 if forecast_batch_rows is None else forecast_batch_rows
+        forecast_batch_rows = selected.admission_limits.max_execution_rows if forecast_batch_rows is None else forecast_batch_rows
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
+    if selected.name == 'moirai2' and continuous_batching:
+        block_graph_enabled(MOIRAI_BLOCK_GRAPH_ENV, environment)
+    else:
+        environment.pop(MOIRAI_BLOCK_GRAPH_ENV, None)
+    if selected.name != 'toto2' or not continuous_batching:
+        environment.pop(TOTO_BLOCK_GRAPH_ENV, None)
     environment[EXECUTION_ENV] = mode
     if selected.name == 'moirai2':
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
             mode, forecast_precision, environment)
     if selected.name == 'timesfm25':
         scope = timesfm_compile_scope(environment, mode, forecast_precision, continuous=continuous_batching)
-        layout = timesfm_flip_layout(environment, forecast_precision, independent_whole_forecast=(
+        layout = timesfm_flip_layout(environment, forecast_precision, execution=mode, independent_whole_forecast=(
             timesfm_forecast_mode is None and not continuous_batching and forecast_batch_rows is None
             and scope not in ('positioned', 'positioned-eager')
         ))
+        if timesfm_eager_patch_stats:
+            validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
+                                       graph=timesfm_forecast_mode is not None, scope=scope, layout=layout)
+            environment[EAGER_PATCH_STATS_ENV] = '1'
+            forecast_precision = 'fp32'
         if scope != 'core':
             if timesfm_forecast_mode is not None:
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
             forecast_precision = 'fp32'
-        if layout == 'split':
+        if layout != 'packed':
             forecast_precision = 'fp32'
     else:
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
         environment.pop(TIMESFM_FLIP_LAYOUT_ENV, None)
-    if selected.name == 'toto2' and toto_compile_scope(environment, mode, forecast_precision) == 'whole':
-        forecast_precision = 'fp32'
+    if selected.name == 'toto2':
+        scaling_mode = toto_unit_scaling_mode(environment)
+        if toto_graph_shape is not None and scaling_mode != GRAPH_SCALING_MODE:
+            raise ValueError('Toto CUDA graphs require stride-aware scaling')
+        if continuous_batching and block_graph_enabled(TOTO_BLOCK_GRAPH_ENV, environment):
+            if scaling_mode != GRAPH_SCALING_MODE:
+                raise ValueError('Toto block graph replay requires stride-aware unit scaling')
+            environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
+        if toto_compile_scope(environment, mode, forecast_precision) == 'whole':
+            forecast_precision = 'fp32'
+    else:
+        environment.pop(UNIT_SCALING_ENV, None)
     if mode == 'compile':
         # Set before the child imports Torch/Triton, preserving native arithmetic.
         environment['TRITON_DEFAULT_FP_FUSION'] = '0'
@@ -153,6 +211,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                '--io-processor-plugin', plugin, *selected.vllm_args]
     if timesfm_forecast_mode is not None:
         environment[FORECAST_MODE_ENV] = timesfm_forecast_mode
+        environment[FORECAST_SHAPE_ENV] = ','.join(map(str, fixed_shape))
         environment[TF32_OVERRIDE_ENV] = '0'
         if timesfm_forecast_mode.startswith('paged-'):
             environment['TRITON_F32_DEFAULT'] = 'ieee'
@@ -160,7 +219,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         command += ['--no-async-scheduling', '--served-model-name', selected.model_id]
     if toto_graph_shape is not None:
         environment[GRAPH_SHAPE_ENV] = ','.join(map(str, toto_graph_shape))
-        environment[FAST_SCALING_ENV] = GRAPH_SCALING_MODE
+        environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
         command += ['--no-async-scheduling']
     if max_num_seqs is not None:
         if type(max_num_seqs) is not int or max_num_seqs < 1:
@@ -176,6 +235,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if type(forecast_batch_rows) is not int or not 2 <= forecast_batch_rows <= MAX_FORECAST_BATCH_ROWS:
             raise ValueError(f'--forecast-batch-rows must be between 2 and {MAX_FORECAST_BATCH_ROWS}')
         environment[FORECAST_BATCH_ROWS_ENV] = str(forecast_batch_rows)
+    if continuous_batching:
+        environment[CONTINUOUS_ENV] = '1'
+        command[command.index('--worker-cls') + 1] = 'vtsfm.block_worker.ForecastBlockWorker'
+        command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastBlockScheduler',
+                    '--enable-chunked-prefill', '--no-async-scheduling']
     if selected.admission_limits is not None:
         if forecast_limits is not None:
             environment[FORECAST_LIMITS_ENV] = Path(forecast_limits).read_text()
@@ -185,6 +249,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         slots = int(command[command.index('--max-num-seqs') + 1])
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
+        if timesfm_forecast_mode is not None:
+            validate_fixed_forecast_admission(limits, fixed_shape)
         limits.validate_launch(slots, forecast_cost(
             limits.max_request_rows, limits.max_context, limits.max_horizon))
         # Resolve a file once so frontend/worker see the exact same policy.
@@ -195,11 +261,6 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if selected.admission_limits is None or type(forecast_queue_limit) is not int or forecast_queue_limit < 1:
             raise ValueError('--forecast-queue-limit requires a numerical admission policy and a positive integer')
         command += ['--max-num-queued-reqs', str(forecast_queue_limit)]
-    if continuous_batching:
-        environment[CONTINUOUS_ENV] = '1'
-        command[command.index('--worker-cls') + 1] = 'vtsfm.block_worker.ForecastBlockWorker'
-        command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastBlockScheduler',
-                    '--enable-chunked-prefill', '--no-async-scheduling']
     if benchmark:
         environment['VLLM_SERVER_DEV_MODE'] = '1'
         command += ['--worker-extension-cls', 'vtsfm.benchmark_memory.MemoryMetrics']
@@ -272,12 +333,16 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--forecast-limits', metavar='JSON_FILE',
                        help='Set numerical limits within the qualified ceiling using a JSON file')
     serve.add_argument('--continuous-batching', action='store_true',
-                       help='Enable experimental TimesFM forecast-block scheduling (default: 4 slots, 16 fused rows)')
+                       help='Enable forecast-block scheduling for TimesFM, Toto or Moirai (default: 4 slots)')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
     rows, context, horizon = FORECAST_GRAPH_SHAPE
     serve.add_argument('--timesfm-forecast-mode', choices=FORECAST_MODES,
-                       help=f'Experimental TimesFM/vtsfm whole forecast at B{rows}/C{context}/H{horizon}; one scheduled request')
+                       help=f'Experimental TimesFM/vtsfm whole forecast (default: B{rows}/C{context}/H{horizon})')
+    serve.add_argument('--timesfm-forecast-shape', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
+                       help='Dense modes also support 5 512 96 and 4 2048 96 (up to four scheduled requests)')
+    serve.add_argument('--timesfm-eager-patch-stats', action='store_true',
+                       help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--toto-forecast-graph', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
                        help='Opt in to one Toto/vtsfm CUDA graph; other forecast shapes run eager')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
@@ -312,13 +377,19 @@ def main(argv: list[str] | None = None) -> int:
             kwargs['continuous_batching'] = args.continuous_batching
             kwargs['forecast_queue_limit'] = args.forecast_queue_limit
             kwargs['timesfm_forecast_mode'] = args.timesfm_forecast_mode
+            kwargs['timesfm_forecast_shape'] = args.timesfm_forecast_shape
+            kwargs['timesfm_eager_patch_stats'] = args.timesfm_eager_patch_stats
             kwargs['toto_forecast_graph'] = args.toto_forecast_graph
             kwargs['forecast_precision'] = args.forecast_precision
             kwargs['forecast_execution'] = args.forecast_execution
+        elif args.timesfm_forecast_shape is not None:
+            raise ValueError('--timesfm-forecast-shape applies to the vLLM backend')
         elif args.toto_forecast_graph is not None:
             raise ValueError('--toto-forecast-graph applies to the vLLM backend')
         elif args.timesfm_forecast_mode is not None:
             raise ValueError('--timesfm-forecast-mode applies to the vLLM backend')
+        elif args.timesfm_eager_patch_stats:
+            raise ValueError('--timesfm-eager-patch-stats applies to the vLLM backend')
         elif args.max_num_seqs is not None:
             raise ValueError('--max-num-seqs applies to the vLLM backend')
         elif args.forecast_batch_rows is not None:
@@ -337,9 +408,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
-                CONTINUOUS_ENV, FORECAST_MODE_ENV, GRAPH_SHAPE_ENV, FAST_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
+                CONTINUOUS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, EAGER_PATCH_STATS_ENV,
+                GRAPH_SHAPE_ENV, UNIT_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
+        if args.continuous_batching:
+            keys += (PREFILL_GROUP_STEPS_ENV,)
+        if args.continuous_batching and args.adapter == 'moirai2':
+            keys += (MOIRAI_BLOCKS_ENV, MOIRAI_BLOCK_GRAPH_ENV)
+        if args.continuous_batching and args.adapter == 'toto2':
+            keys += (TOTO_BLOCKS_ENV, TOTO_BLOCK_GRAPH_ENV)
         print(json.dumps({'command': command, 'environment': {
             key: environment[key] for key in keys if key in environment}}, indent=2))
         return 0

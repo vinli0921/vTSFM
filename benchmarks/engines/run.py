@@ -24,15 +24,18 @@ from benchmarks.common import percentile
 from benchmarks.continuous import ROOT, replay
 from benchmarks.run import GpuMonitor, OwnedProcesses, Sampler, ensure_port_free, wait_ready
 from vtsfm.adapters import get_adapter
+from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
 from benchmarks.engines import triton
 from benchmarks.engines.workloads import ADAPTERS
 
 
 sys.path.insert(0, str(ROOT / 'tests'))
-from model_integration_support import QUANTILES, compare_response  # noqa: E402
+from model_integration_support import QUANTILES, compare_response, wire_data  # noqa: E402
 
 ENGINES = ('vtsfm-whole', 'vtsfm-continuous', 'fastapi', 'ray', 'triton')
-VTSFM_ENGINES = ENGINES[:2]
+MOIRAI_UNIVARIATE_ENGINE = 'vtsfm-moirai-univariate'
+VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE)
+BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
 COMPILED_ENGINE = 'triton-compiled'
 RATES = (5., 10., 20., 40., 80., 160.)
 TRACE_VARIABLES = ('VTSFM_FORECAST_BATCH_TRACE', 'VTSFM_CONTINUOUS_TRACE', 'VTSFM_ROUTING_TRACE', 'VTSFM_NVTX')
@@ -50,6 +53,18 @@ def _sha(payload):
 
 def _bytes(payload):
     return json.dumps(payload, separators=(',', ':'), allow_nan=False).encode()
+
+
+def _forecast_body(model, case, payload_form):
+    if payload_form == 'base64':
+        data, sent = wire_data(case['data'], 'b64')
+        if sent != 'b64':
+            raise ValueError('Compact base64 payload requires equal-length finite series with item_ids')
+    elif payload_form == 'json':
+        data, _ = wire_data(case['data'], 'json')
+    else:
+        raise ValueError(f'Unsupported payload form: {payload_form!r}')
+    return _bytes({'model': model, 'task': 'plugin', 'data': data})
 
 
 def _owned(pid, root_pid):
@@ -164,7 +179,7 @@ def engine_slots(environment):
     return slots
 
 
-def trace(point, cases, model, requests_count, round_index, seed):
+def trace(point, cases, model, requests_count, round_index, seed, *, payload_form='json'):
     names = point['names']
     rng = random.Random(seed + 1_000_003 * round_index)
     offset = 0.
@@ -178,8 +193,7 @@ def trace(point, cases, model, requests_count, round_index, seed):
         case = deepcopy(cases[name])
         for item in case['data']['inputs']:
             item['item_id'] += f'/r{round_index}/{point["case_group"]}/{index}'
-        payload = {'model': model, 'task': 'plugin', 'data': case['data']}
-        encoded = _bytes(payload)
+        encoded = _forecast_body(model, case, payload_form)
         arrivals.append(dict(case=name, item_ids=[i['item_id'] for i in case['data']['inputs']],
                              offset_s=None if point['load'] == 'sequential' else offset,
                              series=len(case['data']['inputs']), payload_sha256=_sha(encoded), encoded=encoded))
@@ -228,7 +242,9 @@ def point_directory(point):
 def measure(directory, point, cases, model, args, round_index, monitor, memory, *,
             native=None, url=None, control=None, engine=None, stop=None, reference=None):
     directory.mkdir()
-    arrivals, payloads = trace(point, cases, model, args.requests, round_index, args.seed)
+    payload_form = args.payload_form if engine in BASE64_ENGINES else 'json'
+    arrivals, payloads = trace(point, cases, model, args.requests, round_index, args.seed,
+                               payload_form=payload_form)
     plan = [{key: value for key, value in a.items() if key != 'encoded'} for a in arrivals]
     _write(directory / 'plan.json', plan)
     result = {'status': 'failed', 'plan_sha256': _sha(_bytes(plan)), **point}
@@ -470,6 +486,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
     slots = engine_slots(os.environ)
     settings = dict(precision='fp32', execution='eager', TF32_override='0', attention='upstream',
                     max_active_slots=1, max_model_rows=cap, benchmark_gpu_uuid=monitor.uuid)
+    if engine in BASE64_ENGINES:
+        settings['payload_form'] = args.payload_form
     ray_runtime = None
     if engine in VTSFM_ENGINES:
         continuous = engine == 'vtsfm-continuous'
@@ -482,7 +500,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             if key in plugin:
                 env[key] = plugin[key]
         if args.adapter == 'moirai2':
-            env['VTSFM_MOIRAI_ATTENTION'] = 'upstream'
+            settings['attention'] = 'univariate' if engine == MOIRAI_UNIVARIATE_ENGINE else 'upstream'
+            env['VTSFM_MOIRAI_ATTENTION'] = settings['attention']
         for key in TRACE_VARIABLES:
             env.pop(key, None)
         if '--no-async-scheduling' not in command:
@@ -490,12 +509,14 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         command += ['--gpu-memory-utilization', '.35', '--mm-processor-cache-gb', '0']
         launch_keys = ('VTSFM_CONTINUOUS_BATCHING', 'VTSFM_FORECAST_EXECUTION', 'VTSFM_PRECISION',
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
-                       'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE')
+                       'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
+                       'VTSFM_MOIRAI_ATTENTION')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
         settings.update(max_active_slots=slots, forecast_batch_rows=cap if slots > 1 else None, forecast_queue_limit=128,
                         continuous_batching=continuous, launch_environment={k: env.get(k) for k in launch_keys},
+                        prefill_group_steps=env.get(PREFILL_GROUP_STEPS_ENV, '0') if continuous else None,
                         vllm='0.33.0', vllm_runner='V1', batch_wait_ms=0, diagnostic_trace=args.diagnostic)
     elif engine == 'fastapi':
         command = [sys.executable, '-m', 'uvicorn', 'benchmarks.engines.run:fastapi_app', '--factory', '--host', '127.0.0.1',
@@ -600,10 +621,10 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                     continue
                 try:
                     identity = f'i51-parity-{len(parity)}'
-                    encoded = _bytes(dict(model=model, task='plugin', data=case['data']))
                     if engine.startswith('triton'):
                         code, body = triton.send(control, url, identity, case, args.timeout, adapter=args.adapter)
                     else:
+                        encoded = _forecast_body(model, case, settings.get('payload_form', 'json'))
                         response = control.post(url + '/pooling', data=encoded, timeout=args.timeout,
                             headers={'Content-Type': 'application/json', 'X-Request-Id': identity})
                         code, body = response.status_code, response.json()
@@ -667,7 +688,9 @@ def main():
     parser.add_argument('--adapter', choices=ADAPTERS, required=True)
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE))
+    parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE))
+    parser.add_argument('--payload-form', choices=('json', 'base64'), default='json',
+                        help='Use compact FP32 input for eligible FastAPI and vTSFM requests')
     parser.add_argument('--ray-overlay', type=Path)
     parser.add_argument('--triton-binary', type=Path)
     parser.add_argument('--triton-python', type=Path)
@@ -692,6 +715,10 @@ def main():
                         if engine != 'vtsfm-continuous' or args.adapter == 'timesfm25']
     if 'vtsfm-continuous' in args.engines and args.adapter != 'timesfm25':
         parser.error('This comparison uses forecast-block scheduling only for TimesFM')
+    if MOIRAI_UNIVARIATE_ENGINE in args.engines and args.adapter != 'moirai2':
+        parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --adapter moirai2')
+    if args.payload_form == 'base64' and any(engine not in BASE64_ENGINES for engine in args.engines):
+        parser.error('base64 payloads require FastAPI or vTSFM')
     if not args.native_worker and any(engine.startswith('triton') for engine in args.engines):
         if args.triton_binary is None or args.triton_python is None:
             parser.error('Triton requires --triton-binary and --triton-python')
@@ -745,7 +772,7 @@ def main():
         packages=packages, model_id=spec.model_id, model_revision=spec.model_revision,
         case_manifest_sha256=_sha(raw_cases), native_reference_sha256=None,
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
-            rounds=args.rounds, requests=args.requests,
+            rounds=args.rounds, requests=args.requests, payload_form=args.payload_form,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
             expected_points=list(configurations(workloads, rates=args.rates)),
             native_expected_points=list(configurations(workloads, native=True, rates=args.rates))), servers=[])

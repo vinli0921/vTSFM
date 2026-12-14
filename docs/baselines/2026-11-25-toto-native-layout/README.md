@@ -27,8 +27,9 @@ when the input is a non-dense view. Keeping this operation removed the tested
 eager discrepancy. It also avoids reading CUDA tensor scales in a Python
 condition. The `native-layout` policy retains this arithmetic while bypassing
 `torch.autograd.Function.apply` bookkeeping. The `stride-aware` policy also retains the scalar identity shortcut for
-contiguous tensors. Both policies are opt-in. The default uses the legacy
-shim, and `VTSFM_TOTO_FAST_UNIT_SCALING=0` uses upstream wrappers.
+contiguous tensors. At the tested revision, both policies were opt-in and the
+default used the legacy shim. The study selected upstream wrappers with
+`VTSFM_TOTO_FAST_UNIT_SCALING=0`.
 
 The direct measurements are diagnostic medians from ten synchronized calls
 after warmup. They measure one isolated numerical invocation and exclude HTTP,
@@ -89,11 +90,34 @@ device residency. The tracked serving revision was `3ca81ca`. Its untracked
 NVML ownership checks found no foreign GPU processes, and each worker shut
 down cleanly.
 
-Set the experimental policy before starting eager FP32 serving.
+Set the policy explicitly to reproduce the stride-aware eager FP32 arm.
 
 ```bash
 VTSFM_TOTO_FAST_UNIT_SCALING=stride-aware ./scripts/serve.sh --adapter toto2 --forecast-precision fp32
 ```
+
+## December 2 qualification of the serving default
+
+With `VTSFM_TOTO_FAST_UNIT_SCALING` unset, `d5342d7` selected stride-aware
+scaling. Six eager FP32 HTTP integration cases and five AssetOpsBench
+accuracy cases matched native bit for bit across 30,186 values, including
+all 4,320 values on Chiller 6 condenser flow. The check used the existing
+`atol=rtol=1e-4` gate.
+
+The matched A100 HTTP comparison used one client, a B1/C2048/H96 MetroPT
+request, eager FP32, and identical payloads. The two pairs ran legacy then
+default, followed by default then legacy. Each arm pooled 200 successful
+timed requests. Native-output checks ran before timing.
+
+| Scaling mode | Requests/s | p95 | Sampled peak GPU residency |
+| --- | ---: | ---: | ---: |
+| Legacy `1` | 12.81 | 80.10 ms | 2,414.56 MiB |
+| Default stride-aware | 13.44 | 75.78 ms | 2,414.56 MiB |
+
+The eager B4/C2048/H96 BF16 HTTP check with the default setting matched all
+3,456 independent native BF16 values exactly under the same tolerance.
+The GPU ownership checks verified that each stage released its processes.
+Team evidence is stored at `hpml:~/vtsfm-toto-default114.1XyIyX`.
 
 ## Reproduce the precision ablation
 

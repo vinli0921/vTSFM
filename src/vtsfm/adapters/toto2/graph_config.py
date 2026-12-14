@@ -5,7 +5,6 @@ from dataclasses import fields
 from .admission import DEFAULT_LIMITS, forecast_cost
 
 GRAPH_SHAPE_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_SHAPE'
-FAST_SCALING_ENV = 'VTSFM_TOTO_FAST_UNIT_SCALING'
 GRAPH_SCALING_MODE = 'stride-aware'
 
 

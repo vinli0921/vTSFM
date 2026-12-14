@@ -25,6 +25,9 @@ are in each adapter's `spec.py`. Preserve the upstream licenses and model cards
 when redistributing weights or packaged environments.
 The TimesFM adapter follows the preprocessing and postprocessing in Google's
 [pinned TimesFM forecast implementation](https://github.com/google-research/timesfm/blob/e51928e27119cb17bebc005be2696b75e0a9e688/src/timesfm/timesfm_2p5/timesfm_2p5_torch.py).
+The optional eager patch-statistics path adapts Google's prefill sequence and
+[running-statistics recurrence](https://github.com/google-research/timesfm/blob/e51928e27119cb17bebc005be2696b75e0a9e688/src/timesfm/torch/util.py),
+copyright 2025 Google LLC, under Apache-2.0.
 
 ## AssetOpsBench fixture
 

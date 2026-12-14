@@ -331,6 +331,7 @@ def _cases(data_dir, count):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--adapter', choices=('timesfm25', 'toto2', 'moirai2'), default='timesfm25')
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--requests', type=int, default=100)
@@ -376,13 +377,15 @@ def main(argv=None):
     from .run import GpuMonitor, OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.adapters import get_adapter
     from vtsfm.cli import build_vllm_command
+    from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
     import requests
 
     monitor = GpuMonitor(args.gpu)
-    spec = get_adapter('timesfm25')
+    spec = get_adapter(args.adapter)
     metadata = {'model': spec.model_id, 'revision': spec.model_revision,
                 'gpu': monitor.metadata(), 'packages': {name: importlib.metadata.version(name)
-                    for name in ('torch', 'vllm', 'timesfm')},
+                    for name in ('torch', 'vllm', {'timesfm25': 'timesfm', 'toto2': 'toto-2',
+                                                  'moirai2': 'uni2ts'}[args.adapter])},
                 'cases': cases, 'modes': modes, 'scenarios': scenarios, 'queue_limit': args.queue_limit,
                 'arrival_offsets_s': offsets_by_scenario,
                 'arrival_case_indices': indices_by_scenario,
@@ -391,6 +394,8 @@ def main(argv=None):
                              'TF32 disabled, async scheduling disabled'),
                 'warmup_requests_per_scenario': args.warmup_requests,
                 'warmup_timeout_s': args.warmup_timeout,
+                'continuous_prefill_group_steps': (os.environ.get(PREFILL_GROUP_STEPS_ENV, '0')
+                                                   if 'continuous' in modes else None),
                 'parity_reference_mode': modes[0], 'parity_tolerance': {'rtol': 1e-4, 'atol': 1e-4},
                 'diagnostic_prefix_requests': min(args.requests, args.diagnostic_requests),
                 'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
@@ -420,7 +425,7 @@ def main(argv=None):
         ensure_port_free('127.0.0.1', args.port)
         trace = directory / 'steps.jsonl'
         command, environment = build_vllm_command(
-            adapter='timesfm25', port=args.port, benchmark=True,
+            adapter=args.adapter, port=args.port, benchmark=True,
             max_num_seqs=1 if mode == 'single' else 4,
             forecast_batch_rows=None if mode == 'single' else 8,
             continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit)

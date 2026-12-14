@@ -44,6 +44,9 @@ class ForecastWorker(Worker):
         warm = getattr(self.model_runner.get_model(), 'warm_fixed_forecast', None)
         if warm is not None:
             warm()
+        warm_eager = getattr(self.model_runner.get_model(), 'warm_eager_forecast', None)
+        if warm_eager is not None:
+            warm_eager()
         return times
 
     def shutdown(self):

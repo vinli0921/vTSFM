@@ -1,5 +1,6 @@
 """Pinned TimesFM checkpoint and pooling settings."""
 
+from dataclasses import replace
 import json
 from vtsfm.adapters.base import AdapterSpec, FORECAST_VLLM_ARGS
 from vtsfm.adapters.forecast import ForecastSettings
@@ -30,13 +31,17 @@ def compile_scope(environment, execution, precision, *, continuous=False):
     return scope
 
 
-def flip_layout(environment, precision, *, independent_whole_forecast):
-    """Select the experimental upstream flip geometry for independent FP32 requests."""
+def flip_layout(environment, precision, *, execution, independent_whole_forecast):
+    """Select TimesFM's flip geometry without loading the numerical runtime."""
     layout = environment.get(FLIP_LAYOUT_ENV, 'packed')
-    if layout not in ('packed', 'split'):
-        raise ValueError(f"{FLIP_LAYOUT_ENV} must be 'packed' or 'split', got {layout!r}")
-    if layout == 'split' and (precision not in (None, 'fp32') or not independent_whole_forecast):
+    layouts = ('packed', 'split', 'split-linear')
+    if layout not in layouts:
+        raise ValueError(f'{FLIP_LAYOUT_ENV} must be one of {layouts}, got {layout!r}')
+    independent_fp32 = precision in (None, 'fp32') and independent_whole_forecast
+    if layout == 'split' and not independent_fp32:
         raise ValueError('TimesFM split flips require independent whole-forecast serving in FP32')
+    if layout == 'split-linear' and (not independent_fp32 or execution != 'eager'):
+        raise ValueError('TimesFM split-linear flips require independent eager whole-forecast serving in FP32')
     return layout
 
 
@@ -52,6 +57,9 @@ TIMESFM25 = AdapterSpec(
     ),
     supports_group_attention=False,
     admission_limits=DEFAULT_LIMITS,
+    # The A100 whole-forecast probe held sixteen maximum-size requests in one forward.
+    eager_fp32_admission_ceiling=replace(
+        DEFAULT_LIMITS, max_scheduled_requests=16, max_forward_bytes=88_081_408),
     admission_cost='vtsfm.adapters.timesfm25.admission:forecast_cost',
     execution_capabilities=ExecutionCapabilities(
         max_context=FORECAST_SETTINGS.max_context, max_horizon=FORECAST_SETTINGS.max_horizon,
