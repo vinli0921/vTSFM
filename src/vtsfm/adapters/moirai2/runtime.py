@@ -9,6 +9,7 @@ from uni2ts.model.moirai2 import Moirai2Forecast, Moirai2Module
 from vtsfm.compilation import compile_core, execution_mode
 from vtsfm.execution import ExecutionResult, PreparedBatch
 from vtsfm.precision import PRECISION_ENV, configure_precision
+from vtsfm.stepping import CONTINUOUS_ENV
 
 from .spec import FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, MOIRAI2, resolve_attention_config
 
@@ -26,7 +27,8 @@ class _InferenceMoiraiForecast(Moirai2Forecast):
 class MoiraiRuntime:
     def __init__(self, config):
         mode = execution_mode()
-        self.attention_mode, precision = resolve_attention_config(mode, os.environ.get(PRECISION_ENV))
+        self.attention_mode, precision = resolve_attention_config(
+            mode, os.environ.get(PRECISION_ENV), continuous=os.environ.get(CONTINUOUS_ENV) == '1')
         self.precision = configure_precision(MOIRAI2.name, precision)
         self.model = Moirai2Module(**config)
         if self.precision == 'bf16':
@@ -38,8 +40,6 @@ class MoiraiRuntime:
             from .precision import prepare_native_rotary_tables
 
             prepare_native_rotary_tables(self.model)
-        # Each row has one variate, so the attention bias cancels in softmax (#24).
-        # The patched layers reject rows with multiple variate IDs.
         if self.attention_mode == 'univariate':
             from .attention import install_univariate_attention
 
