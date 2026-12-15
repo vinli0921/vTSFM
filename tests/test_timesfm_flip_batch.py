@@ -124,6 +124,28 @@ def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, len
     torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
 
 
+def test_flip_ablation_preserves_native_linear_rows_in_one_decode(runtime, monkeypatch):
+    from benchmarks.timesfm_flip_ablation import decode_pair
+
+    runtime.flip_layout = 'split-linear'
+    runtime._split_linear_rows = timesfm_runtime._install_split_linear(runtime.model)
+    inputs = context((64,) * 5)
+    padding = ~torch.isfinite(inputs)
+    decode, calls = runtime.model.decode, []
+
+    def counted(horizon, values, masks):
+        calls.append((values.shape[0], runtime._split_linear_rows.get()))
+        return decode(horizon, values, masks)
+
+    monkeypatch.setattr(runtime.model, 'decode', counted)
+    with torch.inference_mode():
+        packed = decode_pair(runtime, inputs, padding, 96, split_flips=False)
+        assert not runtime._split_linear_rows.get()
+        split = decode_pair(runtime, inputs, padding, 96, split_flips=True)
+    assert calls == [(10, 5), (5, 0), (5, 0)]
+    torch.testing.assert_close(packed, split, rtol=0, atol=0)
+
+
 def test_split_linear_limits_projection_splitting_to_active_decode(runtime, monkeypatch):
     runtime.flip_layout = 'split-linear'
     original_keys = tuple(runtime.model.state_dict())
@@ -213,9 +235,17 @@ def test_shared_prefill_cohort_gives_each_request_its_own_cache_copies(runtime):
     values = [context((33, 64), -0.3), context((64,), 1.0)]
     states = [stepper.initialize(value, 257) for value in values]
     stepper.prefill(states)
-    storages = [cache.key.untyped_storage().data_ptr()
-                for state in states for stream in state.passes for cache in stream.caches]
-    assert len(set(storages)) == len(storages)  # cohorts are cloned per request and stream
+    # Layers can share an allocation within one request and sign. Their views must be disjoint.
+    owners = set()
+    for state in states:
+        for stream in state.passes:
+            tensors = [t for cache in stream.caches for t in (cache.key, cache.value)]
+            storage = {t.untyped_storage().data_ptr() for t in tensors}
+            assert owners.isdisjoint(storage)
+            owners.update(storage)
+            assert all(t.is_contiguous() for t in tensors)
+            spans = sorted((t.data_ptr(), t.data_ptr() + t.nbytes) for t in tensors)
+            assert all(end <= start for (_, end), (start, _) in zip(spans, spans[1:]))
     for state, value in zip(states, values, strict=True):
         while not stepper.complete(state):
             stepper.advance([state])

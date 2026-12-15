@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -33,8 +34,17 @@ def decode_pair(runtime, values, padding, horizon, split_flips):
         positive, positive_spread = decode(values, padding)
         negative, negative_spread = decode(-values, padding)
     else:
-        forecasts, spreads = decode(torch.cat((values, -values)), padding.repeat(2, 1))
         rows = values.shape[0]
+        inputs, masks = torch.cat((values, -values)), padding.repeat(2, 1)
+        if runtime.flip_layout == 'split-linear':
+            # This probe needs the raw point head, so it bypasses runtime._forecast.
+            token = runtime._split_linear_rows.set(rows)
+            try:
+                forecasts, spreads = decode(inputs, masks)
+            finally:
+                runtime._split_linear_rows.reset(token)
+        else:
+            forecasts, spreads = decode(inputs, masks)
         positive, negative = forecasts[:rows], forecasts[rows:]
         positive_spread, negative_spread = spreads[:rows], spreads[rows:]
     return positive, negative, positive_spread, negative_spread
@@ -89,7 +99,7 @@ def run(args):
     from timesfm.torch.util import revin
 
     from model_integration_support import NativeForecaster
-    from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime
+    from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime, _supports_split_linear
 
     entry = case_from_archive(args.archived_native, args.case_filter)
     case = entry['case']
@@ -99,8 +109,8 @@ def run(args):
     metadata = native.metadata()
     checkpoint_config = Path(metadata['model_path']) / 'config.json'
     runtime = TimesFMRuntime(json.loads(checkpoint_config.read_bytes()))
-    if runtime.compile_scope != 'eager':
-        raise ValueError('The flip ablation requires the eager runtime')
+    if runtime.compile_scope != 'eager' or runtime.flip_layout != args.packed_layout:
+        raise ValueError('The flip ablation requires eager execution with the requested flip layout')
     runtime.model.load_state_dict(native.reference.model.state_dict(), strict=True)
     runtime.model.to(device=native.device, dtype=torch.float32).eval()
     del native
@@ -111,6 +121,8 @@ def run(args):
     context = torch.as_tensor(histories, device='cuda', dtype=torch.float32)
     observed = torch.isfinite(context)
     horizon = case['data']['parameters']['prediction_length']
+    if runtime.flip_layout == 'split-linear' and not _supports_split_linear(context, observed, horizon):
+        raise ValueError('The split-linear probe requires fully observed B5/C512/H96 on SM80')
     left = -context.shape[-1] % runtime.model.p
 
     with torch.inference_mode():
@@ -134,7 +146,7 @@ def run(args):
         decoder_outputs = {}
         for split_flips in (False, True):
             for use_native_assembly in (False, True):
-                label = ('split' if split_flips else 'packed') + (
+                label = ('split' if split_flips else runtime.flip_layout) + (
                     '-native-assembly' if use_native_assembly else '-vector-assembly')
                 output, parts = forecast(split_flips, use_native_assembly)
                 if not split_flips and not use_native_assembly:
@@ -174,15 +186,21 @@ def run(args):
         handle.write('\n')
     for name, result in results.items():
         print(name, result['parity'], round(result['direct_p50_ms'], 3), flush=True)
+    if args.packed_layout == 'split-linear' and any(r['parity']['status'] != 'passed' for r in results.values()):
+        raise AssertionError('The split-linear comparison failed native parity')
 
 
 if __name__ == '__main__':
+    from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archived-native', type=Path, required=True)
     parser.add_argument('--case-filter', default='condenser_water_flow')
+    parser.add_argument('--packed-layout', choices=('packed', 'split-linear'), default='packed')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--timed-calls', type=int, default=5)
     args = parser.parse_args()
     if args.timed_calls < 1:
         parser.error('--timed-calls must be positive')
+    os.environ[FLIP_LAYOUT_ENV] = args.packed_layout
     run(args)

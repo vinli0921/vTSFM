@@ -101,7 +101,7 @@ def _check_native_shape(expected, case):
                 _finite_number(value, f'{name}: native series {index} quantile {quantile} step {step}')
 
 
-def compare_response(response, case, expected, rtol=1e-4, atol=1e-4):
+def compare_response(response, case, expected, rtol=1e-4, atol=1e-4, *, record_mismatch=False):
     """Validate the HTTP schema and compare requested canonical quantile channels.
 
     ``expected`` is a JSON-ready native forecast in [series, 9, horizon] order.
@@ -122,6 +122,7 @@ def compare_response(response, case, expected, rtol=1e-4, atol=1e-4):
         raise AssertionError(f'{name}: HTTP data.predictions shape must contain {len(inputs)} series')
     max_abs_error = max_rel_error = 0.0
     compared = 0
+    mismatch = None
     for index, (item, prediction) in enumerate(zip(inputs, predictions)):
         keys = {str(q) for q in levels} | ({'item_id'} if 'item_id' in item else set())
         if not isinstance(prediction, dict) or set(prediction) != keys:
@@ -140,18 +141,29 @@ def compare_response(response, case, expected, rtol=1e-4, atol=1e-4):
                 _finite_number(observed, location)
                 error = abs(observed - native)
                 tolerance = atol + rtol * abs(native)
-                if error > tolerance:
-                    raise AssertionError(f'{location}: expected {native:.9g}, observed {observed:.9g}; '
-                                         f'absolute error {error:.9g} exceeds tolerance {tolerance:.9g} '
-                                         f'(rtol={rtol}, atol={atol})')
+                if error > tolerance and mismatch is None:
+                    mismatch = (f'{location}: expected {native:.9g}, observed {observed:.9g}; '
+                                f'absolute error {error:.9g} exceeds tolerance {tolerance:.9g} '
+                                f'(rtol={rtol}, atol={atol})')
+                    if not record_mismatch:
+                        raise AssertionError(mismatch)
                 max_abs_error = max(max_abs_error, error)
                 # Clamp the denominator so zero-valued references retain JSON-safe statistics.
                 max_rel_error = max(max_rel_error, error / max(abs(native), 1e-12))
                 compared += 1
-    return {'case': name, 'series': len(inputs), 'prediction_length': horizon,
-            'quantile_levels': list(levels), 'compared_values': compared,
-            'max_abs_error': max_abs_error, 'max_rel_error': max_rel_error,
-            'rtol': rtol, 'atol': atol}
+    result = {'case': name, 'series': len(inputs), 'prediction_length': horizon,
+              'quantile_levels': list(levels), 'compared_values': compared,
+              'max_abs_error': max_abs_error, 'max_rel_error': max_rel_error,
+              'rtol': rtol, 'atol': atol}
+    if mismatch:
+        result.update(status='failed', error=mismatch)
+    return result
+
+
+def compare_or_record(response, case, expected, environment=os.environ):
+    """Record numerical misses for performance probes. Always reject malformed forecasts."""
+    return compare_response(response, case, expected,
+                            record_mismatch=environment.get('VTSFM_PERF_PARITY') == 'record')
 
 
 def forecast_settings(adapter):
