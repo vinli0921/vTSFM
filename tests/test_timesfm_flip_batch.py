@@ -1,5 +1,6 @@
 """One stacked normal+flipped decode matches the original two-call flip invariance."""
 
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -252,9 +253,17 @@ def test_shared_prefill_cohort_gives_each_request_its_own_cache_copies(runtime):
     values = [context((33, 64), -0.3), context((64,), 1.0)]
     states = [stepper.initialize(value, 257) for value in values]
     stepper.prefill(states)
-    storages = [cache.key.untyped_storage().data_ptr()
-                for state in states for stream in state.passes for cache in stream.caches]
-    assert len(set(storages)) == len(storages)  # cohorts are cloned per request and stream
+    # Layers can share a packed allocation within one request and sign.
+    seen = set()
+    for state in states:
+        for stream in state.passes:
+            tensors = [tensor for cache in stream.caches for tensor in (cache.key, cache.value)]
+            storages = {tensor.untyped_storage().data_ptr() for tensor in tensors}
+            assert seen.isdisjoint(storages)
+            seen.update(storages)
+            assert all(tensor.is_contiguous() for tensor in tensors)
+            spans = sorted((tensor.data_ptr(), tensor.data_ptr() + tensor.nbytes) for tensor in tensors)
+            assert all(end <= start for (_, end), (start, _) in pairwise(spans))
     for state, value in zip(states, values, strict=True):
         while not stepper.complete(state):
             stepper.advance([state])
