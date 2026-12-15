@@ -311,6 +311,10 @@ separately. See the [November 23 baseline](baselines/2026-11-23-assetops-signal-
 [#90](https://github.com/vinli0921/vTSFM/pull/90), and
 [#71](https://github.com/vinli0921/vTSFM/issues/71).
 
+The [Moirai attention rerun](moirai-attention.md) matched all 21,600 values
+in the five-window profile and all 75,168 in the 13-case profile. It used
+the original tolerance.
+
 Toto's later stride-aware scaling qualification matched every native value
 in the five-signal eager FP32 check on the A100. That check used the
 five-window cases from November 14. The 13-case non-overlapping study used

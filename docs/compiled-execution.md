@@ -66,14 +66,23 @@ and [Inductor settings](https://github.com/pytorch/pytorch/blob/v2.14.0/torch/_i
 
 | Attention | Eager FP32 | Eager BF16 / TF32 | Compile FP32 / BF16 / TF32 |
 | --- | --- | --- | --- |
-| `upstream` (default) | Enabled | Enabled | Enabled |
-| `univariate` | Enabled | Rejected at startup | Rejected at startup |
+| `upstream` | Enabled | Default | Default |
+| `univariate` | Default for whole forecasts | Rejected at startup | Rejected at startup |
 
-The table describes accepted settings. The combined revision's compiled FP32
-check is recorded below. Earlier GPU checks covered Moirai with
-upstream attention in eager FP32, BF16 and TF32 (#57), and in compiled FP32 and
-BF16 (#56). #46 qualified univariate attention in eager FP32. Qualify other
-settings separately on the target revision, including compiled TF32.
+Whole forecasts use the learned per-head bias and native 5-D SDPA. The
+univariate path shares matching masks and reuses rotary lookups within
+one encoder call. The previous fused 4-D path changed FP32 rounding on
+condenser flow. See the [A100 comparison](moirai-attention.md).
+
+Without a precision setting, the default univariate worker selects FP32.
+The CLI sets `NVIDIA_TF32_OVERRIDE=0` for the child process. If you start
+the worker directly, unset `NVIDIA_TF32_OVERRIDE` or set it to `0`.
+The worker rejects `NVIDIA_TF32_OVERRIDE=1` at startup.
+
+Block scheduling requires upstream attention. The CLI also retains the
+upstream default for custom `--forecast-limits` profiles. Set
+`VTSFM_MOIRAI_ATTENTION=upstream` to run the original encoder on whole
+forecasts.
 
 For `VTSFM_MOIRAI_ATTENTION=univariate`, the launcher and direct runtime select
 FP32 when precision is unspecified. The launcher sets `NVIDIA_TF32_OVERRIDE=0`

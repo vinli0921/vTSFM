@@ -47,28 +47,28 @@ MOIRAI2 = AdapterSpec(
     ),
 )
 
-# The server inherits this setting from the shell. The experimental univariate
-# mode uses 4-D SDPA and rejects multivariate rows (see attention.py, issue #24).
 MOIRAI_ATTENTION_ENV = 'VTSFM_MOIRAI_ATTENTION'
 MOIRAI_ATTENTION_MODES = ('upstream', 'univariate')
 
 
-def resolve_attention_mode(environ=None):
-    """Validate the attention mode and default to pinned uni2ts attention."""
+def resolve_attention_mode(environ=None, *, default='univariate'):
+    """Validate an explicit setting or use the default for this execution mode."""
     import os
 
-    value = (os.environ if environ is None else environ).get(MOIRAI_ATTENTION_ENV, 'upstream')
+    value = (os.environ if environ is None else environ).get(MOIRAI_ATTENTION_ENV, default)
     if value not in MOIRAI_ATTENTION_MODES:
         raise ValueError(f'{MOIRAI_ATTENTION_ENV} must be one of {", ".join(MOIRAI_ATTENTION_MODES)}; got {value!r}')
     return value
 
 
-def resolve_attention_config(execution: str, precision: str | None, environ=None) -> tuple[str, str | None]:
+def resolve_attention_config(execution: str, precision: str | None, environ=None, *,
+                             continuous: bool = False) -> tuple[str, str | None]:
     """Require eager FP32 for univariate attention and return the mode and precision."""
-    attention = resolve_attention_mode(environ)
+    eligible = execution == 'eager' and precision in (None, 'fp32') and not continuous
+    attention = resolve_attention_mode(environ, default='univariate' if eligible else 'upstream')
     if attention == 'univariate':
-        if execution != 'eager' or precision not in (None, 'fp32'):
-            raise ValueError(f'{MOIRAI_ATTENTION_ENV}=univariate requires eager execution and FP32 precision. '
+        if not eligible:
+            raise ValueError(f'{MOIRAI_ATTENTION_ENV}=univariate requires eager execution and FP32 precision for whole forecasts. '
                              f'Use {MOIRAI_ATTENTION_ENV}=upstream for compiled, BF16, or TF32 forecasts.')
         precision = 'fp32'
     return attention, precision

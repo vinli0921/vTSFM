@@ -166,8 +166,12 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         environment.pop(TOTO_BLOCK_GRAPH_ENV, None)
     environment[EXECUTION_ENV] = mode
     if selected.name == 'moirai2':
+        # Keep custom capacity profiles on their measured path unless the
+        # caller explicitly selects another attention implementation.
+        if forecast_limits is not None:
+            environment.setdefault(MOIRAI_ATTENTION_ENV, 'upstream')
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
-            mode, forecast_precision, environment)
+            mode, forecast_precision, environment, continuous=continuous_batching)
     if selected.name == 'timesfm25':
         scope = timesfm_compile_scope(environment, mode, forecast_precision, continuous=continuous_batching)
         if timesfm_eager_patch_stats:

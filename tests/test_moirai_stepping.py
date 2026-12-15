@@ -81,7 +81,7 @@ def test_shared_round_survives_peer_release_and_new_arrival(model):
 @pytest.mark.skipif(not os.environ.get('VTSFM_MOIRAI_BLOCK_CHECKPOINT'),
                     reason='Set VTSFM_MOIRAI_BLOCK_CHECKPOINT=cpu or cuda in the pinned model environment')
 @pytest.mark.parametrize('horizon', [147, 1024])
-def test_real_checkpoint_scheduled_recursion_against_independent_native(horizon):
+def test_real_checkpoint_scheduled_recursion_against_independent_native(horizon, monkeypatch):
     """An actual weight-parity check that can run with CUDA hidden as a separate CPU control."""
     import json
     from pathlib import Path
@@ -94,6 +94,7 @@ def test_real_checkpoint_scheduled_recursion_against_independent_native(horizon)
     from vtsfm.adapters.moirai2.spec import MODEL_ID, MODEL_REVISION
     from vtsfm.adapters.moirai2.stepping import MoiraiStepper
 
+    monkeypatch.setenv('VTSFM_CONTINUOUS_BATCHING', '1')
     device = os.environ['VTSFM_MOIRAI_BLOCK_CHECKPOINT']
     assert device in ('cpu', 'cuda')
     snap = Path(snapshot_download(MODEL_ID, revision=MODEL_REVISION,

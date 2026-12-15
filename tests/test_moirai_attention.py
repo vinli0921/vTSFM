@@ -1,4 +1,4 @@
-"""Opt-in univariate Moirai attention (issue #24).
+"""Univariate Moirai attention (issues #24 and #130).
 
 The first tests are CPU-safe and run everywhere. The rest build a tiny randomly
 initialised ``Moirai2Module`` and need Torch, einops and uni2ts; they skip in the
@@ -22,16 +22,40 @@ import pytest
 from vtsfm.adapters.moirai2.spec import MOIRAI_ATTENTION_ENV, resolve_attention_mode
 from vtsfm.cli import build_vllm_command
 
-TOL = dict(rtol=1e-5, atol=1e-5)
-
 
 # ---------------------------------------------------------------------------
 # CPU-safe: mode selection
 # ---------------------------------------------------------------------------
 
-def test_attention_mode_defaults_to_upstream():
-    assert resolve_attention_mode({}) == 'upstream'
+def test_block_and_custom_limit_default_to_upstream(monkeypatch, tmp_path):
+    monkeypatch.delenv(MOIRAI_ATTENTION_ENV, raising=False)
+    monkeypatch.setenv('VTSFM_EXPERIMENTAL_MOIRAI_BLOCKS', '1')
+    _, env = build_vllm_command(adapter='moirai2', continuous_batching=True)
+    assert env[MOIRAI_ATTENTION_ENV] == 'upstream'
+    limits = tmp_path / 'limits.json'
+    limits.write_text('{"max_request_rows": 2}')
+    _, env = build_vllm_command(adapter='moirai2', forecast_limits=str(limits))
+    assert env[MOIRAI_ATTENTION_ENV] == 'upstream'
+    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'univariate')
+    _, env = build_vllm_command(adapter='moirai2', forecast_limits=str(limits))
+    assert env[MOIRAI_ATTENTION_ENV] == 'univariate'
+
+
+def test_attention_mode_defaults_to_univariate():
+    assert resolve_attention_mode({}) == 'univariate'
+    assert resolve_attention_mode({MOIRAI_ATTENTION_ENV: 'upstream'}) == 'upstream'
     assert resolve_attention_mode({MOIRAI_ATTENTION_ENV: 'univariate'}) == 'univariate'
+
+
+@pytest.mark.parametrize('execution,precision,expected', [
+    ('eager', None, 'univariate'), ('eager', 'fp32', 'univariate'),
+    ('eager', 'bf16', 'upstream'), ('eager', 'tf32', 'upstream'), ('compile', 'fp32', 'upstream'),
+])
+def test_default_attention_follows_execution_mode(monkeypatch, execution, precision, expected):
+    monkeypatch.delenv(MOIRAI_ATTENTION_ENV, raising=False)
+    monkeypatch.delenv('VTSFM_PRECISION', raising=False)
+    _, env = build_vllm_command(adapter='moirai2', forecast_execution=execution, forecast_precision=precision)
+    assert env[MOIRAI_ATTENTION_ENV] == expected
 
 
 @pytest.mark.parametrize('value', ['', 'fused', 'UNIVARIATE', 'flex'])
@@ -67,8 +91,12 @@ def test_cli_explicit_modes_take_precedence_for_univariate_attention(monkeypatch
     assert environment['NVIDIA_TF32_OVERRIDE'] == '0'
 
 
-def test_cli_pins_fp32_for_univariate_attention_without_explicit_precision(monkeypatch):
-    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'univariate')
+@pytest.mark.parametrize('attention', [None, 'univariate'])
+def test_cli_pins_fp32_for_univariate_attention_without_explicit_precision(monkeypatch, attention):
+    if attention is None:
+        monkeypatch.delenv(MOIRAI_ATTENTION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MOIRAI_ATTENTION_ENV, attention)
     monkeypatch.delenv('VTSFM_PRECISION', raising=False)
     monkeypatch.setenv('NVIDIA_TF32_OVERRIDE', '1')
     _, environment = build_vllm_command(adapter='moirai2', forecast_execution='eager')
@@ -184,7 +212,51 @@ def test_univariate_attention_matches_upstream(lib, module, case):
         actual = _forecast(lib, module, context, horizon)
     finally:
         uninstall()
-    lib.torch.testing.assert_close(actual, expected, **TOL)
+    lib.torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_large_targets_with_off_state_match_native(lib, module):
+    torch = lib.torch
+    context = _context(lib, 5, 512) * 1000
+    context[1, -144:] = 0
+    expected = _forecast(lib, module, context, 96)
+    uninstall = lib.attention.install_univariate_attention(module)
+    try:
+        actual = _forecast(lib, module, context, 96)
+    finally:
+        uninstall()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_rotary_lookups_are_reused_only_inside_one_encoder_call(lib, module, monkeypatch):
+    torch = lib.torch
+    positions = torch.arange(4).unsqueeze(0)
+    target = torch.randn(1, 4, TINY['patch_size'])
+    sample = torch.ones_like(positions)
+    args = (target, torch.ones_like(target, dtype=torch.bool), sample, positions,
+            torch.zeros_like(positions), torch.zeros_like(positions, dtype=torch.bool))
+    with torch.inference_mode():
+        expected = module(*args, training_mode=False)
+        positions[0, 1] = 0
+        changed = module(*args, training_mode=False)
+        assert not torch.equal(changed, expected)
+        rotary = module.encoder.layers[0].self_attn.time_qk_proj.query_proj
+        calls = []
+        original = rotary._init_freq
+
+        def count(**kwargs):
+            calls.append(1)
+            return original(**kwargs)
+
+        monkeypatch.setattr(rotary, '_init_freq', count)
+        uninstall = lib.attention.install_univariate_attention(module)
+        try:
+            torch.testing.assert_close(module(*args, training_mode=False), changed, atol=0, rtol=0)
+            positions[0, 1] = 1
+            torch.testing.assert_close(module(*args, training_mode=False), expected, atol=0, rtol=0)
+            assert len(calls) == 2
+        finally:
+            uninstall()
 
 
 def test_negative_control_without_causal_mask_fails(lib, module, monkeypatch):
@@ -204,7 +276,7 @@ def test_negative_control_without_causal_mask_fails(lib, module, monkeypatch):
     assert float((broken - expected).abs().max()) > 1e-2
 
 
-def test_variate_bias_is_skipped_only_when_patched(lib, module, monkeypatch):
+def test_variate_bias_module_is_bypassed_only_when_patched(lib, module, monkeypatch):
     from uni2ts.module.position import BinaryAttentionBias
 
     calls = []
@@ -213,7 +285,7 @@ def test_variate_bias_is_skipped_only_when_patched(lib, module, monkeypatch):
                         lambda self, *a, **k: calls.append(1) or original(self, *a, **k))
     context = _context(lib, 2, 64)
     _forecast(lib, module, context, 64)
-    assert calls, 'upstream path should compute the variate bias'
+    assert calls, 'upstream attention should call BinaryAttentionBias.forward'
     calls.clear()
     uninstall = lib.attention.install_univariate_attention(module)
     try:
@@ -223,12 +295,12 @@ def test_variate_bias_is_skipped_only_when_patched(lib, module, monkeypatch):
     assert not calls
 
 
-def test_unpadded_rows_use_is_causal_and_padded_rows_pass_a_bool_mask(lib, module, monkeypatch):
+def test_share_only_identical_causal_masks(lib, module, monkeypatch):
     functional = lib.torch.nn.functional
     seen = []
 
     def spy(query, key, value, attn_mask=None, is_causal=False, **kwargs):
-        seen.append((query.dim(), is_causal, None if attn_mask is None else (attn_mask.dtype, attn_mask.shape[1])))
+        seen.append((query.dim(), is_causal, None if attn_mask is None else (attn_mask.dtype, attn_mask.ndim)))
         return functional.scaled_dot_product_attention(query, key, value, attn_mask=attn_mask,
                                                        is_causal=is_causal, **kwargs)
 
@@ -236,10 +308,10 @@ def test_unpadded_rows_use_is_causal_and_padded_rows_pass_a_bool_mask(lib, modul
     uninstall = lib.attention.install_univariate_attention(module)
     try:
         _forecast(lib, module, _context(lib, 2, 64), 64)
-        assert seen and all(entry == (4, True, None) for entry in seen)
+        assert seen and all(entry == (5, False, (lib.torch.float32, 4)) for entry in seen)
         seen.clear()
         _forecast(lib, module, _context(lib, 2, 64, ((0, 20),)), 64)
-        assert seen and all(entry == (4, False, (lib.torch.bool, 1)) for entry in seen)
+        assert seen and all(entry == (5, False, (lib.torch.float32, 5)) for entry in seen)
     finally:
         uninstall()
 
@@ -258,6 +330,24 @@ def test_multivariate_rows_raise_without_verify(lib, module):
         single = torch.zeros(1, 4, dtype=torch.long)
         with torch.inference_mode():
             attention(x, x, x, query_var_id=single, kv_var_id=single, query_time_id=time_id, kv_time_id=time_id)
+    finally:
+        uninstall()
+
+
+def test_direct_attention_rechecks_both_id_tensors(lib, module):
+    torch = lib.torch
+    layer = module.encoder.layers[0].self_attn
+    inputs = torch.randn(1, 4, TINY['d_model'])
+    ids = torch.zeros(1, 4, dtype=torch.long)
+    times = torch.arange(4)[None]
+    uninstall = lib.attention.install_univariate_attention(module)
+    try:
+        with torch.inference_mode():
+            layer(inputs, inputs, inputs, query_var_id=ids, kv_var_id=ids,
+                  query_time_id=times, kv_time_id=times)
+            with pytest.raises(ValueError, match='variate'):
+                layer(inputs, inputs, inputs, query_var_id=ids, kv_var_id=ids + 1,
+                      query_time_id=times, kv_time_id=times)
     finally:
         uninstall()
 
@@ -335,12 +425,12 @@ def test_runtime_installs_only_when_selected(lib, monkeypatch):
     runtime = pytest.importorskip('vtsfm.adapters.moirai2.runtime')
     monkeypatch.delenv(MOIRAI_ATTENTION_ENV, raising=False)
     default = runtime.MoiraiRuntime(TINY)
-    assert default.attention_mode == 'upstream'
-    assert all('forward' not in vars(layer.self_attn) for layer in default.model.encoder.layers)
-    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'univariate')
+    assert default.attention_mode == 'univariate'
+    assert all('forward' in vars(layer.self_attn) for layer in default.model.encoder.layers)
+    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'upstream')
     selected = runtime.MoiraiRuntime(TINY)
-    assert selected.attention_mode == 'univariate'
-    assert all('forward' in vars(layer.self_attn) for layer in selected.model.encoder.layers)
+    assert selected.attention_mode == 'upstream'
+    assert all('forward' not in vars(layer.self_attn) for layer in selected.model.encoder.layers)
     monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'bogus')
     with pytest.raises(ValueError):
         runtime.MoiraiRuntime(TINY)

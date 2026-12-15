@@ -405,8 +405,10 @@ the Torch peaks before each probe. NVML sampled the whole device every 20 ms.
 | Moirai / univariate | 7168 | 64 | 1024 | 5.363 | 6.896 | 7.924 | passed |
 
 Every requested shape passed the native comparison at `rtol=atol=1e-4`.
-Moirai's univariate attention reduced the B64/H1024 device peak from 17.237
+The original 4-D univariate attention reduced the B64/H1024 device peak from 17.237
 to 7.924 GiB. These were isolated requests against temporary row limits.
+For measurements with the revised 5-D implementation, see the
+[Moirai attention study](moirai-attention.md).
 
 Pausing the server before submitting a wave of B1/C2048/H96 requests produced
 one actual model call per wave. The probes used Toto and Moirai upstream
