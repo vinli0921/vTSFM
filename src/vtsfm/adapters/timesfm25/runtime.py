@@ -199,36 +199,48 @@ class TimesFMRuntime:
         return both[:rows], both[rows:], both_spread[:rows], both_spread[rows:]
 
 
+# (series, history, horizon) checked against native FP32 on SM80.
+# Autoregressive steps reuse earlier predictions, so qualify each horizon.
+_SPLIT_LINEAR_SHAPES = frozenset({
+    *((rows, width, 96) for rows in range(1, 17) for width in (128, 512, 1024, 2048, 7168, 8192)),
+    *((rows, width, horizon) for rows in (1, 2) for width in (128, 512)
+      for horizon in (128, 129, 256, 384, 513, 1024)),
+    (1, 128, 17), (2, 128, 32), (7, 128, 32),
+    (1, 2048, 1024), (16, 2048, 800), (16, 8192, 1024),
+})
+
+
 def _supports_split_linear(context, observed, horizon):
-    # The A100 test covered only this prefill shape with no autoregressive steps.
-    return (context.shape == (5, 512) and horizon == 96 and context.is_cuda
+    return ((*context.shape, horizon) in _SPLIT_LINEAR_SHAPES and context.is_cuda
             and context.dtype == torch.float32 and torch.cuda.get_device_capability(context.device) == (8, 0)
             and bool(observed.all()))
 
 
 def _install_split_linear(model):
-    """Run each linear layer at its native batch size for each sign during packed decode."""
+    """Keep native batch sizes for projections and small hidden-state reductions."""
+    from timesfm.torch.normalization import RMSNorm
+
     # Use these overrides only in eager mode. The branch depends on a ContextVar
     # set for each decode. Compilation can specialize the branch, and CUDA
     # graphs replay the kernels selected during capture.
     active_rows = ContextVar('timesfm_split_linear_rows', default=0)
 
-    def wrap(linear):
-        forward = linear.forward
-
+    def wrap(forward, *, small_blocks_only=False):
         def split_forward(inputs):
             rows = active_rows.get()
-            if not rows:
+            if not rows or (small_blocks_only and (rows >= 4 or inputs.shape[1] != model.m)):
                 return forward(inputs)
-            first = F.linear(inputs[:rows], linear.weight, linear.bias)
-            second = F.linear(inputs[rows:], linear.weight, linear.bias)
-            return torch.cat((first, second))
+            return torch.cat((forward(inputs[:rows]), forward(inputs[rows:])))
 
         return split_forward
 
     for module in model.modules():
         if isinstance(module, torch.nn.Linear):
-            module.forward = wrap(module)
+            module.forward = wrap(module.forward)
+        elif isinstance(module, RMSNorm) and module.num_features == model.md:
+            # Packing can change FP32 reduction order for 1–3 series with four
+            # patches, both at 128-point prefill and at each continuation.
+            module.forward = wrap(module.forward, small_blocks_only=True)
     return active_rows
 
 

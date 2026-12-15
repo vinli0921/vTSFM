@@ -129,7 +129,8 @@ def run(args):
                 quantiles = quantiles[..., 1:]
             return quantiles.transpose(1, 2), parts
 
-        actual = runtime.forecast(context, horizon)
+        # Compare the packed control with the same layout, regardless of the serving default.
+        actual = runtime._forecast(context, observed, horizon, split_flips=False)
         results = {}
         decoder_outputs = {}
         for split_flips in (False, True):

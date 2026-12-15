@@ -1,8 +1,9 @@
 # Forecast precision
 
-Precision is opt-in for a worker's lifetime. Without `--forecast-precision`,
-serving keeps its existing math settings and model dtypes. The FP32 numerical
-request/result contract and pinned checkpoints are unchanged.
+Precision applies for the worker's lifetime. Independent TimesFM eager
+forecasts default to FP32 with TF32 disabled for
+[native projection sizes](timesfm-full-graph.md#serving-with-strict-native-parity).
+The FP32 numerical request and result formats and pinned checkpoints are unchanged.
 
 ```bash
 ./scripts/serve.sh --adapter toto2 --forecast-precision bf16
@@ -18,7 +19,7 @@ Modes:
 
 The launcher reads `VTSFM_PRECISION`; an explicit CLI selection overrides it.
 For a selection it sets the matching `NVIDIA_TF32_OVERRIDE` before child startup.
-With neither flag nor variable, existing math settings are preserved. Direct
+With neither flag nor variable, other paths keep their existing math settings. Direct
 runtime construction also reads `VTSFM_PRECISION`; contradictory CUDA overrides
 produce an error before execution.
 Torch's matmul setting is process-global, so use separate workers for different

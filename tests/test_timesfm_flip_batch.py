@@ -14,7 +14,7 @@ from vtsfm.adapters.timesfm25 import runtime as timesfm_runtime  # noqa: E402
 from vtsfm.adapters.timesfm25.graph_config import CHILLER_GRAPH_SHAPE, FUSED_GRAPH_SHAPE  # noqa: E402
 from vtsfm.adapters.timesfm25.graph_serving import ServingFixedForecast  # noqa: E402
 from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime  # noqa: E402
-from vtsfm.adapters.timesfm25.spec import TIMESFM25  # noqa: E402
+from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV, TIMESFM25  # noqa: E402
 from vtsfm.adapters.timesfm25.stepping import TimesFMStepper  # noqa: E402
 from vtsfm.batching import BatchKey, BatchRequest, plan_batches  # noqa: E402
 from vtsfm.execution import PreparedBatch, PreparedRequest  # noqa: E402
@@ -124,10 +124,49 @@ def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, len
     torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
 
 
-def test_split_linear_limits_projection_splitting_to_active_decode(runtime, monkeypatch):
+@pytest.mark.parametrize('rows,width,horizon', [
+    (1, 2048, 96), (1, 128, 256), (2, 512, 1024), (4, 512, 96), (16, 7168, 96),
+])
+def test_split_linear_requires_qualified_inputs(monkeypatch, rows, width, horizon):
+    supports = timesfm_runtime._supports_split_linear
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: device)
+    inputs = SimpleNamespace(shape=torch.Size((rows, width)), device=(8, 0), is_cuda=True, dtype=torch.float32)
+    observed = torch.ones(inputs.shape, dtype=torch.bool)
+    assert supports(inputs, observed, horizon)
+    assert not supports(inputs, observed, horizon - 1)
+    for change in (dict(shape=(rows, width - 1)), dict(shape=(17, width)), dict(device=(8, 6)),
+                   dict(is_cuda=False), dict(dtype=torch.bfloat16)):
+        assert not supports(SimpleNamespace(**(vars(inputs) | change)), observed, horizon)
+    observed[0, 0] = False
+    assert not supports(inputs, observed, horizon)
+
+
+@pytest.mark.parametrize('rows,width,horizon,expected', [
+    (1, 128, 96, [1, 1]), (2, 512, 256, [4, 2, 2]), (3, 128, 96, [3, 3]), (4, 128, 96, [8]),
+])
+def test_split_linear_keeps_native_norm_size_on_small_blocks(runtime, monkeypatch, rows, width, horizon, expected):
+    norm = runtime.model.stacked_xf[0].post_attn_ln
+    forward, calls = norm.forward, []
+
+    def record(inputs):
+        calls.append(inputs.shape[0])
+        return forward(inputs)
+
+    monkeypatch.setattr(norm, 'forward', record)
     runtime.flip_layout = 'split-linear'
-    original_keys = tuple(runtime.model.state_dict())
     runtime._split_linear_rows = timesfm_runtime._install_split_linear(runtime.model)
+    monkeypatch.setattr(timesfm_runtime, '_supports_split_linear', lambda *_: True)
+    runtime.forecast(context((width,) * rows), horizon)
+    assert calls == expected
+
+
+def test_default_limits_projection_splitting_to_active_decode(runtime, monkeypatch):
+    monkeypatch.delenv(FLIP_LAYOUT_ENV, raising=False)
+    original_keys = tuple(runtime.model.state_dict())
+    model = runtime.model
+    monkeypatch.setattr(timesfm_runtime.timesfm, 'TimesFM_2p5_200M_torch',
+                        lambda **kwargs: SimpleNamespace(model=model))
+    runtime = TimesFMRuntime({})
     assert tuple(runtime.model.state_dict()) == original_keys
     first_linear = next(module for module in runtime.model.modules() if isinstance(module, torch.nn.Linear))
     other_model = torch.nn.Sequential(torch.nn.Linear(3, 4))

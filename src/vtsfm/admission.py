@@ -151,7 +151,8 @@ def _unique_object(pairs):
 
 def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
                    ceiling: ForecastLimits | None = None,
-                   inactive_eager_fp32_ceiling: ForecastLimits | None = None) -> ForecastLimits:
+                   inactive_eager_fp32_ceiling: ForecastLimits | None = None,
+                   wider_hint: str = '') -> ForecastLimits:
     """Apply JSON overrides up to the limits for the selected mode."""
     if encoded_json is None:
         return defaults
@@ -176,7 +177,7 @@ def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
             if (inactive_eager_fp32_ceiling is not None
                     and value <= getattr(inactive_eager_fp32_ceiling, name)):
                 message += ('. Wider limits require eager FP32 whole forecasts with TF32 disabled. '
-                            'Use --forecast-precision fp32 --forecast-execution eager.')
+                            'Use --forecast-precision fp32 --forecast-execution eager.' + wider_hint)
             raise ValueError(message)
     return replace(defaults, **overrides)
 
@@ -186,6 +187,7 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
     if spec is None or spec.admission_limits is None:
         return None
     ceiling = None
+    wider_hint = ''
     if (environment.get(PRECISION_ENV) == 'fp32'
             and environment.get(EXECUTION_ENV, 'eager') == 'eager'
             and environment.get(TF32_OVERRIDE_ENV, '0') == '0'
@@ -194,13 +196,19 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
         if ceiling is not None and spec.name == 'timesfm25':
             from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
             from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
-            from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV
+            from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV, flip_layout
+            from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 
             # Only the stock packed whole-forecast path was measured at 16 slots.
             if (FORECAST_MODE_ENV in environment or environment.get(EAGER_PATCH_STATS_ENV) == '1'
-                    or environment.get(COMPILE_SCOPE_ENV, 'core') != 'core'
-                    or environment.get(FLIP_LAYOUT_ENV, 'packed') != 'packed'):
+                    or environment.get(COMPILE_SCOPE_ENV, 'core') != 'core'):
                 ceiling = None
+            else:
+                independent = environment.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
+                layout = flip_layout(environment, 'fp32', execution='eager', independent_whole_forecast=independent)
+                if layout != 'packed':
+                    ceiling = None
+                    wider_hint = f' For 16 slots, set {FLIP_LAYOUT_ENV}=packed. This can change FP32 rounding.'
     inactive_ceiling = spec.eager_fp32_admission_ceiling if ceiling is None else None
     return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV),
-                          ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling)
+                          ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling, wider_hint=wider_hint)

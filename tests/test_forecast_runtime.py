@@ -90,26 +90,29 @@ def test_pooling_matches_official_forecast(monkeypatch):
 
 
 @pytest.fixture(scope='module')
-def timesfm_runtime():
-    import torch
+def timesfm_native():
     from model_integration_support import NativeForecaster
 
+    return NativeForecaster('timesfm25')
+
+
+def _timesfm_runtime(native):
+    import torch
     from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime
 
-    native = NativeForecaster('timesfm25')
-    device = native.device
     runtime = TimesFMRuntime({})
     runtime.model.load_state_dict(native.reference.model.state_dict())
-    runtime.model.to(device=device, dtype=torch.float32).eval()
-    return runtime, native
+    runtime.model.to(device=native.device, dtype=torch.float32).eval()
+    return runtime
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(ADAPTER != 'timesfm25', reason='Requires the TimesFM CUDA environment')
-def test_timesfm_forecast_stays_on_cuda_and_matches_boundary_cases(monkeypatch, timesfm_runtime):
+def test_timesfm_forecast_stays_on_cuda_and_matches_boundary_cases(monkeypatch, timesfm_native):
     import torch
 
-    runtime, native = timesfm_runtime
+    native = timesfm_native
+    runtime = _timesfm_runtime(native)
     device = native.device
     constant = [3.0] * 31
     positive = [1 + step / 19 for step in range(32)]
@@ -147,16 +150,66 @@ def test_timesfm_forecast_stays_on_cuda_and_matches_boundary_cases(monkeypatch, 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(ADAPTER != 'timesfm25', reason='Requires the TimesFM CUDA environment')
-def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices(timesfm_runtime):
+def test_timesfm_default_batches_attention_with_native_projections(timesfm_native, monkeypatch):
+    import torch
+    from torch.nn import functional as F
+    from vtsfm.adapters.timesfm25.runtime import _SPLIT_LINEAR_SHAPES
+    from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV
+
+    if torch.cuda.get_device_capability(timesfm_native.device) != (8, 0):
+        pytest.skip('The split-linear fast path requires SM80')
+    monkeypatch.delenv(FLIP_LAYOUT_ENV, raising=False)
+    runtime = _timesfm_runtime(timesfm_native)
+    assert runtime.flip_layout == 'split-linear'
+    first = next(layer for layer in runtime.model.tokenizer.modules() if isinstance(layer, torch.nn.Linear))
+    decode, linear = runtime.model.decode, F.linear
+    calls, projections = [], []
+
+    def counted(horizon, inputs, masks):
+        calls.append(inputs.shape[0])
+        return decode(horizon, inputs, masks)
+
+    def project(inputs, weight, bias=None):
+        if weight is first.weight:
+            projections.append(inputs.shape[0])
+        return linear(inputs, weight, bias)
+
+    # Reuse the checkpoint across the sweep. Each 128-step block must keep
+    # both signs in one decode and project them at the original batch size.
+    for shape in sorted(_SPLIT_LINEAR_SHAPES):
+        rows, width, horizon = shape
+        histories = [[float((step + row) % 13) * 500 for step in range(width)] for row in range(rows)]
+        expected = timesfm_native.predict_array({
+            'inputs': [{'target': history} for history in histories],
+            'parameters': {'prediction_length': horizon},
+        })
+        calls.clear()
+        projections.clear()
+        with monkeypatch.context() as inference:
+            inference.setattr(runtime.model, 'decode', counted)
+            inference.setattr(F, 'linear', project)
+            actual = runtime.forecast(torch.tensor(histories, device=timesfm_native.device), horizon)
+        assert calls == [2 * rows], shape
+        assert projections == [rows, rows] * ((horizon + 127) // 128), shape
+        torch.testing.assert_close(actual, torch.as_tensor(expected, device=actual.device), rtol=1e-4, atol=1e-4,
+                                   msg=lambda error: f'{shape} {error}')
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(ADAPTER != 'timesfm25', reason='Requires the TimesFM CUDA environment')
+def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices(timesfm_native, monkeypatch):
     from dataclasses import replace
 
     import torch
 
     from vtsfm.adapters.timesfm25.spec import TIMESFM25
     from vtsfm.batching import BatchKey, BatchRequest, plan_batches
+    from vtsfm.config import FORECAST_BATCH_ROWS_ENV
     from vtsfm.execution import PreparedBatch, PreparedRequest
 
-    runtime, native = timesfm_runtime
+    monkeypatch.setenv(FORECAST_BATCH_ROWS_ENV, '3')
+    native = timesfm_native
+    runtime = _timesfm_runtime(native)
     device = native.device
     capabilities = TIMESFM25.execution_capabilities
     width, length, horizon = 64, 33, 129

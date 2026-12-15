@@ -161,14 +161,16 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             mode, forecast_precision, environment)
     if selected.name == 'timesfm25':
         scope = timesfm_compile_scope(environment, mode, forecast_precision, continuous=continuous_batching)
+        if timesfm_eager_patch_stats:
+            environment[EAGER_PATCH_STATS_ENV] = '1'
         layout = timesfm_flip_layout(environment, forecast_precision, execution=mode, independent_whole_forecast=(
             timesfm_forecast_mode is None and not continuous_batching and forecast_batch_rows is None
             and scope not in ('positioned', 'positioned-eager')
         ))
+        environment[TIMESFM_FLIP_LAYOUT_ENV] = layout
         if timesfm_eager_patch_stats:
             validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
                                        graph=timesfm_forecast_mode is not None, scope=scope, layout=layout)
-            environment[EAGER_PATCH_STATS_ENV] = '1'
             forecast_precision = 'fp32'
         if scope != 'core':
             if timesfm_forecast_mode is not None:

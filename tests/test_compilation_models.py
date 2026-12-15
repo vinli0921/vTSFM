@@ -65,6 +65,8 @@ def test_compiled_tiny_forecasts_preserve_state_keys_inputs_and_retained_shapes(
     module = importlib.import_module(f'vtsfm.adapters.{adapter}.runtime')
     if adapter == 'timesfm25':
         from timesfm.timesfm_2p5.timesfm_2p5_torch import TimesFM_2p5_200M_torch_module
+        # Compile and compare the same decoder layout. Split-linear is eager only.
+        monkeypatch.setenv('VTSFM_TIMESFM_FLIP_LAYOUT', 'packed')
         definition = TimesFM_2p5_200M_torch_module.config
         tiny = replace(definition,
             tokenizer=replace(definition.tokenizer, hidden_dims=32, output_dims=32),
