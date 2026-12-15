@@ -149,6 +149,15 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         forecast_batch_rows = selected.admission_limits.max_execution_rows if forecast_batch_rows is None else forecast_batch_rows
         forecast_queue_limit = 16 if forecast_queue_limit is None else forecast_queue_limit
     environment = _environment(benchmark)
+    # Resolve the flip layout from the same settings the worker will receive.
+    environment.pop(FORECAST_BATCH_ROWS_ENV, None)
+    environment.pop(CONTINUOUS_ENV, None)
+    if timesfm_forecast_mode is not None:
+        environment[FORECAST_MODE_ENV] = timesfm_forecast_mode
+    if continuous_batching:
+        environment[CONTINUOUS_ENV] = '1'
+    if forecast_batch_rows is not None:
+        environment[FORECAST_BATCH_ROWS_ENV] = str(forecast_batch_rows)
     if selected.name == 'moirai2' and continuous_batching:
         block_graph_enabled(MOIRAI_BLOCK_GRAPH_ENV, environment)
     else:
@@ -163,10 +172,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         scope = timesfm_compile_scope(environment, mode, forecast_precision, continuous=continuous_batching)
         if timesfm_eager_patch_stats:
             environment[EAGER_PATCH_STATS_ENV] = '1'
-        layout = timesfm_flip_layout(environment, forecast_precision, execution=mode, independent_whole_forecast=(
-            timesfm_forecast_mode is None and not continuous_batching and forecast_batch_rows is None
-            and scope not in ('positioned', 'positioned-eager')
-        ))
+        layout = timesfm_flip_layout(environment, forecast_precision, execution=mode)
         environment[TIMESFM_FLIP_LAYOUT_ENV] = layout
         if timesfm_eager_patch_stats:
             validate_eager_patch_stats(forecast_precision, mode, continuous=continuous_batching,
@@ -196,9 +202,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     if mode == 'compile':
         # Set before the child imports Torch/Triton, preserving native arithmetic.
         environment['TRITON_DEFAULT_FP_FUSION'] = '0'
-    environment.pop(FORECAST_BATCH_ROWS_ENV, None)
     environment.pop(FORECAST_LIMITS_ENV, None)
-    environment.pop(CONTINUOUS_ENV, None)
     # An explicit CLI selection overrides the worker environment.
     environment.pop(PRECISION_ENV, None)
     if forecast_precision is not None:
@@ -212,7 +216,6 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                '--revision', selected.model_revision, '--host', host, '--port', str(port),
                '--io-processor-plugin', plugin, *selected.vllm_args]
     if timesfm_forecast_mode is not None:
-        environment[FORECAST_MODE_ENV] = timesfm_forecast_mode
         environment[FORECAST_SHAPE_ENV] = ','.join(map(str, fixed_shape))
         environment[TF32_OVERRIDE_ENV] = '0'
         if timesfm_forecast_mode.startswith('paged-'):
@@ -236,9 +239,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             raise ValueError('Forecast batching requires --max-num-seqs of at least 2')
         if type(forecast_batch_rows) is not int or not 2 <= forecast_batch_rows <= MAX_FORECAST_BATCH_ROWS:
             raise ValueError(f'--forecast-batch-rows must be between 2 and {MAX_FORECAST_BATCH_ROWS}')
-        environment[FORECAST_BATCH_ROWS_ENV] = str(forecast_batch_rows)
     if continuous_batching:
-        environment[CONTINUOUS_ENV] = '1'
         command[command.index('--worker-cls') + 1] = 'vtsfm.block_worker.ForecastBlockWorker'
         command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastBlockScheduler',
                     '--enable-chunked-prefill', '--no-async-scheduling']

@@ -197,18 +197,14 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
             from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
             from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
             from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV, flip_layout
-            from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 
             # Only the stock packed whole-forecast path was measured at 16 slots.
             if (FORECAST_MODE_ENV in environment or environment.get(EAGER_PATCH_STATS_ENV) == '1'
                     or environment.get(COMPILE_SCOPE_ENV, 'core') != 'core'):
                 ceiling = None
-            else:
-                independent = environment.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
-                layout = flip_layout(environment, 'fp32', execution='eager', independent_whole_forecast=independent)
-                if layout != 'packed':
-                    ceiling = None
-                    wider_hint = f' For 16 slots, set {FLIP_LAYOUT_ENV}=packed. This can change FP32 rounding.'
+            elif flip_layout(environment, 'fp32', execution='eager') != 'packed':
+                ceiling = None
+                wider_hint = f' For 16 slots, set {FLIP_LAYOUT_ENV}=packed. This can change FP32 rounding.'
     inactive_ceiling = spec.eager_fp32_admission_ceiling if ceiling is None else None
     return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV),
                           ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling, wider_hint=wider_hint)

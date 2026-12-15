@@ -72,8 +72,12 @@ decodes. The runtime selects the path before it starts decoding.
 ./scripts/serve.sh --adapter timesfm25
 ```
 
-Set `VTSFM_TIMESFM_FLIP_LAYOUT=split` to always run two decodes. Use
-`VTSFM_TIMESFM_FLIP_LAYOUT=packed` to reproduce the previous eager baseline.
+Set `VTSFM_TIMESFM_FLIP_LAYOUT=split` to always run two decodes.
+If the two-decode fallback is too slow for your inputs, set
+`VTSFM_TIMESFM_FLIP_LAYOUT=packed` to restore the previous single decode.
+Packed projections can change FP32 rounding enough to exceed the native
+parity tolerance.
+
 Cross-request fusion, block scheduling, compilation, TF32, fixed graphs and
 fused patch statistics keep their own execution rules.
 

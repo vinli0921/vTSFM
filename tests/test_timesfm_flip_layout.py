@@ -2,19 +2,56 @@
 
 import pytest
 
-from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV, TIMESFM25
+from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
+from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV, TIMESFM25, flip_layout
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits
 from vtsfm.cli import build_vllm_command
+from vtsfm.compilation import EXECUTION_ENV
+from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
+from vtsfm.stepping import CONTINUOUS_ENV
 
 
 @pytest.mark.parametrize('precision', [None, 'fp32'])
 def test_default_independent_forecast_preserves_native_projection_sizes(monkeypatch, precision):
     monkeypatch.delenv(FLIP_LAYOUT_ENV, raising=False)
+    monkeypatch.setenv(TF32_OVERRIDE_ENV, '1')
     _, environment = build_vllm_command(adapter='timesfm25', forecast_precision=precision)
     assert environment.get(FLIP_LAYOUT_ENV) == 'split-linear'
     assert environment[PRECISION_ENV] == 'fp32'
     assert environment[TF32_OVERRIDE_ENV] == '0'
+
+
+def test_cli_ignores_inherited_batch_settings_when_selecting_the_layout(monkeypatch):
+    monkeypatch.delenv(FLIP_LAYOUT_ENV, raising=False)
+    monkeypatch.setenv(CONTINUOUS_ENV, '1')
+    monkeypatch.setenv(FORECAST_BATCH_ROWS_ENV, '8')
+    _, environment = build_vllm_command(adapter='timesfm25')
+    assert environment[FLIP_LAYOUT_ENV] == 'split-linear'
+    assert CONTINUOUS_ENV not in environment
+    assert FORECAST_BATCH_ROWS_ENV not in environment
+
+
+@pytest.mark.parametrize('settings', [
+    {CONTINUOUS_ENV: '1'},
+    {COMPILE_SCOPE_ENV: 'positioned-eager'},
+    {COMPILE_SCOPE_ENV: 'positioned', EXECUTION_ENV: 'compile'},
+    {FORECAST_MODE_ENV: 'dense-graph'},
+])
+def test_direct_packed_modes_keep_their_admission_ceiling(settings):
+    env = {PRECISION_ENV: 'fp32', **settings}
+    assert flip_layout(env, 'fp32', execution=env.get(EXECUTION_ENV, 'eager')) == 'packed'
+    assert resolve_adapter_limits(TIMESFM25, env).max_scheduled_requests == 4
+    env[FORECAST_LIMITS_ENV] = '{"max_scheduled_requests": 5}'
+    with pytest.raises(ValueError, match='exceeds validated ceiling 4') as exc:
+        resolve_adapter_limits(TIMESFM25, env)
+    assert FLIP_LAYOUT_ENV not in str(exc.value)
+
+
+def test_direct_fused_forecast_can_use_the_wider_packed_profile():
+    env = {PRECISION_ENV: 'fp32', FORECAST_BATCH_ROWS_ENV: '8',
+           FORECAST_LIMITS_ENV: '{"max_scheduled_requests": 16}'}
+    assert resolve_adapter_limits(TIMESFM25, env).max_scheduled_requests == 16
 
 
 @pytest.mark.parametrize('options', [

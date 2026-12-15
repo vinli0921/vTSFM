@@ -11,7 +11,6 @@ from torch.nn import functional as F
 from vtsfm.execution import ExecutionResult, PreparedBatch
 from vtsfm.precision import PRECISION_ENV, configure_precision
 from vtsfm.compilation import compile_core, compile_method, execution_mode
-from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 from vtsfm.stepping import CONTINUOUS_ENV
 
 from .graph_config import FORECAST_MODE_ENV, validate_fixed_forecast_execution
@@ -35,12 +34,7 @@ class TimesFMRuntime:
             if scope != 'core':
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
         self.compile_scope = 'eager' if scope == 'core' and execution == 'eager' else scope
-        self.flip_layout = flip_layout(os.environ, os.environ.get(PRECISION_ENV), execution=execution,
-            independent_whole_forecast=(
-                FORECAST_MODE_ENV not in os.environ and os.environ.get(CONTINUOUS_ENV) != '1'
-                and os.environ.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
-                and scope not in ('positioned', 'positioned-eager')
-            ))
+        self.flip_layout = flip_layout(os.environ, os.environ.get(PRECISION_ENV), execution=execution)
         self.eager_patch_statistics = os.environ.get(EAGER_PATCH_STATS_ENV) == '1'
         if self.eager_patch_statistics:
             validate_eager_patch_stats(os.environ.get(PRECISION_ENV), execution,

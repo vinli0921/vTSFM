@@ -5,7 +5,9 @@ import json
 from vtsfm.adapters.base import AdapterSpec, FORECAST_VLLM_ARGS
 from vtsfm.adapters.forecast import ForecastSettings
 from vtsfm.execution import ExecutionCapabilities
+from vtsfm.stepping import CONTINUOUS_ENV
 from .admission import DEFAULT_LIMITS
+from .graph_config import FORECAST_MODE_ENV
 from .patch_statistics_config import EAGER_PATCH_STATS_ENV
 
 MODEL_ID = 'google/timesfm-2.5-200m-pytorch'
@@ -32,9 +34,17 @@ def compile_scope(environment, execution, precision, *, continuous=False):
     return scope
 
 
-def flip_layout(environment, precision, *, execution, independent_whole_forecast):
+def flip_layout(environment, precision, *, execution):
     """Select how to batch the two signs without loading the model."""
-    independent_fp32 = precision in (None, 'fp32') and independent_whole_forecast
+    from vtsfm.config import FORECAST_BATCH_ROWS_ENV
+
+    independent_fp32 = (
+        precision in (None, 'fp32')
+        and FORECAST_MODE_ENV not in environment
+        and environment.get(CONTINUOUS_ENV) != '1'
+        and environment.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
+        and environment.get(COMPILE_SCOPE_ENV) not in ('positioned', 'positioned-eager')
+    )
     # Keep each sign's native GEMM shape. Packing can change FP32 rounding.
     if FLIP_LAYOUT_ENV not in environment:
         if independent_fp32 and execution == 'eager' and environment.get(EAGER_PATCH_STATS_ENV) != '1':

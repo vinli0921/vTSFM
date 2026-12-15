@@ -1,9 +1,8 @@
 # Forecast precision
 
-Precision applies for the worker's lifetime. Independent TimesFM eager
-forecasts default to FP32 with TF32 disabled for
-[native projection sizes](timesfm-full-graph.md#serving-with-strict-native-parity).
-The FP32 numerical request and result formats and pinned checkpoints are unchanged.
+Precision applies for the worker's lifetime. Some serving modes select FP32
+by default. The FP32 request and result formats and pinned checkpoints
+stay the same.
 
 ```bash
 ./scripts/serve.sh --adapter toto2 --forecast-precision bf16
@@ -17,13 +16,20 @@ Modes:
 - `tf32`: FP32 weights and tensors, with high matmul precision and TF32 enabled.
 - `bf16`: native BF16 compute weights for Toto and Moirai, without autocast.
 
-The launcher reads `VTSFM_PRECISION`; an explicit CLI selection overrides it.
-For a selection it sets the matching `NVIDIA_TF32_OVERRIDE` before child startup.
-With neither flag nor variable, other paths keep their existing math settings. Direct
-runtime construction also reads `VTSFM_PRECISION`; contradictory CUDA overrides
-produce an error before execution.
+The launcher reads `VTSFM_PRECISION`. An explicit `--forecast-precision`
+takes precedence. When a serving mode selects a precision, the launcher
+sets `NVIDIA_TF32_OVERRIDE` in the child process. If you start the worker
+directly, a conflicting override causes a startup error.
 Torch's matmul setting is process-global, so use separate workers for different
 modes. CLI discovery, help and dry-runs stay CPU-safe.
+
+## TimesFM independent forecasts
+
+Independent eager TimesFM forecasts use [native projection sizes](timesfm-full-graph.md#serving-with-strict-native-parity)
+and select FP32 by default. The CLI sets `NVIDIA_TF32_OVERRIDE=0` for the
+worker. For a direct launch without a precision setting, unset
+`NVIDIA_TF32_OVERRIDE` or set it to `0`. The worker rejects
+`NVIDIA_TF32_OVERRIDE=1` at startup.
 
 ## Toto inference unit scaling
 
