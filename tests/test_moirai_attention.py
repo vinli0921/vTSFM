@@ -36,6 +36,9 @@ def test_block_and_custom_limit_default_to_upstream(monkeypatch, tmp_path):
     limits.write_text('{"max_request_rows": 2}')
     _, env = build_vllm_command(adapter='moirai2', forecast_limits=str(limits))
     assert env[MOIRAI_ATTENTION_ENV] == 'upstream'
+    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'univariate')
+    _, env = build_vllm_command(adapter='moirai2', forecast_limits=str(limits))
+    assert env[MOIRAI_ATTENTION_ENV] == 'univariate'
 
 
 def test_attention_mode_defaults_to_univariate():
@@ -88,8 +91,12 @@ def test_cli_explicit_modes_take_precedence_for_univariate_attention(monkeypatch
     assert environment['NVIDIA_TF32_OVERRIDE'] == '0'
 
 
-def test_cli_pins_fp32_for_univariate_attention_without_explicit_precision(monkeypatch):
-    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'univariate')
+@pytest.mark.parametrize('attention', [None, 'univariate'])
+def test_cli_pins_fp32_for_univariate_attention_without_explicit_precision(monkeypatch, attention):
+    if attention is None:
+        monkeypatch.delenv(MOIRAI_ATTENTION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MOIRAI_ATTENTION_ENV, attention)
     monkeypatch.delenv('VTSFM_PRECISION', raising=False)
     monkeypatch.setenv('NVIDIA_TF32_OVERRIDE', '1')
     _, environment = build_vllm_command(adapter='moirai2', forecast_execution='eager')
@@ -269,7 +276,7 @@ def test_negative_control_without_causal_mask_fails(lib, module, monkeypatch):
     assert float((broken - expected).abs().max()) > 1e-2
 
 
-def test_variate_bias_is_skipped_only_when_patched(lib, module, monkeypatch):
+def test_variate_bias_module_is_bypassed_only_when_patched(lib, module, monkeypatch):
     from uni2ts.module.position import BinaryAttentionBias
 
     calls = []
@@ -278,7 +285,7 @@ def test_variate_bias_is_skipped_only_when_patched(lib, module, monkeypatch):
                         lambda self, *a, **k: calls.append(1) or original(self, *a, **k))
     context = _context(lib, 2, 64)
     _forecast(lib, module, context, 64)
-    assert calls, 'upstream path should compute the variate bias'
+    assert calls, 'upstream attention should call BinaryAttentionBias.forward'
     calls.clear()
     uninstall = lib.attention.install_univariate_attention(module)
     try:

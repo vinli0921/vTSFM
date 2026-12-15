@@ -74,6 +74,11 @@ univariate path shares matching masks and reuses rotary lookups within
 one encoder call. The previous fused 4-D path changed FP32 rounding on
 condenser flow. See the [A100 comparison](moirai-attention.md).
 
+Without a precision setting, the default univariate worker selects FP32.
+The CLI sets `NVIDIA_TF32_OVERRIDE=0` for the child process. If you start
+the worker directly, unset `NVIDIA_TF32_OVERRIDE` or set it to `0`.
+The worker rejects `NVIDIA_TF32_OVERRIDE=1` at startup.
+
 Block scheduling requires upstream attention. The CLI also retains the
 upstream default for custom `--forecast-limits` profiles. Set
 `VTSFM_MOIRAI_ATTENTION=upstream` to run the original encoder on whole

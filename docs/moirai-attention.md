@@ -45,8 +45,9 @@ The two sets of windows can overlap.
 | Five signals, 87 non-overlapping forecast windows | 13 | 75,168 | 0 | 0 |
 
 On the same A100, all 125 Moirai attention, runtime, precision and stepping
-tests passed. Four additional admission tests passed with univariate
-attention, including maximum-size requests, routing and cancellation.
+tests passed. Four additional admission tests passed. Two checked rejection
+before model execution. Two used HTTP with univariate attention to check
+maximum-size requests, routing and cancellation.
 
 ## HTTP serving
 
@@ -136,4 +137,14 @@ done
   --cases results/moirai-w1-cases.json --output results/moirai-130 \
   --engines fastapi vtsfm-whole vtsfm-moirai-univariate --payload-form json \
   --workloads w1 w2 w3 --rates 80 160 --rounds 3 --requests 100
+```
+
+The admission tests supply `--forecast-limits`, which selects upstream
+attention by default. To repeat the four tests with the same attention
+setting as the HPML run, set the override for this command only.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0 VTSFM_TEST_PRECISION=fp32 \
+  VTSFM_RUN_ADMISSION_ADAPTER=moirai2 VTSFM_MOIRAI_ATTENTION=univariate \
+  PYTHONPATH=src:tests:. .venv-moirai2/bin/python -m pytest -q tests/test_model_admission.py
 ```

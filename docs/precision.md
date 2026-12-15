@@ -1,8 +1,8 @@
 # Forecast precision
 
-Precision is opt-in for a worker's lifetime. Without `--forecast-precision`,
-serving keeps its existing math settings and model dtypes. The FP32 numerical
-request/result contract and pinned checkpoints are unchanged.
+Precision applies for the worker's lifetime. Some serving modes select FP32
+by default. The FP32 request and result formats and pinned checkpoints
+stay the same.
 
 ```bash
 ./scripts/serve.sh --adapter toto2 --forecast-precision bf16
@@ -16,11 +16,10 @@ Modes:
 - `tf32`: FP32 weights and tensors, with high matmul precision and TF32 enabled.
 - `bf16`: native BF16 compute weights for Toto and Moirai, without autocast.
 
-The launcher reads `VTSFM_PRECISION`; an explicit CLI selection overrides it.
-For a selection it sets the matching `NVIDIA_TF32_OVERRIDE` before child startup.
-With neither flag nor variable, existing math settings are preserved. Direct
-runtime construction also reads `VTSFM_PRECISION`; contradictory CUDA overrides
-produce an error before execution.
+The launcher reads `VTSFM_PRECISION`. An explicit `--forecast-precision`
+takes precedence. When a serving mode selects a precision, the launcher
+sets `NVIDIA_TF32_OVERRIDE` in the child process. If you start the worker
+directly, a conflicting override causes a startup error.
 Torch's matmul setting is process-global, so use separate workers for different
 modes. CLI discovery, help and dry-runs stay CPU-safe.
 
