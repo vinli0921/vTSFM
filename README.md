@@ -118,7 +118,8 @@ All rows are A100, FP32 unless noted, from W&B round 2 of December 14, 2026
 [wandb-report]: <https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final/reports/vTSFM-on-A100,-round-2-(14-Dec-2026,-PR-120-@-5710108)--VmlldzoxODQ0MTExNw==>
 
 **Measurement method:** one backend resident on an idle GPU at a time; warmed
-FP32 inference with TF32 off; base64 request payloads; three rounds of 100 requests per point; seeded
+FP32 inference with TF32 off; base64 request payloads for the cross-engine comparison (JSON for the
+per-optimization groups such as fusion); three rounds of 100 requests per point; seeded
 Poisson arrivals for offered-load runs; startup, warm-ups and numerical checks
 are excluded from timed samples. Throughput is completed requests over wall time; reported throughput is the median over the three rounds.
 
@@ -221,7 +222,8 @@ chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chille
   --chiller-file "$chiller_file" --data-dir data --out results/engine-cases/timesfm25.json
 .venv-timesfm25/bin/python -m benchmarks.engines.run --adapter timesfm25 \
   --cases results/engine-cases/timesfm25.json --output results/engine-runs/timesfm25 \
-  --engines fastapi vtsfm-whole --rounds 3 --requests 100
+  --engines fastapi vtsfm-whole --workloads w1 w3 --rates 10 20 40 80 \
+  --payload-form base64 --rounds 3 --requests 100
 ```
 
 **Checkpoints:** not needed; pinned Hugging Face checkpoints download on first use.
@@ -232,7 +234,7 @@ chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chille
 
 - **Dashboard:** https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final
 - **Platform:** Weights & Biases
-- **Run tags:** runs are grouped by optimization (10 groups); baseline and optimized arms are tagged per group.
+- **Run tags:** runs are grouped by optimization (11 groups); baseline and optimized arms are tagged per group.
   The 640 runs of the final round are tagged `round-2-dec14` (December 14, commit `5710108`);
   the earlier December 2 round is kept and tagged `round-1-dec02`.
 - **Report:** [vTSFM on A100, round 2 (December 14, 2026)][wandb-report]
@@ -253,18 +255,18 @@ Batched anomaly calibration flagged the same 8 anomalies with bit-identical resi
 
 - **Fusion (3.72x TimesFM, 3.59x Toto, 2.95x Moirai, 4 slots vs 1 at 80 req/s):** it
   works because host overhead is per call; at batch 1 the GPU was 16 to 27% busy,
-  and batching shifts work onto the idle GPU. Gains shrink to 5 to 17% on
+  and batching shifts work onto the idle GPU. Gains shrink to 5 to 8% on
   mixed-size traffic, where fewer requests share a shape.
 - **CUDA graph replay (4.71x dense, 5.46x paged):** it removes the roughly 11,000
   per-forecast launches that Nsight identified. Paged KV went from slower than
   dense in eager mode to faster under graphs, which shows host dispatch had been
   hiding its kernel efficiency.
 - **Toto fast unit scaling (1.63x to 1.70x; 1.72x to 1.78x stride-aware):** it removes Python autograd wrapper
-  overhead that cProfile identified as the main cost; outputs are bit-identical.
+  overhead that cProfile identified as the main cost; outputs match the upstream path within 1e-4.
 - **Trade-offs:** batched calibration uses 434 MiB more peak memory. CUDA graphs
   only apply to the captured shape and hold private graph memory. Fused Moirai
   attention cuts memory but must stay opt-in. Reduced precision is not free:
-  TimesFM TF32 and Toto BF16 failed parity.
+  TimesFM TF32 failed parity.
 - **What did not work:** `torch.compile` was 0.85x to 0.99x at B1/C512, because
   compiling only the inner modules leaves outer dispatch eager and adds guard
   transitions. Continuous block batching was 0.83x (TimesFM), 0.33x (Moirai) and
