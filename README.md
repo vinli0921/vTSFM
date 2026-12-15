@@ -87,42 +87,43 @@ host-side overhead.
 
 | Hypothesis | Optimization | Predicted effect | Measured effect (A100) |
 | --- | --- | --- | --- |
-| Host cost is per model call, not per series, so fusing ready requests into one call shares that cost; batch-64 profiling showed spare GPU capacity | vLLM scheduling with cross-request fusion (4 slots) | Close to 4x throughput at saturation with 4 slots, smaller when arrivals are sparse or shapes mismatch | 3.6x (TimesFM), 3.5x (Toto), 2.8x (Moirai) vs 1 slot at 80 req/s |
-| Replaying a captured graph replaces about 11,000 launches with one, so latency should fall toward GPU-busy time | Full-forecast CUDA graph replay (TimesFM B2/C512/H1024) | Several times lower latency at a fixed shape, for a small amount of extra graph memory | 4.6x (dense), 5.4x (paged) |
-| cProfile showed most of Toto's 72 ms batch-1 wall time in unit-scaling autograd wrappers, with only 9.7 ms of kernels | Toto fast unit scaling | Batch-1 latency down by at least about 30 ms, about 1.7x | 1.64x to 1.74x |
-| For univariate rows the variate bias is constant per head, so the dense attention path and its quadratic bias tensor can be dropped for fused SDPA | Moirai fused univariate SDPA | Large peak-memory cut at long context, modest latency gain | 1.26x median (up to 1.74x), up to 7.3 GB less peak memory, avoids OOM at B256/C7168 |
-| Conformal calibration runs many growing-origin forecasts one at a time with the GPU mostly idle, so batching them amortizes the per-call cost | Batched Toto anomaly calibration | Several times lower wall time, with some extra memory | 286.1 s to 61.0 s (4.69x), identical anomalies |
-| Yielding at decode-block boundaries lets short and late requests join without waiting for long ones | TimesFM continuous block batching | Wins on bursty or mixed-horizon traffic; about break-even or worse when saturated with same-shape requests | 1.75x on bursty load, 0.83x on saturated load vs whole-forecast |
-| Inductor fuses elementwise kernels, which should reduce the launch count | `torch.compile` | Modest gain, about 10% | 0.78x to 0.97x at B1/C512 (slower) |
+| Host cost is per model call, not per series, so fusing ready requests into one call shares that cost; batch-64 profiling showed spare GPU capacity | vLLM scheduling with cross-request fusion (4 slots) | Close to 4x throughput at saturation with 4 slots, smaller when arrivals are sparse or shapes mismatch | 3.72x (TimesFM), 3.59x (Toto), 2.95x (Moirai) vs 1 slot at 80 req/s |
+| Replaying a captured graph replaces about 11,000 launches with one, so latency should fall toward GPU-busy time | Full-forecast CUDA graph replay (TimesFM B2/C512/H1024) | Several times lower latency at a fixed shape, for a small amount of extra graph memory | 4.71x (dense, 345 to 73 ms), 5.46x (paged, 377 to 69 ms) |
+| cProfile showed most of Toto's 72 ms batch-1 wall time in unit-scaling autograd wrappers, with only 9.7 ms of kernels | Toto fast unit scaling | Batch-1 latency down by at least about 30 ms, about 1.7x | 1.63x to 1.70x (1.72x to 1.78x with the stride-aware default) |
+| For univariate rows the variate bias is constant per head, so the dense attention path and its quadratic bias tensor can be dropped for fused SDPA | Moirai fused univariate SDPA | Large peak-memory cut at long context, modest latency gain | 1.25x median (0.96x to 1.74x), up to 7.2 GiB less peak memory, avoids OOM at B256/C7168 |
+| Conformal calibration runs many growing-origin forecasts one at a time with the GPU mostly idle, so batching them amortizes the per-call cost | Batched Toto anomaly calibration | Several times lower wall time, with some extra memory | 282.3 s to 57.8 s (4.89x), identical anomalies |
+| Yielding at decode-block boundaries lets short and late requests join without waiting for long ones | TimesFM continuous block batching | Wins on bursty or mixed-horizon traffic; about break-even or worse when saturated with same-shape requests | 1.80x on bursty load, 0.83x on saturated load vs whole-forecast |
+| Inductor fuses elementwise kernels, which should reduce the launch count | `torch.compile` | Modest gain, about 10% | 0.85x to 0.99x at B1/C512 (slower) |
 
 ---
 
 ## 4. Results Summary
 
-All rows are A100, FP32 unless noted, from the W&B round of December 2, 2026.
+All rows are A100, FP32 unless noted, from W&B round 2 of December 14, 2026
+(commit `5710108`, runs tagged `round-2-dec14`).
 
 | Metric | Baseline | Optimized | Change | Source (run or file) |
 | --- | --- | --- | --- | --- |
-| Throughput, TimesFM, one client at B1 (W1) | FastAPI: 5.86 req/s | vTSFM whole: 10.59 req/s | 1.8x | [W&B report][wandb-report] |
-| Throughput, TimesFM, 80 offered req/s (W3) | FastAPI: 5.90 req/s | vTSFM whole: 42.10 req/s | 7.1x | [W&B report][wandb-report] |
-| Throughput, Toto, B1 / 80 req/s | FastAPI | vTSFM whole | 1.6x / 6.2x | [W&B report][wandb-report] |
-| Throughput, Moirai, B1 / 80 req/s | FastAPI | vTSFM whole | 0.97x / 3.1x | [W&B report][wandb-report] |
+| Throughput, TimesFM, one client at B1 (W1) | FastAPI: 5.79 req/s | vTSFM whole: 10.19 req/s | 1.8x | [W&B report][wandb-report] |
+| Throughput, TimesFM, 80 offered req/s (W3) | FastAPI: 5.88 req/s | vTSFM whole: 40.71 req/s | 6.9x | [W&B report][wandb-report] |
+| Throughput, Toto, B1 / 80 req/s | FastAPI: 8.04 / 8.20 req/s | vTSFM whole: 13.45 / 53.08 req/s | 1.7x / 6.5x | [W&B report][wandb-report] |
+| Throughput, Moirai, B1 / 80 req/s | FastAPI: 24.42 / 24.37 req/s | vTSFM whole: 22.55 / 76.30 req/s | 0.92x / 3.1x | [W&B report][wandb-report] |
 | Highest rate meeting p99 ≤ 500 ms SLO | FastAPI: none (TimesFM, Toto), 20 req/s (Moirai) | vTSFM: 40 (TimesFM), 40 (Toto), 80 req/s (Moirai) | | [W&B report][wandb-report] |
-| Latency, TimesFM fixed-shape forecast | eager | CUDA graph replay | 4.6x (dense) / 5.4x (paged) | [W&B report][wandb-report] |
-| Toto anomaly calibration time | 286.1 s | 61.0 s | 4.69x | [W&B report][wandb-report] |
+| Latency, TimesFM fixed-shape forecast | eager | CUDA graph replay | 4.71x (dense) / 5.46x (paged) | [W&B report][wandb-report] |
+| Toto anomaly calibration time | 282.3 s | 57.8 s | 4.89x | [W&B report][wandb-report] |
 | Peak GPU memory, Toto anomaly calibration | serial | batched | +434 MiB | [W&B report][wandb-report] |
-| Peak GPU memory, Moirai long context | upstream attention | univariate SDPA | up to 7.3 GB less | [W&B report][wandb-report] |
-| Forecast quality | native upstream forecast | vTSFM forecast | matches at `atol=rtol=1e-4` (see Section 8) | [cross-engine report](docs/baselines/2026-11-29-cross-engine/report.md) |
+| Peak GPU memory, Moirai long context | upstream attention | univariate SDPA | up to 7.2 GiB less (18.0 to 10.8 GiB at B256/C4096) | [W&B report][wandb-report] |
+| Forecast quality | native upstream forecast | vTSFM forecast | matches at `atol=rtol=1e-4`: 22,200 of 22,200 timed round 2 requests (see Section 8) | [W&B report][wandb-report] |
 
-[wandb-report]: https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final/reports/vTSFM-on-A100-optimization-results-main-e3cef7c--VmlldzoxODM5Nzg5OQ
+[wandb-report]: <https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final/reports/vTSFM-on-A100,-round-2-(14-Dec-2026,-PR-120-@-5710108)--VmlldzoxODQ0MTExNw==>
 
 **Measurement method:** one backend resident on an idle GPU at a time; warmed
-FP32 inference with TF32 off; three rounds of 100 requests per point; seeded
+FP32 inference with TF32 off; base64 request payloads; three rounds of 100 requests per point; seeded
 Poisson arrivals for offered-load runs; startup, warm-ups and numerical checks
 are excluded from timed samples. Throughput is completed requests over wall time; reported throughput is the median over the three rounds.
 
 **Headline result:** on one A100-40GB, vTSFM's cross-request fusion serves TimesFM
-at 42.1 req/s at 80 req/s offered load, 7.1x a FastAPI server running the upstream
+at 40.7 req/s at 80 req/s offered load, 6.9x a FastAPI server running the upstream
 model (5.9 req/s), and every response matches the native model within 1e-4.
 
 ---
@@ -232,7 +233,9 @@ chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chille
 - **Dashboard:** https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final
 - **Platform:** Weights & Biases
 - **Run tags:** runs are grouped by optimization (10 groups); baseline and optimized arms are tagged per group.
-- **Report:** [vTSFM on A100: optimization results][wandb-report]
+  The 640 runs of the final round are tagged `round-2-dec14` (December 14, commit `5710108`);
+  the earlier December 2 round is kept and tagged `round-1-dec02`.
+- **Report:** [vTSFM on A100, round 2 (December 14, 2026)][wandb-report]
 
 ---
 
@@ -240,32 +243,36 @@ chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chille
 
 **Correctness check:** every completed nine-quantile forecast is compared with an
 independent native FP32 forecast from the pinned upstream model at
-`atol=rtol=1e-4`. The November 29 cross-engine matrix passed 55,800 of 55,800
-timed requests ([report](docs/baselines/2026-11-29-cross-engine/report.md)).
+`atol=rtol=1e-4`. In round 2 all 22,200 timed requests of the FastAPI, native and
+vTSFM comparison passed. The November 29 cross-engine matrix, which also covers Ray
+Serve and Triton, passed 55,800 of 55,800 timed requests
+([report](docs/baselines/2026-11-29-cross-engine/report.md)).
 Batched anomaly calibration flagged the same 8 anomalies with bit-identical residuals.
 
 **Observations:**
 
-- **Fusion (3.6x TimesFM, 3.5x Toto, 2.8x Moirai, 4 slots vs 1 at 80 req/s):** it
+- **Fusion (3.72x TimesFM, 3.59x Toto, 2.95x Moirai, 4 slots vs 1 at 80 req/s):** it
   works because host overhead is per call; at batch 1 the GPU was 16 to 27% busy,
   and batching shifts work onto the idle GPU. Gains shrink to 5 to 17% on
   mixed-size traffic, where fewer requests share a shape.
-- **CUDA graph replay (4.6x dense, 5.4x paged):** it removes the roughly 11,000
+- **CUDA graph replay (4.71x dense, 5.46x paged):** it removes the roughly 11,000
   per-forecast launches that Nsight identified. Paged KV went from slower than
   dense in eager mode to faster under graphs, which shows host dispatch had been
   hiding its kernel efficiency.
-- **Toto fast unit scaling (1.64x to 1.74x):** it removes Python autograd wrapper
+- **Toto fast unit scaling (1.63x to 1.70x; 1.72x to 1.78x stride-aware):** it removes Python autograd wrapper
   overhead that cProfile identified as the main cost; outputs are bit-identical.
 - **Trade-offs:** batched calibration uses 434 MiB more peak memory. CUDA graphs
   only apply to the captured shape and hold private graph memory. Fused Moirai
   attention cuts memory but must stay opt-in. Reduced precision is not free:
   TimesFM TF32 and Toto BF16 failed parity.
-- **What did not work:** `torch.compile` was 0.78x to 0.97x at B1/C512, because
+- **What did not work:** `torch.compile` was 0.85x to 0.99x at B1/C512, because
   compiling only the inner modules leaves outer dispatch eager and adds guard
-  transitions. Continuous block batching was 0.83x on saturated load, since
-  unshared per-block steps add overhead when whole forecasts already batch fully.
-  Packed flip decoding gave 1.97x but had 69 of 4,320 parity misses, so it is not
-  safe by default. Moirai was 0.97x vs FastAPI at B1, because it is already the
+  transitions. Continuous block batching was 0.83x (TimesFM), 0.33x (Moirai) and
+  0.26x (Toto) on saturated load, since unshared per-block steps add overhead when
+  whole forecasts already batch fully. Packed flip decoding gave 1.97x in the
+  December 2 round but had 69 of 4,320 parity misses, so it is not safe by default;
+  the split-linear variant measured in round 2 gave 1.79x (107.8 to 60.2 ms) with no
+  misses. Moirai was 0.92x vs FastAPI at B1, because it is already the
   cheapest model with the least overhead to remove at batch 1.
 
 ---
