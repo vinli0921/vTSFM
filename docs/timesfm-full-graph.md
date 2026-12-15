@@ -45,21 +45,152 @@ not aliases of the graph's reusable output.
 
 ## Serving with strict native parity
 
-Use independent eager FP32 serving for workloads that require native parity.
-Select split flips to run the normal and sign-flipped histories in the native
-batch geometry.
+Independent eager FP32 forecasts use `split-linear` by default. On SM80,
+one decode runs attention over both signs. Each linear layer processes
+each sign at the native batch size, including during autoregressive steps.
+For one to three series, hidden-state RMS normalization also runs per sign
+when a block has four patches. This keeps FP32 rounding consistent at
+128-point prefill and during continuation.
+
+This path requires fully observed inputs and one of the shapes below.
+Each row lists the combinations of series, history and horizon it covers.
+
+| Series per request | History points | Forecast steps |
+| --- | --- | --- |
+| 1–16 | 128, 512, 1024, 2048, 7168, 8192 | 96 |
+| 1 or 2 | 128 or 512 | 128, 129, 256, 384, 513, 1024 |
+| 1 | 128 | 17 |
+| 2 or 7 | 128 | 32 |
+| 1 | 2048 | 1024 |
+| 16 | 2048 | 800 |
+| 16 | 8192 | 1024 |
+
+For other shapes, other GPUs or masked inputs, `split-linear` runs two
+decodes. The runtime selects the path before it starts decoding.
 
 ```bash
-VTSFM_TIMESFM_FLIP_LAYOUT=split ./scripts/serve.sh --adapter timesfm25 \
-  --forecast-execution eager --forecast-precision fp32
+./scripts/serve.sh --adapter timesfm25
 ```
 
-On the A100 at `e3cef7c8`, this mode matched the independent native GPU
+Set `VTSFM_TIMESFM_FLIP_LAYOUT=split` to always run two decodes.
+If the two-decode fallback is too slow for your inputs, set
+`VTSFM_TIMESFM_FLIP_LAYOUT=packed` to restore the previous single decode.
+Packed projections can change FP32 rounding enough to exceed the native
+parity tolerance.
+
+Cross-request fusion, block scheduling, compilation, TF32, fixed graphs and
+fused patch statistics keep their own execution rules.
+
+### Shape coverage on the HPML A100
+
+The FP32 sweep compared all nine quantiles with the pinned native CUDA
+forecast at `atol=rtol=1e-4`. It covered 194 inputs across all 126 shapes,
+including 20 single-series shapes. Inputs included Chiller 6, MetroPT,
+synthetic histories and tiled sensor windows for long contexts. These are
+parity checks. Repeated and tiled windows do not measure forecast accuracy.
+
+| Layout | Values compared | Outside tolerance |
+| --- | ---: | ---: |
+| Two decodes | 1,565,856 | 0 |
+| One decode with packed projections | 1,565,856 | 44,646 |
+| One decode with `split-linear` | 1,565,856 | 0 |
+
+Both split layouts matched native exactly. With only linear projections
+split, the same sweep missed 31 values at B1/C2048/H1024 and five at
+B3/C128/H96. A layer trace showed that hidden-state RMS normalization
+could change rounding on four-patch blocks. Splitting that operation for
+the affected sizes removed the differences without splitting attention.
+
+The checkpoint test in `tests/test_forecast_runtime.py` checks all enabled
+shapes on a separate synthetic input. It verifies one decode, two
+native-sized tokenizer projections per block and agreement with the
+independent native forecast.
+
+### Single-series latency on the HPML A100
+
+| Chiller 6, H96 | Full split p50 | Split-linear p50 | Packed p50 | Speedup over full split |
+| --- | ---: | ---: | ---: | ---: |
+| Supply temperature, C2048 | 162.45 ms | 88.83 ms | 86.06 ms | 1.83× |
+| Condenser water flow, C512 | 103.00 ms | 58.21 ms | 52.37 ms | 1.77× |
+
+Each layout ran three rounds in rotating order. Each round covered five
+warmups and 100 timed forecasts. Timings include input staging, the
+forecast, the host copy and CUDA synchronization. They exclude HTTP and
+parity checks. The supply temperature window advanced 32 points per call.
+The flow window advanced 13 points. Long sequences reused the source data.
+Both split layouts matched all 90,720 values per signal. Packed decoding
+missed 863 flow values in 39 of 105 windows.
+
+At B16/C8192/H1024, peak additional Torch allocation was 2.79 GiB for
+both single-decode layouts and 1.55 GiB for two decodes. These measurements
+exclude the resident models and inputs.
+
+### Default-path checks on December 14, 2026
+
+On the HPML A100-SXM4-40GB, the change based on `598c346f` matched the
+independent native CUDA reference exactly over vLLM HTTP. With no flip
+override, the launcher selected `split-linear` in eager FP32 with TF32 off.
+The gate stayed at `atol=rtol=1e-4`.
+
+| Profile | HTTP cases | Values compared | Maximum absolute error |
+| --- | ---: | ---: | ---: |
+| Integration | 6 | 3,690 | 0 |
+| Five windows per signal | 5 | 21,600 | 0 |
+| Non-overlapping windows | 13 | 75,168 | 0 |
+
+### Single-client HTTP throughput on the HPML A100
+
+Each column gives median requests per second over three trials. Each
+trial used a fresh server, five warmups per shape and 100 timed requests
+per shape. The layout order rotated. Startup, first requests and native
+parity checks before and after timing were outside the timed interval.
+The speedup compares split-linear with full split using unrounded rates.
+
+| Shape | Full split | Split-linear | Packed | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| B1/C128/H96 | 9.83 | 14.65 | 18.42 | 1.49× |
+| B1/C512/H96 | 8.52 | 14.38 | 15.93 | 1.69× |
+| B1/C2048/H96 | 5.59 | 9.74 | 10.49 | 1.74× |
+| B4/C512/H96 | 8.30 | 13.94 | 15.27 | 1.68× |
+| B16/C2048/H96 | 4.88 | 6.53 | 6.77 | 1.34× |
+| B2/C512/H1024 | 1.33 | 2.02 | 2.59 | 1.52× |
+
+The H96 cases used the first eligible MetroPT window for each shape.
+The H1024 case used the W4 replay input because complete future labels
+were unavailable. All three layouts passed parity on the timed inputs.
+These rates apply to independent eager FP32 requests. Cross-request
+fusion and block scheduling have separate benchmarks.
+
+### Earlier B5 and B8 measurements
+
+Before the shape expansion, the packed control missed 69 of 4,320
+condenser-flow values at B5.
+At B8, it missed 103, 92 and 18 values in three requests, or 213 of
+20,736. Both split layouts matched every value.
+
+| Chiller 6 condenser flow | Packed p50 | Default p50 | Full split p50 |
+| --- | ---: | ---: | ---: |
+| B5/C512/H96 | 54.07 ms | 59.16 ms | 105.22 ms |
+| B8/C512/H96, first request | 53.75 ms | 58.99 ms | 105.91 ms |
+
+These medians cover synchronized `runtime.forecast` calls with inputs
+already on the GPU. Each layout ran three rounds of 100 calls. The order
+rotated each round. Timing excluded five warmups per layout per round,
+parity checks and HTTP. The host used driver 595.91.07, Torch 2.14.0+cu130
+and vLLM 0.33.0.
+
+Use the [model integration guide](model-integration.md) with
+`--adapter timesfm25`. Prepare the two AssetOpsBench manifests with
+`--signal-windows 5` and `--signal-windows non-overlapping`.
+
+### Why packed projections can miss tolerance
+
+On the A100 at `e3cef7c8`, full split matched the independent native GPU
 reference bit for bit across six HTTP integration cases and five AssetOpsBench
 signals (25,290 values). The five-signal check includes all 4,320 values for
 Chiller 6 condenser water flow. It used `atol=rtol=1e-4`.
 
-At B5/C512/H96 on condenser water flow, the default packed eager decoder missed
+At B5/C512/H96 on condenser water flow, the packed eager decoder missed
 69 of 4,320 values at that tolerance. The result was the same with either
 quantile assembly implementation.
 
@@ -70,18 +201,6 @@ from 80 to 160 rows on the pinned A100 stack. The split call selected
 `ampere_sgemm_32x128_tn`. The first projection already differed by up to
 `4.77e-7`. Same-input comparisons found differences in 86 of 89 linear calls
 throughout the decoder.
-
-The experimental `split-linear` layout keeps one packed decoder call and a
-packed attention batch. Each linear runs separately for the positive and
-negative inputs so the GEMM keeps the native shape. The fast path requires
-independent eager FP32 serving, a CUDA SM80 device and a fully observed
-B5/C512/H96 input. Other devices, shapes and masked inputs take the full
-split path.
-
-```bash
-VTSFM_TIMESFM_FLIP_LAYOUT=split-linear ./scripts/serve.sh --adapter timesfm25 \
-  --forecast-execution eager --forecast-precision fp32
-```
 
 The A100 condenser-flow comparison used the same loaded model and 30
 synchronized direct runtime calls per arm, in three rotations of ten per

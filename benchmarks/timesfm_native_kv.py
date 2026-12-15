@@ -429,6 +429,7 @@ def _orchestrate(args):
                     if args.profile:
                         command.append('--profile')
                     environment = os.environ.copy()
+                    environment.setdefault('VTSFM_TIMESFM_FLIP_LAYOUT', 'packed')
                     environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu), CUDA_DEVICE_ORDER='PCI_BUS_ID',
                                        NVIDIA_TF32_OVERRIDE='0', OMP_NUM_THREADS='4',
                                        PYTHONPATH=os.pathsep.join([str(source / 'src'), str(source)]))

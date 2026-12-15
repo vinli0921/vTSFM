@@ -5,7 +5,10 @@ import json
 from vtsfm.adapters.base import AdapterSpec, FORECAST_VLLM_ARGS
 from vtsfm.adapters.forecast import ForecastSettings
 from vtsfm.execution import ExecutionCapabilities
+from vtsfm.stepping import CONTINUOUS_ENV
 from .admission import DEFAULT_LIMITS
+from .graph_config import FORECAST_MODE_ENV
+from .patch_statistics_config import EAGER_PATCH_STATS_ENV
 
 MODEL_ID = 'google/timesfm-2.5-200m-pytorch'
 MODEL_REVISION = '1d952420fba87f3c6dee4f240de0f1a0fbc790e3'
@@ -31,13 +34,26 @@ def compile_scope(environment, execution, precision, *, continuous=False):
     return scope
 
 
-def flip_layout(environment, precision, *, execution, independent_whole_forecast):
+def flip_layout(environment, precision, *, execution):
     """Select how to batch the two signs without loading the model."""
-    layout = environment.get(FLIP_LAYOUT_ENV, 'packed')
+    from vtsfm.config import FORECAST_BATCH_ROWS_ENV
+
+    independent_fp32 = (
+        precision in (None, 'fp32')
+        and FORECAST_MODE_ENV not in environment
+        and environment.get(CONTINUOUS_ENV) != '1'
+        and environment.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
+        and environment.get(COMPILE_SCOPE_ENV) not in ('positioned', 'positioned-eager')
+    )
+    # Keep each sign's native GEMM shape. Packing can change FP32 rounding.
+    if FLIP_LAYOUT_ENV not in environment:
+        if independent_fp32 and execution == 'eager' and environment.get(EAGER_PATCH_STATS_ENV) != '1':
+            return 'split-linear'
+        return 'packed'
+    layout = environment[FLIP_LAYOUT_ENV]
     layouts = ('packed', 'split', 'split-linear')
     if layout not in layouts:
         raise ValueError(f'{FLIP_LAYOUT_ENV} must be one of {layouts}, got {layout!r}')
-    independent_fp32 = precision in (None, 'fp32') and independent_whole_forecast
     if layout == 'split' and not independent_fp32:
         raise ValueError('TimesFM split flips require independent whole-forecast serving in FP32')
     if layout == 'split-linear' and (not independent_fp32 or execution != 'eager'):

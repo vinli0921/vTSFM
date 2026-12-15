@@ -21,7 +21,7 @@ from benchmarks.model_evaluation import QUANTILES, signal_cases
 from benchmarks.run import GpuMonitor, OwnedProcesses
 from benchmarks.timesfm_graph_http import _GuardedMonitor, _reference
 from benchmarks.timesfm_native_kv import _source_metadata, _write
-from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, COMPILE_SCOPES
+from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, COMPILE_SCOPES, FLIP_LAYOUT_ENV
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,7 +118,7 @@ def worker(args):
     runtime.model.to('cuda', dtype=torch.float32).eval()
     if runtime.compile_scope != args.scope:
         raise RuntimeError(f'Worker selected {runtime.compile_scope}, expected {args.scope}')
-    result = {'scope': runtime.compile_scope, 'points': [], 'status': 'running'}
+    result = {'scope': runtime.compile_scope, 'flip_layout': runtime.flip_layout, 'points': [], 'status': 'running'}
     entries = reference['cases']
     order = [0, 1, 2, 1, 3, 0, *range(4, len(entries))] if args.retained else list(range(len(entries)))
     for i in order:
@@ -154,6 +154,8 @@ def run(args):
                        TRITON_CACHE_DIR=str(Path(cache) / 'triton'))
             for key in (COMPILE_SCOPE_ENV, 'VTSFM_CONTINUOUS_BATCHING', 'VTSFM_TIMESFM_FORECAST_MODE'):
                 env.pop(key, None)
+            # Use the same flip geometry in the eager control and compiled runs.
+            env.setdefault(FLIP_LAYOUT_ENV, 'packed')
             _reference(args, owner, monitor, cases, env)
             result['reference_sha256'] = hashlib.sha256((args.output / 'native-reference.json').read_bytes()).hexdigest()
             result['cases_sha256'] = hashlib.sha256((args.output / 'cases.json').read_bytes()).hexdigest()

@@ -378,6 +378,7 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=False)
     from .run import GpuMonitor, OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV
     from vtsfm.cli import build_vllm_command
     from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
     import requests
@@ -405,6 +406,9 @@ def main(argv=None):
                 'source_sha256': {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in sorted((ROOT / 'src/vtsfm').rglob('*.py'))},
                 'results': [], 'commands': {}}
+    if args.adapter == 'timesfm25':
+        # Match the single-request control to the packed whole and block runs.
+        metadata['timesfm_flip_layout'] = os.environ.get(FLIP_LAYOUT_ENV, 'packed')
     (args.output / 'manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
     manifest_hash = hashlib.sha256((args.output / 'manifest.json').read_bytes()).hexdigest()
     previous = signal.getsignal(signal.SIGTERM)
@@ -431,6 +435,8 @@ def main(argv=None):
             max_num_seqs=1 if mode == 'single' else 4,
             forecast_batch_rows=None if mode == 'single' else 8,
             continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit)
+        if args.adapter == 'timesfm25':
+            environment[FLIP_LAYOUT_ENV] = metadata['timesfm_flip_layout']
         if '--no-async-scheduling' not in command:
             command.append('--no-async-scheduling')
         command += ['--gpu-memory-utilization', '.35']

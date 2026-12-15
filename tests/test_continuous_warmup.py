@@ -14,7 +14,6 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 def simulation(monkeypatch, tmp_path):
     from benchmarks import continuous as module
     import benchmarks.run as runner
-    from vtsfm import cli
     import requests
     events = []
     state = {'count': 0, 'reject_warmup': False}
@@ -38,7 +37,8 @@ def simulation(monkeypatch, tmp_path):
             return self
         def __exit__(self, *args):
             events.append('owned_cleanup')
-        def spawn(self, *args):
+        def spawn(self, command, environment, name):
+            events.append(('flip_layout', environment.get('VTSFM_TIMESFM_FLIP_LAYOUT')))
             return object()
         def stop(self, *args):
             events.append('owned_stop')
@@ -80,7 +80,6 @@ def simulation(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, 'ensure_port_free', lambda *args: None)
     monkeypatch.setattr(runner, 'wait_ready', lambda *args, **kwargs: None)
     monkeypatch.setattr(requests, 'Session', Session)
-    monkeypatch.setattr(cli, 'build_vllm_command', lambda **kwargs: (['fake-server'], {}))
     monkeypatch.setattr(module, 'replay', replay)
     monkeypatch.setattr(module, '_queue_counter', queue)
     monkeypatch.setattr(module, '_allocator_stats', allocator)
@@ -92,6 +91,15 @@ def simulation(monkeypatch, tmp_path):
     args = ['--data-dir', str(tmp_path), '--output', str(output), '--modes', 'continuous',
             '--scenarios', 'saturated', '--requests', '3', '--diagnostic-requests', '0']
     return module, args, output, events, state
+
+
+def test_timesfm_scheduling_comparison_holds_flip_layout_fixed(simulation, monkeypatch):
+    module, args, output, events, _ = simulation
+    monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
+    args[args.index('--modes') + 1] = 'single,whole,continuous'
+    assert module.main(args) == 0
+    assert [event[1] for event in events if event[0] == 'flip_layout'] == ['packed'] * 3
+    assert json.loads((output / 'manifest.json').read_text())['timesfm_flip_layout'] == 'packed'
 
 
 @pytest.mark.parametrize('warmups', [0, 100])

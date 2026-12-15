@@ -139,7 +139,7 @@ def main():
     parser.add_argument('--adapter', choices=SCOPE_ENVS, default='toto2')
     parser.add_argument('--arm', required=True, choices=['eager', 'core', 'wide', 'whole', 'positioned-eager', 'positioned'])
     parser.add_argument('--toto-unit-scaling', choices=['1', 'native-layout', 'stride-aware'], default='1')
-    parser.add_argument('--timesfm-flip-layout', choices=['packed', 'split'], default='packed')
+    parser.add_argument('--timesfm-flip-layout', choices=['packed', 'split', 'split-linear'], default='packed')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--shapes', nargs='+', type=shape, default=[(1, 2048, 96), (4, 512, 96)])
@@ -156,6 +156,8 @@ def main():
         parser.error('The alternative unit-scaling policy is only defined for Toto')
     if args.adapter != 'timesfm25' and args.timesfm_flip_layout != 'packed':
         parser.error('The alternative flip layout is only defined for TimesFM')
+    if args.timesfm_flip_layout == 'split-linear' and args.arm != 'eager':
+        parser.error('split-linear requires --arm eager')
     if args.adapter == 'timesfm25':
         os.environ['VTSFM_TIMESFM_FLIP_LAYOUT'] = args.timesfm_flip_layout
     args.output = args.output.resolve()
