@@ -71,6 +71,10 @@ class MemoryMetrics:
         snapshot = getattr(stepper, 'graph_snapshot', None)
         return snapshot() if snapshot is not None else {}
 
+    def bench_moirai_forecast(self):
+        """Read the Moirai whole-forecast replay counters."""
+        return self.model_runner.get_model().fixed_forecast_snapshot()
+
     def bench_toto_forecast(self):
         """Read the Toto CUDA Graph counters from the serving model."""
         return self.model_runner.get_model().fixed_forecast_snapshot()

@@ -16,7 +16,9 @@ from vtsfm.config import (
 )
 from vtsfm.adapters import get_adapter, list_adapters
 from vtsfm.adapters.moirai2.spec import (
-    BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, MOIRAI_ATTENTION_ENV, resolve_attention_config,
+    BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, FORECAST_GRAPH_ENV as MOIRAI_FORECAST_GRAPH_ENV,
+    BATCHED_GRAPH_ROWS, BATCHED_GRAPH_SLOTS, MOIRAI_ATTENTION_ENV, forecast_graph_mode as moirai_graph_mode,
+    resolve_attention_config, validate_forecast_graph_admission,
 )
 from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
@@ -62,6 +64,7 @@ def _environment(benchmark: bool = False) -> dict[str, str]:
     environment.pop(FORECAST_SHAPE_ENV, None)
     environment.pop(EAGER_PATCH_STATS_ENV, None)
     environment.pop(GRAPH_SHAPE_ENV, None)
+    environment.pop(MOIRAI_FORECAST_GRAPH_ENV, None)
     return environment
 
 
@@ -74,12 +77,30 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        forecast_queue_limit: int | None = None,
                        forecast_precision: str | None = None,
                        forecast_execution: str | None = None,
+                       *,
+                       moirai_forecast_graph: bool | str = False,
                        timesfm_forecast_mode: str | None = None,
                        timesfm_forecast_shape: tuple[int, int, int] | None = None,
                        timesfm_eager_patch_stats: bool = False,
                        toto_forecast_graph: tuple[int, int, int] | None = None,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
+    if selected.name == 'moirai2' and not moirai_forecast_graph:
+        moirai_forecast_graph = moirai_graph_mode()
+    if moirai_forecast_graph:
+        if selected.name != 'moirai2' or backend != 'vtsfm':
+            raise ValueError('--moirai-forecast-graph applies to Moirai through the vTSFM backend')
+        if moirai_forecast_graph is True:
+            moirai_forecast_graph = 'fixed'
+        if moirai_forecast_graph in ('mixed', 'fused'):
+            if continuous_batching or max_num_seqs not in (None, BATCHED_GRAPH_SLOTS) or forecast_batch_rows not in (
+                    None, BATCHED_GRAPH_ROWS):
+                raise ValueError(f'Moirai {moirai_forecast_graph} CUDA graphs require four slots, eight batch rows and no blocks')
+            max_num_seqs, forecast_batch_rows = BATCHED_GRAPH_SLOTS, BATCHED_GRAPH_ROWS
+        elif moirai_forecast_graph != 'fixed':
+            raise ValueError('--moirai-forecast-graph requires fixed, mixed or fused')
+        elif continuous_batching or forecast_batch_rows is not None or max_num_seqs not in (None, 1):
+            raise ValueError('--moirai-forecast-graph requires one scheduled request without blocks or fusion')
     if toto_forecast_graph is None and selected.name == 'toto2':
         toto_forecast_graph = os.environ.get(GRAPH_SHAPE_ENV)
     toto_graph_shape = parse_graph_shape(toto_forecast_graph)
@@ -168,7 +189,9 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     if selected.name == 'moirai2':
         # Keep custom capacity profiles on their measured path unless the
         # caller explicitly selects another attention implementation.
-        if forecast_limits is not None:
+        if moirai_forecast_graph:
+            environment[MOIRAI_FORECAST_GRAPH_ENV] = '1' if moirai_forecast_graph == 'fixed' else moirai_forecast_graph
+        elif forecast_limits is not None:
             environment.setdefault(MOIRAI_ATTENTION_ENV, 'upstream')
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
             mode, forecast_precision, environment, continuous=continuous_batching)
@@ -228,6 +251,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
     if toto_graph_shape is not None:
         environment[GRAPH_SHAPE_ENV] = ','.join(map(str, toto_graph_shape))
         environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
+    if moirai_forecast_graph or toto_graph_shape is not None:
         command += ['--no-async-scheduling']
     if max_num_seqs is not None:
         if type(max_num_seqs) is not int or max_num_seqs < 1:
@@ -252,6 +276,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         limits = resolve_adapter_limits(selected, environment)
         if toto_graph_shape is not None:
             validate_graph_shape(toto_graph_shape, limits)
+        if moirai_forecast_graph:
+            validate_forecast_graph_admission(limits, moirai_forecast_graph)
         slots = int(command[command.index('--max-num-seqs') + 1])
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
@@ -342,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
                        help='Enable forecast-block scheduling for TimesFM, Toto or Moirai (default: 4 slots)')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
+    serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed', 'fused'),
+                       help='Replay Moirai B5/C512/H96 (fixed), B2/4/6/8 C512/H1024 (mixed), '
+                            'or B1–4 C2048/H96 (fused). Mixed and fused use four slots.')
     rows, context, horizon = FORECAST_GRAPH_SHAPE
     serve.add_argument('--timesfm-forecast-mode', choices=FORECAST_MODES,
                        help=f'Experimental TimesFM/vtsfm whole forecast (default: B{rows}/C{context}/H{horizon})')
@@ -386,10 +415,13 @@ def main(argv: list[str] | None = None) -> int:
             kwargs['timesfm_forecast_shape'] = args.timesfm_forecast_shape
             kwargs['timesfm_eager_patch_stats'] = args.timesfm_eager_patch_stats
             kwargs['toto_forecast_graph'] = args.toto_forecast_graph
+            kwargs['moirai_forecast_graph'] = args.moirai_forecast_graph
             kwargs['forecast_precision'] = args.forecast_precision
             kwargs['forecast_execution'] = args.forecast_execution
         elif args.timesfm_forecast_shape is not None:
             raise ValueError('--timesfm-forecast-shape applies to the vLLM backend')
+        elif args.moirai_forecast_graph:
+            raise ValueError('--moirai-forecast-graph applies to the vLLM backend')
         elif args.toto_forecast_graph is not None:
             raise ValueError('--toto-forecast-graph applies to the vLLM backend')
         elif args.timesfm_forecast_mode is not None:
@@ -415,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
                 CONTINUOUS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, EAGER_PATCH_STATS_ENV,
-                GRAPH_SHAPE_ENV, UNIT_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
+                GRAPH_SHAPE_ENV, MOIRAI_FORECAST_GRAPH_ENV, UNIT_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
         if args.continuous_batching:

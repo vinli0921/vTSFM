@@ -148,3 +148,104 @@ CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0 VTSFM_TEST_PRECISION=fp32 \
   VTSFM_RUN_ADMISSION_ADAPTER=moirai2 VTSFM_MOIRAI_ATTENTION=univariate \
   PYTHONPATH=src:tests:. .venv-moirai2/bin/python -m pytest -q tests/test_model_admission.py
 ```
+
+## Whole-forecast replay
+
+Use `./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph` for repeated
+requests with five complete histories of 512 points and a horizon of 96.
+The worker captures the first 64 steps, the remaining 32 steps and the final
+quantile reduction in one CUDA Graph. It copies new histories into the graph
+and returns an independent result for each request. The scheduler sees one
+whole forecast. This differs from replaying a recursive block between
+scheduler calls.
+
+The worker validates the fixed sample, time and variate IDs before capture.
+The second round repeats those IDs for nine trajectories per row. The
+graph keeps its masks and rotary tables alive even when other requests
+replace cached forecast wrappers. For different shapes or padded histories,
+the worker uses eager execution and the same history-length groups as native
+inference. On Chiller 6, shortening one history to 511 points exposed an
+FP32 rounding error in another row when all five ran together.
+
+### Mixed bursts
+
+Use the mixed mode when long requests have complete 512-point histories
+and a horizon of 1,024. It enables four scheduling slots and a limit of
+eight rows per model call.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph mixed
+```
+
+The worker captures four graphs at startup, one each for 2, 4, 6 and 8
+rows. Each graph runs all 16 decoder rounds and their quantile reductions.
+The worker keeps the original row count of each 1,024-step request.
+Combining clients in one matrix multiplication can change rounding across
+16 rounds. Shorter forecasts can still share calls. The worker uses eager
+execution for other shapes and for padded histories.
+
+Mixed mode uses optimized univariate attention by default. Set
+`VTSFM_MOIRAI_ATTENTION=upstream` for a comparison with block replay.
+
+### Fused requests
+
+Use fused mode for 2,048-point histories and a 96-step horizon.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph fused
+```
+
+The worker uses four scheduling slots and permits eight rows per model
+call. It captures a graph for each batch size from one to four rows.
+Partial batches replay without waiting for four rows. Larger batches,
+left-padded histories and other shapes run eagerly. Fused replay requires
+optimized univariate attention.
+
+### Requirements for all three modes
+
+Use synchronous FP32 execution on one GPU with fixed weights and TF32
+disabled. Leave block scheduling and compilation off. Measure startup and
+peak GPU memory separately from warm throughput. Mixed and fused modes
+each keep four graphs in memory, even during eager fallback.
+
+### Reproduce the fixed-mode HTTP comparison
+
+Prepare the [pinned AssetOps signals](model-integration.md#assetops-signals)
+and cache the Moirai checkpoint. Use an idle GPU. Choose a new output
+directory for each run.
+
+```bash
+.venv/bin/python -m benchmarks.model_evaluation prepare --data-dir data \
+  --assetops-signals --signal-windows 5 --output data/accuracy-five-signals.json
+PYTHONPATH=src:tests:. .venv-moirai2/bin/python -m benchmarks.moirai_graph_http \
+  --cases data/accuracy-five-signals.json --gpu 0 --port 18579 \
+  --output results/moirai-forecast-graph
+```
+
+The benchmark uses the Chiller 6 condenser water flow request. Each of three
+pairs starts fresh servers in alternating order. Both use one HTTP client,
+one slot and optimized FP32 attention. Each trial excludes five warmups and
+times 100 requests from pre-encoded JSON through response decoding.
+The driver compares seven untimed responses per server with native forecasts
+at `atol=rtol=1e-4`. These checks cover changed values, reversed rows, a
+33-step forecast, one shorter history and repeats of the original input.
+It verifies one capture per replay server and a replay for every warmup and
+timed request. The manifest reports the ratio of the two median rates.
+
+### HPML A100 results
+
+On the A100-SXM4-40GB, whole-forecast replay reached **2.56×** the median
+throughput of the optimized eager path on this fixed input.
+
+| Mode | Trial rates (requests/s) | Median requests/s | p50 (ms) | p95 (ms) | Peak GPU residency (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Eager | 24.77, 23.36, 23.33 | 23.36 | 41.80 | 44.74 | 1,158.56 |
+| Whole graph | 59.86, 60.43, 56.91 | 59.86 | 16.36 | 18.15 | 1,254.56 |
+
+Each column summarizes the median of three trials. Graph setup took a
+median of 0.47 s and peak sampled GPU residency increased by 96 MiB.
+Each graph server recorded 105 replays during warmup and timing with no
+fallback or recapture. Each server matched all 27,405 values across seven
+untimed native comparisons, including the two eager fallback cases.
+The timing applies to repeated, equal-length requests with a fixed horizon.
+Mixed traffic and block scheduling require separate measurements.

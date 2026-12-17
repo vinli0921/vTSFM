@@ -473,6 +473,131 @@ def test_forecast_a_b_a_has_no_stale_state(moirai):
 
 @pytest.mark.gpu
 @requires_moirai
+def test_forecast_graph_replay_and_fallback_across_streams(moirai):
+    """Replay only fully observed B5/C512/H96 requests and preserve earlier outputs."""
+    import torch
+
+    from vtsfm.adapters.moirai2.forecast_graph import MoiraiForecastGraph
+
+    runtime = moirai.runtime
+    a = [signal(512, row / 3) for row in range(5)]
+    b = [signal(512, 3 + row / 3) for row in range(5)]
+    ragged = [a[0][1:], *a[1:]]
+    inputs = nan_padded(moirai, a)
+    other = nan_padded(moirai, b)
+    owner = MoiraiForecastGraph()
+    assert runtime.fixed_forecast is None
+    runtime.fixed_forecast = owner
+    try:
+        owner.warm(runtime)
+        owner.warm(runtime)
+        first = runtime.forecast(inputs, 96)
+        caller = torch.cuda.current_stream(moirai.device)
+        stream = torch.cuda.Stream(device=moirai.device)
+        stream.wait_stream(caller)
+        with torch.cuda.stream(stream):
+            second = runtime.forecast(other, 96)
+        caller.wait_stream(stream)
+
+        # Padding preserves the captured tensor shape. A different horizon
+        # changes the forecast shape even though the input is identical.
+        padded = runtime.forecast(nan_padded(moirai, ragged), 96)
+        shorter = runtime.forecast(inputs, 95)
+        again = runtime.forecast(inputs, 96)
+        route = owner.snapshot()
+        assert route['capture_attempts'] == 1 and route['setup'] is not None
+        assert route['graph_replays'] == 3 and route['fallbacks'] == 2
+    finally:
+        runtime.fixed_forecast = None
+        owner.close()
+        owner.close()
+
+    expected = official(moirai, a, 96)
+    assert_forecast(first, expected, moirai)
+    assert_forecast(second, official(moirai, b, 96), moirai)
+    assert_forecast(again, expected, moirai)
+    assert first.data_ptr() != again.data_ptr()
+    # Native inference groups the four complete histories in one call.
+    expected_ragged = torch.cat([official(moirai, ragged[:1], 96), official(moirai, ragged[1:], 96)])
+    assert_forecast(padded, expected_ragged, moirai)
+    assert_forecast(shorter, official(moirai, a, 95), moirai)
+
+
+@pytest.mark.gpu
+@requires_moirai
+def test_mixed_graph_preserves_client_rows_and_skips_padding(moirai):
+    """Compare each captured batch with native Moirai and check the split outputs."""
+    from vtsfm.adapters.moirai2.forecast_graph import MoiraiForecastGraph
+
+    runtime = moirai.runtime
+    histories = [signal(512, row / 3) for row in range(8)]
+    requests = [prepare(moirai, str(i), histories[i:i + 2], 1024) for i in range(0, 8, 2)]
+    owner = MoiraiForecastGraph(mode='mixed')
+    assert runtime.fixed_forecast is None
+    runtime.fixed_forecast = owner
+    try:
+        owner.warm(runtime)
+        batch = execute(moirai, *requests).split()
+        singles = {n: runtime.forecast(nan_padded(moirai, histories[:n]), 1024) for n in (4, 6, 8)}
+        ragged = [histories[0][1:], histories[1]]
+        padded = runtime.forecast(nan_padded(moirai, ragged), 1024)
+        changed = runtime.forecast(nan_padded(moirai, histories[-2:]), 1024)
+        route = owner.snapshot()
+        assert route['capture_attempts'] == 4 and route['graph_replays'] == 8
+        assert route['replays_by_shape'] == {
+            '2x512x1024': 5, '4x512x1024': 1, '6x512x1024': 1, '8x512x1024': 1}
+        assert route['fallbacks'] == 1 and route['fallback_rows'] == 2
+    finally:
+        runtime.fixed_forecast = None
+        owner.close()
+
+    for i in range(0, 8, 2):
+        assert_forecast(batch[str(i)].values, official(moirai, histories[i:i + 2], 1024), moirai)
+    for rows, forecast in singles.items():
+        assert_forecast(forecast, official(moirai, histories[:rows], 1024), moirai)
+    assert_forecast(changed, official(moirai, histories[-2:], 1024), moirai)
+    assert_forecast(padded, isolated(moirai, ragged, 1024), moirai)
+
+
+@pytest.mark.gpu
+@requires_moirai
+def test_fused_graph_replays_partial_batches_and_preserves_outputs(moirai):
+    """Compare fused C2048/H96 replies with independent single-series native calls."""
+    from vtsfm.adapters.moirai2.forecast_graph import MoiraiForecastGraph
+
+    runtime = moirai.runtime
+    histories = [signal(2048, row / 3) for row in range(5)]
+    requests = [prepare(moirai, str(i), [history], 96) for i, history in enumerate(histories)]
+    ragged = [histories[0][1:], histories[1]]
+    owner = MoiraiForecastGraph(mode='fused')
+    assert runtime.fixed_forecast is None
+    runtime.fixed_forecast = owner
+    try:
+        owner.warm(runtime)
+        batches = [execute(moirai, *requests[:n]).split() for n in range(1, 5)]
+        padded = runtime.forecast(nan_padded(moirai, ragged), 96)
+        larger = runtime.forecast(nan_padded(moirai, histories), 96)
+        changed = execute(moirai, *requests[1:]).split()
+        route = owner.snapshot()
+        assert route['capture_attempts'] == 4 and route['graph_replays'] == 5
+        assert route['replays_by_shape'] == {
+            '1x2048x96': 1, '2x2048x96': 1, '3x2048x96': 1, '4x2048x96': 2}
+        assert route['fallbacks'] == 2 and route['fallback_rows'] == 7
+    finally:
+        runtime.fixed_forecast = None
+        owner.close()
+
+    expected = isolated(moirai, histories, 96)
+    for batch in [*batches, changed]:
+        for key, response in batch.items():
+            row = int(key)
+            assert_forecast(response.values, expected[row:row + 1], moirai)
+    assert_forecast(padded, isolated(moirai, ragged, 96), moirai)
+    assert_forecast(larger, official(moirai, histories, 96), moirai)
+
+
+@pytest.mark.gpu
+@requires_moirai
 def test_forecast_stays_on_device_and_keeps_input(moirai, monkeypatch):
     """Ragged and recursive, so padding, masks and recursion all run guarded."""
     import torch

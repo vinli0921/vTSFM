@@ -11,7 +11,7 @@ from vtsfm.execution import ExecutionResult, PreparedBatch
 from vtsfm.precision import PRECISION_ENV, configure_precision
 from vtsfm.stepping import CONTINUOUS_ENV
 
-from .spec import FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, MOIRAI2, resolve_attention_config
+from .spec import FORECAST_SETTINGS, MIXED_GRAPH_HORIZON, MODEL_ID, MODEL_REVISION, MOIRAI2, resolve_attention_config
 
 
 class _InferenceMoiraiForecast(Moirai2Forecast):
@@ -49,6 +49,7 @@ class MoiraiRuntime:
         # Store (key, runner, previous) together. Keep only (key, runner)
         # in the previous entry to limit the cache to two runners.
         self._cached_runner = None
+        self.fixed_forecast = None
 
     @torch.inference_mode()
     def forecast(self, context, horizon):
@@ -59,19 +60,19 @@ class MoiraiRuntime:
         context = context.to(device=next(self.model.parameters()).device, dtype=torch.float32)
         observed = torch.isfinite(context)
         # Request parsing rejects non-finite targets, so NaN marks only left padding.
-        if self.precision in ('bf16', 'tf32'):
-            # Match native batches by length. Padding can change CUDA rounding
-            # in BF16 and TF32 even with equivalent masks. Copy only the
-            # lengths to the host and keep the histories on the device.
+        # Match the native batch sizes even in FP32. Padding a shorter row can
+        # change CUDA rounding in the other rows. Only lengths leave the GPU.
+        if context.shape[0] == 1 and self.precision == 'fp32':
+            lengths = [context.shape[1]]
+        else:
             lengths = observed.sum(-1).tolist()
-            return self._forecast_by_length(context, observed, ~observed, horizon, lengths)
-        return self._forecast(context, observed, ~observed, horizon)
+        return self._forecast_by_length(context, observed, ~observed, horizon, lengths)
 
     @torch.inference_mode()
     def execute(self, batch: PreparedBatch) -> ExecutionResult:
         """Forecast prepared rows on the model device.
 
-        Group BF16 and TF32 rows by history length. The result contains
+        Group rows by history length. The result contains
         [rows, requested quantiles, horizon] values in the original row order.
         """
         key = batch.plan.key
@@ -99,15 +100,31 @@ class MoiraiRuntime:
         if not (padding | (observed & torch.isfinite(context))).all():
             raise ValueError('Moirai execution requires finite, fully observed histories after left padding')
 
-        if self.precision in ('bf16', 'tf32'):
-            quantiles = self._forecast_by_length(context, observed, padding, key.prediction_length, lengths)
+        horizon = key.prediction_length
+        graph = getattr(self, 'fixed_forecast', None)
+        if graph is not None and graph.mode == 'mixed' and horizon == MIXED_GRAPH_HORIZON and len(batch.requests) > 1:
+            # A larger GEMM can change rounding across 16 recursive rounds.
+            # Keep each client's native row count even when slots share a batch.
+            parts = []
+            for part in batch.plan.request_slices:
+                rows = slice(part.start, part.stop)
+                parts.append(self._forecast_by_length(
+                    context[rows], observed[rows], padding[rows], horizon, lengths[rows]))
+            quantiles = torch.cat(parts)
         else:
-            quantiles = self._forecast(context, observed, padding, key.prediction_length)
+            quantiles = self._forecast_by_length(context, observed, padding, horizon, lengths)
         channels = [FORECAST_SETTINGS.quantiles.index(level) for level in key.quantile_levels]
         return ExecutionResult(batch, quantiles[:, channels])
 
     def _forecast_by_length(self, context, observed, padding, horizon, lengths):
         """Use CPU lengths to group device tensors into native batch shapes."""
+        # Check the entire request once. A subgroup of a padded request must
+        # never count as a replay, even if it happens to fit the graph.
+        graph = getattr(self, 'fixed_forecast', None)
+        if graph is not None:
+            result = graph.try_forecast(context, lengths, horizon)
+            if result is not None:
+                return result
         unique_lengths = sorted(set(lengths))
         if len(unique_lengths) == 1:
             length = unique_lengths[0]

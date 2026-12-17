@@ -150,18 +150,10 @@ Toto uses 768-point block decoding and defaults to stride-aware unit scaling.
 Set `VTSFM_TOTO_FAST_UNIT_SCALING=0` for upstream scaling or `=1` for the legacy
 inference shim. See [Toto inference unit scaling](precision.md#toto-inference-unit-scaling).
 
-Moirai calls the pinned upstream `Moirai2Forecast.forward`, including its
-recursive quantile forecast. Padding masks mark the start of each history
-when a request contains series of different lengths.
-
-Moirai has an experimental, opt-in attention path for long contexts:
-`VTSFM_MOIRAI_ATTENTION=univariate ./scripts/serve.sh --adapter moirai2`. It runs
-the pinned encoder's attention through fused 4-D SDPA without the per-layer dense
-variate bias, which is exact for univariate rows (all that this adapter serves) and
-cuts long-context memory and latency. Multivariate input raises an error in this
-mode. The default `upstream` uses pinned uni2ts attention. Univariate attention
-requires eager FP32. See #24 for measurements and [compiled execution](compiled-execution.md#moirai-attention-and-precision)
-for the startup settings.
+Moirai uses [optimized univariate attention](moirai-attention.md) for eager
+FP32 whole forecasts. It keeps the learned bias and native attention layout
+and shares masks and rotary lookups. For the original uni2ts attention, set
+`VTSFM_MOIRAI_ATTENTION=upstream`. See the [execution settings](compiled-execution.md#moirai-attention-and-precision).
 
 The shared IO also supports sequential offline `LLM.encode({'data': payload},
 pooling_task='plugin')` calls. See [request lifecycle](request-lifecycle.md)
@@ -234,6 +226,36 @@ history still matches the captured width. The graph uses stride-aware unit
 scaling with TF32 disabled. Its private CUDA memory stays resident until
 worker shutdown, including during eager fallback. The graph uses the default
 numerical admission ceiling and supports tighter request limits.
+
+Moirai can replay a whole forecast for **five series, 512 history points
+per series and 96 forecast steps**.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph --port 8001
+```
+
+The worker captures both decoder rounds in one CUDA Graph at startup.
+It uses one slot on one GPU, FP32 and optimized univariate attention.
+Other shapes and requests with unequal history lengths run eagerly.
+The graph stays resident until shutdown.
+
+For one to four concurrent single-series requests with 2,048 history points
+and 96 forecast steps, use the experimental fused mode.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph fused --port 8001
+```
+
+The worker schedules four slots and allows up to eight rows per model call.
+It captures separate CUDA Graphs for one, two, three and four rows at startup.
+Partial batches replay at their actual size. Calls with more rows, left padding
+or other context lengths or horizons run eagerly. Fused replay requires
+univariate attention. The separate `mixed` mode captures 512-point histories
+with a 1,024-step horizon and preserves each long request’s original row count.
+
+Leave whole-forecast replay off for block scheduling, compilation or reduced
+precision. Captured graphs use GPU memory even during eager fallback.
+See [Moirai replay and validation](moirai-attention.md#whole-forecast-replay).
 
 Toto uses Python 3.12.12 and a pinned upstream revision. Moirai keeps its
 NumPy 1.26 dependencies and explicitly overrides its Torch
@@ -363,7 +385,7 @@ and GPU checks.
 | Forecast-block scheduling | `src/vtsfm/stepping.py`, `continuous_scheduler.py`, `block_worker.py`, `block_pooling.py` | Schedule resumable TimesFM forecasts with request-owned state and bounded intake |
 | Plugin integration | `src/vtsfm/plugin.py`, `src/vtsfm/cli.py` | Register lazy targets and select adapter/backend settings |
 | Numerical transport and output routing | `src/vtsfm/adapters/multimodal.py`, `transport.py`, `pooling.py`, `src/vtsfm/worker.py` | Preserve request identity and crop per-request forecasts in actual worker slot order |
-| Attention experiments | `src/vtsfm/adapters/moirai2/attention.py`, `src/vtsfm/adapters/timesfm25/native_stepping.py` | Opt-in univariate fused SDPA for Moirai and a TimesFM backend using vLLM’s paged attention |
+| Attention experiments | `src/vtsfm/adapters/moirai2/attention.py`, `src/vtsfm/adapters/timesfm25/native_stepping.py` | Shared masks and rotary lookups for Moirai and a TimesFM backend using vLLM’s paged attention |
 | Measurement | `benchmarks/`, `src/vtsfm/benchmark_memory.py` | Reproduce native/community/vTSFM comparisons and review raw samples |
 
 The former model, IO, and native module paths remain compatibility shims. To add a

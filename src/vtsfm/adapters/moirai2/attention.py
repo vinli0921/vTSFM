@@ -4,6 +4,8 @@ A constant bias cancels in exact arithmetic, but removing it or switching
 SDPA kernels changes rounding. Share the mask and rotary lookups instead.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import inspect
 import types
@@ -24,16 +26,43 @@ def upstream_forward_digest():
     return hashlib.sha256(inspect.getsource(GroupedQueryAttention.forward).encode()).hexdigest()
 
 
+_FIXED_MODULE = ContextVar('moirai_fixed_module', default=None)
+
+
+@contextmanager
+def fixed_attention(module, inputs):
+    """Validate the shared, immutable attention metadata before CUDA capture.
+
+    The recursive round repeats the same IDs for every trajectory. Only
+    the targets and prediction mask change. Eager calls keep their checks.
+    """
+    from .block_graph import _fixed_rotary_tables
+
+    sample, time, variate = inputs[2:5]
+    if not all(torch.equal(ids, ids[:1].expand_as(ids)) for ids in (sample, time)):
+        raise ValueError('Moirai graph requires identical sample and time IDs across rows')
+    if not (variate == variate[..., :1]).all():
+        raise ValueError(MULTIVARIATE_ERROR)
+    with _fixed_rotary_tables(module, time) as tables:
+        token = _FIXED_MODULE.set(module)
+        try:
+            yield tables
+        finally:
+            _FIXED_MODULE.reset(token)
+
+
 class _RotaryCache:
     """Reuse one set of rotary lookups across queries, keys and encoder layers."""
 
-    def __init__(self):
+    def __init__(self, *, fixed=False):
+        self.fixed = fixed
         self.ids = self.rotary = self.cos = self.sin = None
 
     def project(self, projection, ids, query, key):
         rotary = projection.query_proj
         if ids is not self.ids or rotary is not self.rotary:
-            rotary._init_freq(max_len=ids.max() + 1)
+            if not self.fixed:
+                rotary._init_freq(max_len=ids.max() + 1)
             positions = ids[..., None, None, :]
             self.cos = rotary.cos[positions]
             self.sin = rotary.sin[positions]
@@ -96,7 +125,9 @@ def _univariate_forward(self, query, key, value, attn_mask=None, query_var_id=No
     # Direct layer calls can reuse buffers with different IDs or padding.
     if verify or rotary is None:
         variates.ref = state.ref = None
-    variates.check(query_var_id, kv_var_id)
+    fixed = rotary is not None and rotary.fixed and not verify
+    if not fixed:
+        variates.check(query_var_id, kv_var_id)
     groups, per_group = self.num_groups, self.heads_per_group
     query = self.q_norm(rearrange(self.q_proj(query), '... l (g h d) -> ... g h l d', g=groups, h=per_group))
     key = self.k_norm(repeat(self.k_proj(key), '... l (g d) -> ... g h l d', g=groups, h=per_group))
@@ -113,7 +144,7 @@ def _univariate_forward(self, query, key, value, attn_mask=None, query_var_id=No
     # the runtime can install this patch before loading the checkpoint.
     bias = self.var_attn_bias.emb.weight[1].view(groups, per_group, 1, 1)
     if attn_mask is not None:
-        if state.is_shared(attn_mask):
+        if fixed or state.is_shared(attn_mask):
             attn_mask = attn_mask.reshape(-1, *attn_mask.shape[-2:])[0]
         bias = torch.where(attn_mask[..., None, None, :, :], bias, -torch.inf)
     out = F.scaled_dot_product_attention(
@@ -157,7 +188,7 @@ def install_univariate_attention(module, *, verify=False, check_source=True):
 
     def reset_call_caches(_module, _args):
         nonlocal rotary
-        rotary = _RotaryCache()
+        rotary = _RotaryCache(fixed=_FIXED_MODULE.get() is _module)
         state.ref = None
         variates.ref = None
 
