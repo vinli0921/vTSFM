@@ -35,6 +35,12 @@ and the worker keeps TF32 enabled for both signs. Compare this mode with
 native TimesFM running in TF32. The four-slot limit still applies.
 TimesFM block scheduling with TF32 still needs separate GPU validation.
 
+Eager whole forecasts can share a model call only if each request matches a
+[supported split-linear shape](timesfm-full-graph.md#serving-with-strict-native-parity).
+If any request falls outside that table, such as three series at 128 forecast
+steps, the worker runs both signs separately for each request in the batch.
+The requests share a scheduling step but do not share a model call.
+
 TimesFM BF16 supports independent eager forecasts with the default
 `split-linear` layout. This mode packs both signs for qualified shapes and
 uses separate calls for other shapes. It excludes cross-request fusion,
