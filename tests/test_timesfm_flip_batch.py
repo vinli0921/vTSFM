@@ -28,6 +28,7 @@ def runtime(request):
     actual = object.__new__(TimesFMRuntime)
     actual.model = tiny_model(request.param)
     actual.flip_layout = 'split-linear'
+    actual.precision = 'fp32'
     try:
         yield actual
     finally:
@@ -212,7 +213,26 @@ def test_default_limits_projection_splitting_to_active_decode(runtime, monkeypat
     assert not runtime._split_linear_rows.get()
 
 
-def test_fusion_preserves_request_boundaries_and_resets_after_error(runtime, monkeypatch):
+@pytest.fixture
+def fused_batch():
+    xs = [context((128,)), context((128, 128), 2.0)]
+    cap = TIMESFM25.execution_capabilities
+    key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision, 128, 256,
+                   (0.1, 0.5, 0.9), execution_options=cap.execution_options)
+    reqs = tuple(PreparedRequest(BatchRequest(str(i), key, (1,) * len(x)), x, (128,) * len(x),
+                                 torch.isfinite(x), tuple(f'{i}-{j}' for j in range(len(x))), cap)
+                 for i, x in enumerate(xs))
+    plan, = plan_batches([r.metadata for r in reqs], max_rows=3, max_requests=2)
+    return PreparedBatch(plan, reqs)
+
+
+def test_bf16_rejects_fusion_in_direct_execution(runtime, fused_batch):
+    runtime.precision = 'bf16'
+    with pytest.raises(ValueError, match='BF16 requires one independent forecast'):
+        runtime.execute(fused_batch)
+
+
+def test_fusion_preserves_request_boundaries_and_resets_after_error(runtime, monkeypatch, fused_batch):
     monkeypatch.setattr(timesfm_runtime, '_supports_split_linear', lambda *_: True)
     layer = next(m for m in runtime.model.tokenizer.modules() if isinstance(m, torch.nn.Linear))
     linear, calls = F.linear, []
@@ -223,19 +243,11 @@ def test_fusion_preserves_request_boundaries_and_resets_after_error(runtime, mon
         return linear(inputs, weight, bias)
 
     monkeypatch.setattr(F, 'linear', trace)
-    xs = [context((128,)), context((128, 128), 2.0)]
-    cap = TIMESFM25.execution_capabilities
-    key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision, 128, 256,
-                   (0.1, 0.5, 0.9), execution_options=cap.execution_options)
-    reqs = tuple(PreparedRequest(BatchRequest(str(i), key, (1,) * len(x)), x, (128,) * len(x),
-                                 torch.isfinite(x), tuple(f'{i}-{j}' for j in range(len(x))), cap)
-                 for i, x in enumerate(xs))
-    plan, = plan_batches([r.metadata for r in reqs], max_rows=3, max_requests=2)
-    results = runtime.execute(PreparedBatch(plan, reqs)).split()
+    results = runtime.execute(fused_batch).split()
     assert calls == [1, 2, 1, 2] * 2
     with torch.inference_mode():
-        for i, x in enumerate(xs):
-            ref = two_call_forecast(runtime.model, x, 256)[:, [0, 4, 8]]
+        for i, request in enumerate(fused_batch.requests):
+            ref = two_call_forecast(runtime.model, request.context, 256)[:, [0, 4, 8]]
             torch.testing.assert_close(results[str(i)].values, ref, rtol=1e-5, atol=1e-5)
     with pytest.raises(RuntimeError, match='cancel'):
         with runtime.split_linear((1, 2)):

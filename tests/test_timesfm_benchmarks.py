@@ -130,9 +130,17 @@ def test_interrupted_ablation_retains_samples_without_a_speed_claim():
 
 
 @pytest.mark.parametrize('benchmark', [timesfm_full_graph, timesfm_native_kv])
-@pytest.mark.parametrize('layout', ['packed', 'split'])
-def test_device_comparisons_refuse_mismatched_layout_before_launch(monkeypatch, tmp_path, benchmark, layout):
-    monkeypatch.setenv('VTSFM_TIMESFM_FLIP_LAYOUT', layout)
+@pytest.mark.parametrize('key, value', [
+    ('VTSFM_TIMESFM_FLIP_LAYOUT', 'packed'),
+    ('VTSFM_TIMESFM_FLIP_LAYOUT', 'split'),
+    ('VTSFM_PRECISION', 'bf16'),
+    ('VTSFM_PRECISION', 'tf32'),
+    ('VTSFM_FORECAST_EXECUTION', 'compile'),
+    ('VTSFM_TIMESFM_COMPILE_SCOPE', 'positioned-eager'),
+    ('VTSFM_TIMESFM_EAGER_PATCH_STATS', '1'),
+])
+def test_device_comparisons_refuse_mismatched_settings_before_launch(monkeypatch, tmp_path, benchmark, key, value):
+    monkeypatch.setenv(key, value)
     monkeypatch.setenv('VTSFM_RUN_TIMESFM_NATIVE_KV', '1')
     monkeypatch.setenv('TRITON_F32_DEFAULT', 'ieee')
     output = tmp_path / 'run'

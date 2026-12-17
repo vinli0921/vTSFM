@@ -86,6 +86,8 @@ class TimesFMRuntime:
 
         Return the requested quantiles in batch order as ``[rows, quantiles, horizon]``.
         """
+        if self.precision == 'bf16' and len(batch.requests) > 1:
+            raise ValueError('TimesFM BF16 requires one independent forecast request per model call')
         if self.flip_layout == 'split' and len(batch.requests) > 1:
             raise ValueError('TimesFM split flips require one independent forecast request per model call')
         key = batch.plan.key

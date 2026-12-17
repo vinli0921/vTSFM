@@ -22,7 +22,7 @@ import traceback
 
 from benchmarks.timesfm_native_kv import (
     GPU_OWNERSHIP_METHOD, TOLERANCE, _assert_gpu_owned, _context, _data,
-    _integers, _installed_metadata, _sha, _source_metadata, _trace_summary, _write,
+    _integers, _installed_metadata, _sha, _source_metadata, _trace_summary, _validate_runtime_settings, _write,
 )
 
 
@@ -360,8 +360,7 @@ def main():
         parser.error('Invalid internal child configuration')
     if os.environ.get('VTSFM_RUN_TIMESFM_NATIVE_KV') != '1':
         parser.error('Set VTSFM_RUN_TIMESFM_NATIVE_KV=1 to opt in to this manual GPU experiment')
-    if os.environ.get('VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear') != 'split-linear':
-        parser.error('This comparison requires VTSFM_TIMESFM_FLIP_LAYOUT=split-linear')
+    _validate_runtime_settings(parser)
     if os.environ.get('TRITON_F32_DEFAULT') != 'ieee':
         parser.error('Set TRITON_F32_DEFAULT=ieee before launching the benchmark')
     if args.child_repetition is not None and (os.environ.get('NVIDIA_TF32_OVERRIDE') != '0'

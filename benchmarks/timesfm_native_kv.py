@@ -34,6 +34,20 @@ GPU_OWNERSHIP_METHOD = (
 )
 
 
+def _validate_runtime_settings(parser):
+    """Keep the reference model in eager FP32 even when the shell sets serving options."""
+    required = {
+        'VTSFM_TIMESFM_FLIP_LAYOUT': 'split-linear',
+        'VTSFM_PRECISION': 'fp32',
+        'VTSFM_FORECAST_EXECUTION': 'eager',
+        'VTSFM_TIMESFM_COMPILE_SCOPE': 'core',
+        'VTSFM_TIMESFM_EAGER_PATCH_STATS': '0',
+    }
+    for key, value in required.items():
+        if os.environ.get(key, value) != value:
+            parser.error(f'This comparison requires {key}={value}')
+
+
 def _assert_gpu_owned(monitor, record):
     """Fail a point if another process arrives after the initial idle gate."""
     owner = os.getpid()
@@ -246,6 +260,8 @@ def _point(args, runtime, torch, monitor, data, rows, length, horizon, point_pat
         elif args.backend == 'stepper':
             from vtsfm.adapters.timesfm25.stepping import TimesFMStepper
 
+            if not hasattr(TimesFMStepper, '_split_linear'):
+                raise RuntimeError('The control stepper must preserve projection sizes for each sign')
             selected = TimesFMStepper(runtime)
         else:
             selected = None
@@ -491,8 +507,7 @@ def main():
         parser.error('Invalid internal child configuration')
     if os.environ.get('VTSFM_RUN_TIMESFM_NATIVE_KV') != '1':
         parser.error('Set VTSFM_RUN_TIMESFM_NATIVE_KV=1 to opt in to this manual GPU experiment')
-    if os.environ.get('VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear') != 'split-linear':
-        parser.error('This comparison requires VTSFM_TIMESFM_FLIP_LAYOUT=split-linear')
+    _validate_runtime_settings(parser)
     if os.environ.get('TRITON_F32_DEFAULT') != 'ieee':
         parser.error('Set TRITON_F32_DEFAULT=ieee before launching the benchmark')
     if args.control_checkout is not None:
