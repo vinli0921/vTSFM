@@ -15,9 +15,13 @@ BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
 FORECAST_GRAPH_ENV = 'VTSFM_MOIRAI_FORECAST_GRAPH'
 FORECAST_GRAPH_SHAPE = (5, 512, 96)
 MIXED_GRAPH_HORIZON = 1024
-MIXED_GRAPH_SHAPES = tuple((rows, 512, MIXED_GRAPH_HORIZON) for rows in (2, 4, 6, 8))
-MIXED_GRAPH_SLOTS = 4
-MIXED_GRAPH_ROWS = MIXED_GRAPH_SHAPES[-1][0]
+BATCHED_GRAPH_SLOTS = 4
+BATCHED_GRAPH_ROWS = 8
+GRAPH_SHAPES = {
+    'fixed': (FORECAST_GRAPH_SHAPE,),
+    'mixed': tuple((rows, 512, MIXED_GRAPH_HORIZON) for rows in (2, 4, 6, 8)),
+    'fused': tuple((rows, 2048, 96) for rows in range(1, BATCHED_GRAPH_SLOTS + 1)),
+}
 FORECAST_SETTINGS = ForecastSettings(
     max_context=7168, max_horizon=1024,
     quantiles=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9),
@@ -61,21 +65,25 @@ MOIRAI_ATTENTION_MODES = ('upstream', 'univariate')
 
 def forecast_graph_mode(environ=None):
     value = (os.environ if environ is None else environ).get(FORECAST_GRAPH_ENV, '0')
-    if value not in ('0', '1', 'mixed'):
-        raise ValueError(f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed')
-    return {'0': None, '1': 'fixed', 'mixed': 'mixed'}[value]
+    if value not in ('0', '1', 'mixed', 'fused'):
+        raise ValueError(f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed or fused')
+    return {'0': None, '1': 'fixed', 'mixed': 'mixed', 'fused': 'fused'}[value]
 
 
-def validate_forecast_graph_admission(limits, *, mixed=False):
+def validate_forecast_graph_admission(limits, mode):
     # The wider eager profile excludes the resident graph pool.
     for field in fields(DEFAULT_LIMITS):
         if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
             raise ValueError(f'Moirai CUDA graphs require the default numerical admission ceiling ({field.name})')
-    if mixed:
-        # Keep the default row ceiling for all four resident captures.
-        limits.validate_request(forecast_cost(*MIXED_GRAPH_SHAPES[-1]))
+    rows, width, horizon = GRAPH_SHAPES[mode][-1]
+    if mode == 'fused':
+        # The largest capture must fit a model call even with a one-row request limit.
+        cost = forecast_cost(1, width, horizon)
+        limits.validate_request(cost)
+        if limits.execution_row_cap(cost.work_units) < rows:
+            raise ValueError('Moirai fused CUDA graphs require capacity for four execution rows')
     else:
-        limits.validate_request(forecast_cost(*FORECAST_GRAPH_SHAPE))
+        limits.validate_request(forecast_cost(rows, width, horizon))
 
 
 def resolve_attention_mode(environ=None, *, default='univariate'):
@@ -96,9 +104,11 @@ def resolve_attention_config(execution: str, precision: str | None, environ=None
     attention = resolve_attention_mode(environ, default='univariate' if eligible else 'upstream')
     graph = forecast_graph_mode(environ)
     rows = environ.get(FORECAST_BATCH_ROWS_ENV, '0')
-    if graph == 'mixed':
-        if not eligible or rows != str(MIXED_GRAPH_ROWS):
-            raise ValueError('Moirai mixed CUDA graphs require eager FP32 whole forecasts and eight batch rows')
+    if graph in ('mixed', 'fused'):
+        if not eligible or rows != str(BATCHED_GRAPH_ROWS):
+            raise ValueError(f'Moirai {graph} CUDA graphs require eager FP32 whole forecasts and eight batch rows')
+        if graph == 'fused' and attention != 'univariate':
+            raise ValueError('Moirai fused CUDA graphs require univariate attention')
         precision = 'fp32'
     elif graph == 'fixed' and (not eligible or attention != 'univariate' or rows != '0'):
         raise ValueError('Moirai whole-forecast CUDA graphs require independent eager FP32 forecasts '

@@ -89,7 +89,7 @@ def test_graph_worker_rejects_incompatible_execution_before_load(worker, monkeyp
 def test_graph_worker_owns_one_graph(worker):
     model, config, _, graph = worker
     instance = model(vllm_config=config)
-    graph.assert_called_once_with(mixed=False)
+    graph.assert_called_once_with(mode='fixed')
     owner = graph.return_value
     assert instance.runtime.fixed_forecast is owner
     owner.warm.assert_not_called()
@@ -119,16 +119,32 @@ def test_mixed_graph_worker_accepts_upstream_attention(worker, monkeypatch):
     monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', '8')
     config.scheduler_config.max_num_seqs = 4
     instance = model(vllm_config=config)
-    graph.assert_called_once_with(mixed=True)
+    graph.assert_called_once_with(mode='mixed')
     assert instance.runtime.fixed_forecast is graph.return_value
 
 
 @pytest.mark.parametrize('slots, rows', [(1, '8'), (4, '0'), (4, '16')])
-def test_mixed_graph_worker_rejects_wrong_scheduling_limits_before_load(worker, monkeypatch, slots, rows):
+@pytest.mark.parametrize('mode', ['mixed', 'fused'])
+def test_batched_graph_worker_rejects_wrong_scheduling_limits_before_load(worker, monkeypatch, slots, rows, mode):
     model, config, load, _ = worker
-    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'mixed')
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, mode)
     monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', rows)
     config.scheduler_config.max_num_seqs = slots
     with pytest.raises(ValueError, match='Moirai .*CUDA graphs'):
         model(vllm_config=config)
     load.assert_not_called()
+
+
+def test_fused_graph_worker_requires_optimized_attention(worker, monkeypatch):
+    model, config, load, graph = worker
+    config.scheduler_config.max_num_seqs = 4
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'fused')
+    monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', '8')
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'upstream')
+    with pytest.raises(ValueError, match='univariate'):
+        model(vllm_config=config)
+    load.assert_not_called()
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'univariate')
+    instance = model(vllm_config=config)
+    graph.assert_called_once_with(mode='fused')
+    assert instance.runtime.fixed_forecast is graph.return_value

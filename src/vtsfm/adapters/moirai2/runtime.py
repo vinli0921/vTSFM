@@ -102,7 +102,7 @@ class MoiraiRuntime:
 
         horizon = key.prediction_length
         graph = getattr(self, 'fixed_forecast', None)
-        if graph is not None and graph.mixed and horizon == MIXED_GRAPH_HORIZON and len(batch.requests) > 1:
+        if graph is not None and graph.mode == 'mixed' and horizon == MIXED_GRAPH_HORIZON and len(batch.requests) > 1:
             # A larger GEMM can change rounding across 16 recursive rounds.
             # Keep each client's native row count even when slots share a batch.
             parts = []

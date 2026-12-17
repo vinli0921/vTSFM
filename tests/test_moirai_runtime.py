@@ -532,7 +532,7 @@ def test_mixed_graph_preserves_client_rows_and_skips_padding(moirai):
     runtime = moirai.runtime
     histories = [signal(512, row / 3) for row in range(8)]
     requests = [prepare(moirai, str(i), histories[i:i + 2], 1024) for i in range(0, 8, 2)]
-    owner = MoiraiForecastGraph(mixed=True)
+    owner = MoiraiForecastGraph(mode='mixed')
     assert runtime.fixed_forecast is None
     runtime.fixed_forecast = owner
     try:
@@ -557,6 +557,43 @@ def test_mixed_graph_preserves_client_rows_and_skips_padding(moirai):
         assert_forecast(forecast, official(moirai, histories[:rows], 1024), moirai)
     assert_forecast(changed, official(moirai, histories[-2:], 1024), moirai)
     assert_forecast(padded, isolated(moirai, ragged, 1024), moirai)
+
+
+@pytest.mark.gpu
+@requires_moirai
+def test_fused_graph_replays_partial_batches_and_preserves_outputs(moirai):
+    """Compare fused C2048/H96 replies with independent single-series native calls."""
+    from vtsfm.adapters.moirai2.forecast_graph import MoiraiForecastGraph
+
+    runtime = moirai.runtime
+    histories = [signal(2048, row / 3) for row in range(5)]
+    requests = [prepare(moirai, str(i), [history], 96) for i, history in enumerate(histories)]
+    ragged = [histories[0][1:], histories[1]]
+    owner = MoiraiForecastGraph(mode='fused')
+    assert runtime.fixed_forecast is None
+    runtime.fixed_forecast = owner
+    try:
+        owner.warm(runtime)
+        batches = [execute(moirai, *requests[:n]).split() for n in range(1, 5)]
+        padded = runtime.forecast(nan_padded(moirai, ragged), 96)
+        larger = runtime.forecast(nan_padded(moirai, histories), 96)
+        changed = execute(moirai, *requests[1:]).split()
+        route = owner.snapshot()
+        assert route['capture_attempts'] == 4 and route['graph_replays'] == 5
+        assert route['replays_by_shape'] == {
+            '1x2048x96': 1, '2x2048x96': 1, '3x2048x96': 1, '4x2048x96': 2}
+        assert route['fallbacks'] == 2 and route['fallback_rows'] == 7
+    finally:
+        runtime.fixed_forecast = None
+        owner.close()
+
+    expected = isolated(moirai, histories, 96)
+    for batch in [*batches, changed]:
+        for key, response in batch.items():
+            row = int(key)
+            assert_forecast(response.values, expected[row:row + 1], moirai)
+    assert_forecast(padded, isolated(moirai, ragged, 96), moirai)
+    assert_forecast(larger, official(moirai, histories, 96), moirai)
 
 
 @pytest.mark.gpu
