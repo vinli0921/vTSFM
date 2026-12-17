@@ -34,7 +34,7 @@ from vtsfm.adapters.timesfm25.graph_config import (
 )
 from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.adapters.toto2.graph_config import (
-    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
+    FUSED_GRAPH_ROWS, FUSED_GRAPH_SLOTS, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
     parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
@@ -82,7 +82,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        timesfm_forecast_mode: str | None = None,
                        timesfm_forecast_shape: tuple[int, int, int] | None = None,
                        timesfm_eager_patch_stats: bool = False,
-                       toto_forecast_graph: tuple[int, int, int] | None = None,
+                       toto_forecast_graph: tuple[int, int, int] | str | None = None,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
     if selected.name == 'moirai2' and not moirai_forecast_graph:
@@ -109,6 +109,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             raise ValueError('--toto-forecast-graph applies to Toto through the vTSFM backend')
         if continuous_batching:
             raise ValueError('--toto-forecast-graph cannot be combined with --continuous-batching')
+        if toto_graph_shape == 'fused':
+            max_num_seqs = FUSED_GRAPH_SLOTS if max_num_seqs is None else max_num_seqs
+            forecast_batch_rows = FUSED_GRAPH_ROWS if forecast_batch_rows is None else forecast_batch_rows
+            if max_num_seqs != FUSED_GRAPH_SLOTS or forecast_batch_rows != FUSED_GRAPH_ROWS:
+                raise ValueError('Toto fused CUDA graphs require four slots and a 16-row fusion limit')
     if timesfm_forecast_mode is not None:
         if timesfm_forecast_mode not in FORECAST_MODES:
             raise ValueError(f'--timesfm-forecast-mode must be one of {", ".join(FORECAST_MODES)}')
@@ -249,7 +254,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         # The adapter owns its CUDA graph; keep the pinned vLLM bridge synchronous.
         command += ['--no-async-scheduling', '--served-model-name', selected.model_id]
     if toto_graph_shape is not None:
-        environment[GRAPH_SHAPE_ENV] = ','.join(map(str, toto_graph_shape))
+        environment[GRAPH_SHAPE_ENV] = 'fused' if toto_graph_shape == 'fused' else ','.join(map(str, toto_graph_shape))
         environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
     if moirai_forecast_graph or toto_graph_shape is not None:
         command += ['--no-async-scheduling']
@@ -378,8 +383,8 @@ def main(argv: list[str] | None = None) -> int:
                        help='Dense modes also support 5 512 96 and 4 2048 96 (up to four scheduled requests)')
     serve.add_argument('--timesfm-eager-patch-stats', action='store_true',
                        help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
-    serve.add_argument('--toto-forecast-graph', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
-                       help='Opt in to one Toto/vtsfm CUDA graph; other forecast shapes run eager')
+    serve.add_argument('--toto-forecast-graph', nargs='+', metavar='SHAPE',
+                       help='Set ROWS CONTEXT HORIZON for one Toto CUDA graph or fused for 1–4 rows at C2048/H96')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
                        help='Select FP32, TF32 matmuls, or native BF16')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,
@@ -401,6 +406,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2))
         return 0 if ready else 1
     try:
+        if args.toto_forecast_graph is not None:
+            values = args.toto_forecast_graph
+            args.toto_forecast_graph = 'fused' if values == ['fused'] else tuple(map(int, values))
         builder = build_native_command if args.backend == 'native' else build_vllm_command
         kwargs = {'host': args.host, 'port': args.port, 'benchmark': args.benchmark,
                   'adapter': args.adapter}

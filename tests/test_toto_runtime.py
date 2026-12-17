@@ -302,6 +302,48 @@ def test_forecast_a_b_a_has_no_stale_state(toto):
 
 @pytest.mark.gpu
 @requires_toto
+def test_fused_graph_switches_row_counts_and_replays_after_fallback(toto):
+    """Check all four captures against independent native calls on the same worker."""
+    from vtsfm.adapters.toto2.graph_serving import TotoForecastGraph
+
+    histories = [signal(2048, row / 3) for row in range(5)]
+    for row, history in enumerate(histories):
+        start = (row + 1) * toto.patch
+        history[start:start + toto.patch] = [float('nan')] * toto.patch
+    requests = [prepare(toto, str(i), [history], 96) for i, history in enumerate(histories)]
+    expected = isolated(toto, histories, 96)
+    owner = TotoForecastGraph('fused')
+    assert toto.runtime.fixed_forecast is None
+    toto.runtime.fixed_forecast = owner
+    try:
+        owner.warm(toto.runtime)
+        first = toto.runtime.forecast(nan_padded(toto, histories[:1]), 96)
+        for rows in (2, 3, 4):
+            results = execute(toto, *requests[:rows]).split()
+            for i in range(rows):
+                assert_forecast(results[str(i)].values, expected[i:i + 1], toto)
+
+        short = [histories[0][1:]]
+        assert_forecast(toto.runtime.forecast(nan_padded(toto, short), 96), isolated(toto, short, 96), toto)
+        assert_forecast(execute(toto, *requests).values, expected, toto)
+        long = toto.runtime.forecast(nan_padded(toto, histories[:1]), 769)
+        assert_forecast(long, isolated(toto, histories[:1], 769), toto)
+
+        # Reuse the first graph with different values and mask while its old output is still live.
+        changed = toto.runtime.forecast(nan_padded(toto, histories[-1:]), 96)
+        assert_forecast(changed, expected[-1:], toto)
+        assert_forecast(first, expected[:1], toto)
+        route = owner.snapshot()
+        assert route['capture_attempts'] == 4 and route['graph_replays'] == 5 and route['fallbacks'] == 3
+        assert route['replays_by_shape'] == {
+            '1x2048x96': 2, '2x2048x96': 1, '3x2048x96': 1, '4x2048x96': 1}
+    finally:
+        toto.runtime.fixed_forecast = None
+        owner.close()
+
+
+@pytest.mark.gpu
+@requires_toto
 def test_forecast_stays_on_device(toto, monkeypatch):
     histories = [signal(97), signal(163)]
     context = nan_padded(toto, histories)
