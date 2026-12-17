@@ -7,7 +7,7 @@ import torch
 
 from .admission import PATCH_SIZE
 from .attention import fixed_attention
-from .spec import FORECAST_GRAPH_SHAPE, MIXED_GRAPH_SHAPES
+from .spec import FORECAST_GRAPH_SHAPE, GRAPH_SHAPES
 from .stepping import LengthGroup, validate_decoder
 
 
@@ -68,11 +68,10 @@ class _Capture:
 
 
 class MoiraiForecastGraph:
-    def __init__(self, *, mixed=False):
+    def __init__(self, *, mode='fixed'):
         self.lock = Lock()
-        self.mixed = mixed
-        shapes = MIXED_GRAPH_SHAPES if mixed else (FORECAST_GRAPH_SHAPE,)
-        self.replays = dict.fromkeys(shapes, 0)
+        self.mode = mode
+        self.replays = dict.fromkeys(GRAPH_SHAPES[mode], 0)
         self.captures = {}
         self.setup = None
         self.capture_attempts = self.fallbacks = self.fallback_rows = 0
@@ -85,7 +84,7 @@ class MoiraiForecastGraph:
                 return
             parameter = next(runtime.model.parameters())
             device = parameter.device
-            modes = ('univariate', 'upstream') if self.mixed else ('univariate',)
+            modes = ('univariate', 'upstream') if self.mode == 'mixed' else ('univariate',)
             if (device.type != 'cuda' or parameter.dtype != torch.float32 or runtime.precision != 'fp32'
                     or runtime.attention_mode not in modes or torch.backends.cuda.matmul.allow_tf32):
                 raise ValueError('Moirai whole-forecast replay requires CUDA FP32 and a supported attention mode')
@@ -127,7 +126,7 @@ class MoiraiForecastGraph:
         with self.lock:
             replays = sum(self.replays.values())
             return {
-                'mode': 'cuda-graph', 'shape': None if self.mixed else FORECAST_GRAPH_SHAPE, 'setup': self.setup,
+                'mode': 'cuda-graph', 'shape': FORECAST_GRAPH_SHAPE if self.mode == 'fixed' else None, 'setup': self.setup,
                 'calls': replays + self.fallbacks, 'capture_attempts': self.capture_attempts,
                 'graph_replays': replays, 'fallbacks': self.fallbacks, 'fallback_rows': self.fallback_rows,
                 'replays_by_shape': {'x'.join(map(str, k)): v for k, v in self.replays.items()},

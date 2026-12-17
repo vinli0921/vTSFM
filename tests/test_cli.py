@@ -901,18 +901,20 @@ def test_moirai_whole_graph_preserves_admission_limits(tmp_path):
     build_vllm_command(**options)
 
 
-@pytest.mark.parametrize('attention', ['univariate', 'upstream'])
-def test_moirai_mixed_graph_dry_run(monkeypatch, capsys, attention):
+@pytest.mark.parametrize('mode, attention', [
+    ('mixed', 'univariate'), ('mixed', 'upstream'), ('fused', 'univariate'),
+])
+def test_moirai_batched_graph_dry_run(monkeypatch, capsys, mode, attention):
     from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV, MOIRAI_ATTENTION_ENV
     from vtsfm.cli import main
 
     monkeypatch.setenv(MOIRAI_ATTENTION_ENV, attention)
-    main(['serve', '--adapter', 'moirai2', '--moirai-forecast-graph', 'mixed', '--dry-run'])
+    main(['serve', '--adapter', 'moirai2', '--moirai-forecast-graph', mode, '--dry-run'])
     result = json.loads(capsys.readouterr().out)
     command, env = result['command'], result['environment']
     assert command[command.index('--max-num-seqs') + 1] == '4'
     assert '--no-async-scheduling' in command and '--enforce-eager' in command
-    assert env[FORECAST_GRAPH_ENV] == 'mixed'
+    assert env[FORECAST_GRAPH_ENV] == mode
     assert env['VTSFM_FORECAST_BATCH_ROWS'] == '8'
     assert env['VTSFM_PRECISION'] == 'fp32' and env['NVIDIA_TF32_OVERRIDE'] == '0'
     assert env[MOIRAI_ATTENTION_ENV] == attention
@@ -938,8 +940,32 @@ def test_moirai_mixed_graph_checks_all_capture_limits(monkeypatch, tmp_path):
     {'max_num_seqs': 1}, {'forecast_batch_rows': 4}, {'continuous_batching': True},
     {'forecast_execution': 'compile'}, {'forecast_precision': 'tf32'}, {'forecast_precision': 'bf16'},
 ])
-def test_moirai_mixed_graph_rejects_incompatible_modes(settings):
+@pytest.mark.parametrize('mode', ['mixed', 'fused'])
+def test_moirai_batched_graph_rejects_incompatible_modes(settings, mode):
     from vtsfm.cli import build_vllm_command
 
-    with pytest.raises(ValueError, match='Moirai mixed CUDA graphs'):
-        build_vllm_command(adapter='moirai2', moirai_forecast_graph='mixed', **settings)
+    with pytest.raises(ValueError, match=f'Moirai {mode} CUDA graphs'):
+        build_vllm_command(adapter='moirai2', moirai_forecast_graph=mode, **settings)
+
+
+def test_moirai_fused_graph_admits_singletons_and_checks_full_call(monkeypatch, tmp_path):
+    from vtsfm.adapters.moirai2.admission import forecast_cost
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV, MOIRAI_ATTENTION_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'fused')
+    monkeypatch.delenv(MOIRAI_ATTENTION_ENV, raising=False)
+    policy = tmp_path / 'limits.json'
+    limits = dict(max_request_rows=1, max_context=2048, max_horizon=96, max_execution_rows=4)
+    policy.write_text(json.dumps(limits))
+    _, env = build_vllm_command(adapter='moirai2', forecast_limits=policy)
+    assert env[FORECAST_GRAPH_ENV] == 'fused' and env[MOIRAI_ATTENTION_ENV] == 'univariate'
+    for reduction, reason in [
+        ({'max_context': 2047}, 'context 2048'),
+        ({'max_horizon': 95}, 'horizon 96'),
+        ({'max_execution_rows': 3}, 'four execution rows'),
+        ({'max_execution_work': forecast_cost(4, 2048, 96).work_units - 1}, 'four execution rows'),
+    ]:
+        policy.write_text(json.dumps(limits | reduction))
+        with pytest.raises(ValueError, match=reason):
+            build_vllm_command(adapter='moirai2', forecast_limits=policy)

@@ -10,13 +10,13 @@ from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_configuration
 from .runtime import MoiraiRuntime
 from .spec import (
-    BLOCK_GRAPH_ENV, FORECAST_SETTINGS, MIXED_GRAPH_SLOTS, MOIRAI2, forecast_graph_mode,
+    BLOCK_GRAPH_ENV, FORECAST_SETTINGS, BATCHED_GRAPH_SLOTS, MOIRAI2, forecast_graph_mode,
     resolve_attention_config, validate_forecast_graph_admission,
 )
 from .admission import forecast_cost
 
 
-def _validate_graph_worker(config, continuous, *, mixed):
+def _validate_graph_worker(config, continuous, *, mode):
     precision = os.environ.get(PRECISION_ENV)
     resolve_attention_config(execution_mode(), precision, continuous=continuous)
     if precision != 'fp32' or os.environ.get(TF32_OVERRIDE_ENV) != '0':
@@ -24,7 +24,7 @@ def _validate_graph_worker(config, continuous, *, mixed):
     scheduler = config.scheduler_config
     model = config.model_config
     parallel = config.parallel_config
-    slots = MIXED_GRAPH_SLOTS if mixed else 1
+    slots = 1 if mode == 'fixed' else BATCHED_GRAPH_SLOTS
     if (scheduler.max_num_seqs != slots or scheduler.async_scheduling or config.use_v2_model_runner
             or not model.enforce_eager or model.runner_type != 'pooling' or model.enable_sleep_mode
             or parallel.worker_cls != 'vtsfm.worker.ForecastWorker'
@@ -47,9 +47,8 @@ class VTSFMMoiraiForForecasting(ForecastModel):
     def __init__(self, *, vllm_config, prefix=''):
         continuous = os.environ.get(CONTINUOUS_ENV) == '1'
         graph = forecast_graph_mode()
-        mixed = graph == 'mixed'
         if graph:
-            _validate_graph_worker(vllm_config, continuous, mixed=mixed)
+            _validate_graph_worker(vllm_config, continuous, mode=graph)
         if continuous:
             validate_block_configuration(vllm_config)
             if block_graph_enabled(BLOCK_GRAPH_ENV) and (
@@ -61,8 +60,8 @@ class VTSFMMoiraiForForecasting(ForecastModel):
         if graph:
             from .forecast_graph import MoiraiForecastGraph
 
-            validate_forecast_graph_admission(self.forecast_limits, mixed=mixed)
-            self.runtime.fixed_forecast = MoiraiForecastGraph(mixed=mixed)
+            validate_forecast_graph_admission(self.forecast_limits, mode=graph)
+            self.runtime.fixed_forecast = MoiraiForecastGraph(mode=graph)
         elif continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
             from .stepping import MoiraiStepper

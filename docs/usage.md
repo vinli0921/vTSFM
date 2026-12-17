@@ -237,8 +237,24 @@ per series and 96 forecast steps**.
 The worker captures both decoder rounds in one CUDA Graph at startup.
 It uses one slot on one GPU, FP32 and optimized univariate attention.
 Other shapes and requests with unequal history lengths run eagerly.
-The graph stays resident until shutdown. Leave the flag off for block
-scheduling, cross-request fusion, compilation or reduced precision.
+The graph stays resident until shutdown.
+
+For one to four concurrent single-series requests with 2,048 history points
+and 96 forecast steps, use the experimental fused mode.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph fused --port 8001
+```
+
+The worker schedules four slots and allows up to eight rows per model call.
+It captures separate CUDA Graphs for one, two, three and four rows at startup.
+Partial batches replay at their actual size. Calls with more rows, left padding
+or other context lengths or horizons run eagerly. Fused replay requires
+univariate attention. The separate `mixed` mode captures 512-point histories
+with a 1,024-step horizon and preserves each long request’s original row count.
+
+Leave whole-forecast replay off for block scheduling, compilation or reduced
+precision. Captured graphs use GPU memory even during eager fallback.
 See [Moirai replay and validation](moirai-attention.md#whole-forecast-replay).
 
 Toto uses Python 3.12.12 and a pinned upstream revision. Moirai keeps its
