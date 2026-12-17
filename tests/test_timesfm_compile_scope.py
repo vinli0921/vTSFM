@@ -75,7 +75,6 @@ def test_positioned_control_rejects_combining_with_fixed_cuda_graph(monkeypatch)
 def test_positioned_forecast_matches_eager_with_ragged_histories_and_reuse():
     torch = pytest.importorskip('torch')
     pytest.importorskip('timesfm')
-    from types import SimpleNamespace
 
     from test_timesfm_block_decode import tiny_model
     from vtsfm.adapters.timesfm25.positioned_compile import PositionedForecast
@@ -84,7 +83,7 @@ def test_positioned_forecast_matches_eager_with_ragged_histories_and_reuse():
     model = tiny_model()
     eager = object.__new__(TimesFMRuntime)
     eager.model = model
-    student = PositionedForecast(SimpleNamespace(model=model), compiled=False)
+    student = PositionedForecast(eager, compiled=False)
     a = torch.arange(97, dtype=torch.float32).sin().unsqueeze(0)
     b = torch.arange(2 * 163, dtype=torch.float32).reshape(2, 163).cos() + 1
     b[0, :66] = torch.nan

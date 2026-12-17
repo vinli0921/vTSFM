@@ -220,7 +220,7 @@ def test_wider_timesfm_policy_is_only_for_eager_fp32_whole_forecasts(wider_times
     assert json.loads(environment[FORECAST_LIMITS_ENV])['max_scheduled_requests'] == 16
     spec = get_adapter('timesfm25')
     assert resolve_adapter_limits(spec, environment) == spec.eager_fp32_admission_ceiling
-    for unsupported in ({'continuous_batching': True}, {'forecast_precision': None},
+    for unsupported in ({'continuous_batching': True},
                         {'forecast_precision': 'tf32'}, {'forecast_execution': 'compile'}):
         with pytest.raises(ValueError, match='max_scheduled_requests 16 exceeds validated ceiling 4'):
             build_vllm_command(**(options | unsupported))
@@ -232,7 +232,6 @@ def test_wider_timesfm_policy_is_only_for_eager_fp32_whole_forecasts(wider_times
 @pytest.mark.parametrize('route_env, options', [
     ({'VTSFM_TIMESFM_COMPILE_SCOPE': 'positioned-eager'}, {}),
     ({'VTSFM_TIMESFM_FLIP_LAYOUT': 'split'}, {}),
-    ({'VTSFM_TIMESFM_FLIP_LAYOUT': 'split-linear'}, {}),
     ({}, {'timesfm_forecast_mode': 'dense-graph', 'timesfm_forecast_shape': (4, 2048, 96),
           'forecast_precision': 'fp32'}),
     ({}, {'timesfm_eager_patch_stats': True}),
@@ -640,7 +639,7 @@ def test_timesfm_eager_patch_stats_rejects_other_timesfm_routes(monkeypatch, nam
 
     monkeypatch.setenv(name, value)
     build_vllm_command(adapter='timesfm25')
-    with pytest.raises(ValueError, match='standard whole-forecast eager FP32 with packed flips'):
+    with pytest.raises(ValueError, match='standard whole-forecast eager FP32 with split-linear'):
         build_vllm_command(adapter='timesfm25', timesfm_eager_patch_stats=True)
 
 

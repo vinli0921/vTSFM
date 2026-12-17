@@ -112,6 +112,52 @@ def test_fixed_forecast_runtime_rejects_compile_or_tf32_before_loading(native_li
         type(runtime)({})
 
 
+@pytest.mark.parametrize('request_rows', [(), (1,), (0, 2), (True, 1)])
+def test_block_state_rejects_invalid_projection_rows(native_lifecycle, request_rows):
+    from vtsfm.adapters.timesfm25.stepping import TimesFMForecastState
+
+    with pytest.raises(ValueError, match='partition'):
+        TimesFMForecastState(2, 32, 257, 32, 9, object(), request_rows=request_rows)
+
+
+def test_block_projection_scope_follows_request_order_and_resets_after_failure(native_lifecycle, monkeypatch):
+    from contextlib import contextmanager
+
+    paged, runtime, context, _ = native_lifecycle
+    active = []
+
+    @contextmanager
+    def projections(rows):
+        assert not active
+        active.append(rows)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def fail_forward(states):
+        # Each sign visits the requests in the current scheduler order.
+        assert active == [tuple(state.rows for state in states)]
+        raise RuntimeError('failed forward')
+
+    runtime.split_linear = projections
+    runtime.model.m = 4
+    with paged(runtime, max_sequences=3) as stepper:
+        first = stepper.initialize(context, 257)
+        second = stepper.initialize(context[:1], 257)
+        monkeypatch.setattr(stepper, '_prefill_passes', fail_forward)
+        monkeypatch.setattr(stepper, '_advance_passes', fail_forward)
+        with pytest.raises(RuntimeError, match='failed forward'):
+            stepper.prefill([first, second])
+        assert not active
+        for state in (first, second):
+            state.blocks_done = 1
+            state.cache_capacity = 9
+        with pytest.raises(RuntimeError, match='failed forward'):
+            stepper.advance([second, first])
+        assert not active
+
+
 def test_failed_reservation_preserves_primary_error_and_releases_other_leases(native_lifecycle):
     paged, runtime, context, created = native_lifecycle
     with paged(runtime) as stepper:

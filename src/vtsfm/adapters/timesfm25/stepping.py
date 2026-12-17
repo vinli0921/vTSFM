@@ -15,6 +15,8 @@ import torch
 from torch.nn import functional as F
 from timesfm.torch.util import DecodeCache, revin, update_running_stats
 
+from .sign_batch import request_statistics
+
 
 # W4: 20 layers × K/V × 2 rows × 44 positions × 16 heads × 80 FP32 values, per flip.
 # Larger allocations increased reserved CUDA memory at the four-request limit.
@@ -55,6 +57,16 @@ class TimesFMForecastState:
     positive: object = field(default=None, repr=False)
     output: object = field(default=None, repr=False)
     passes: list = field(default_factory=lambda: [_PassState(), _PassState()], repr=False)
+    request_rows: tuple[int, ...] | None = None
+
+    def __post_init__(self):
+        # A fixed or positioned forecast can combine requests into one state.
+        if self.request_rows is None:
+            self.request_rows = (self.rows,)
+        elif (not isinstance(self.request_rows, tuple)
+              or any(type(n) is not int or n < 1 for n in self.request_rows)
+              or sum(self.request_rows) != self.rows):
+            raise ValueError('Request sizes must partition the TimesFM forecast rows')
 
     @property
     def cache_position(self):
@@ -129,8 +141,8 @@ class TimesFMStepper:
         validate_block_decode_source(self.model)
 
     @torch.inference_mode()
-    def initialize(self, context, horizon, *, context_lengths=None):
-        """Pad the histories to whole patches and allocate state for one request."""
+    def initialize(self, context, horizon, *, context_lengths=None, request_rows=None):
+        """Pad histories to whole patches and preserve the request boundaries."""
         if (not isinstance(context, torch.Tensor) or context.ndim != 2
                 or not context.shape[0] or not 1 <= context.shape[1] <= 8192):
             raise ValueError('TimesFM block context must be nonempty [series, history<=8192]')
@@ -142,8 +154,7 @@ class TimesFMStepper:
         left = -values.shape[1] % self.model.p
         values = F.pad(values.masked_fill(~observed, 0), (left, 0))
         padding = F.pad(~observed, (left, 0), value=True)
-        mean = values.mean(dim=-1, keepdim=True)
-        std = values.std(dim=-1, keepdim=True)
+        mean, std = request_statistics(values, request_rows)
         rows, width = values.shape
         return TimesFMForecastState(
             rows, context.shape[1], horizon, width,
@@ -151,6 +162,7 @@ class TimesFMStepper:
             normalized=revin(values, mean, std, reverse=False), padding=padding,
             mean=mean, std=std, positive=(values >= 0).all(dim=-1, keepdim=True).unsqueeze(-1),
             output=torch.empty((rows, 9, horizon), dtype=torch.float32, device=device),
+            request_rows=request_rows,
         )
 
     def complete(self, state):
@@ -299,18 +311,26 @@ class TimesFMStepper:
             quantiles = torch.where(state.positive, quantiles.clamp_min(0), quantiles)
             state.output.copy_(quantiles.transpose(1, 2))
 
+    def _split_linear(self, states):
+        # Rebuild the partition on each step. A peer can finish, join or change
+        # position between calls. Both signs use this same request order.
+        rows = tuple(n for state in states for n in state.request_rows)
+        return self.runtime.split_linear(rows)
+
     @torch.inference_mode()
     def prefill(self, states):
         """Process requests with the same padded width and predict the first block."""
         states = self._cohort(states, 'prefill')
-        self._prefill_passes(states)
+        with self._split_linear(states):
+            self._prefill_passes(states)
         self._finish_block(states)
 
     @torch.inference_mode()
     def advance(self, states):
         """Predict the next block using each request's cache position and feedback."""
         states = self._cohort(states, 'decode')
-        self._advance_passes(states)
+        with self._split_linear(states):
+            self._advance_passes(states)
         self._finish_block(states)
 
     def finalize(self, state):

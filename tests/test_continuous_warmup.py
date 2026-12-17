@@ -98,8 +98,22 @@ def test_timesfm_scheduling_comparison_holds_flip_layout_fixed(simulation, monke
     monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
     args[args.index('--modes') + 1] = 'single,whole,continuous'
     assert module.main(args) == 0
-    assert [event[1] for event in events if event[0] == 'flip_layout'] == ['packed'] * 3
-    assert json.loads((output / 'manifest.json').read_text())['timesfm_flip_layout'] == 'packed'
+    assert [event[1] for event in events if event[0] == 'flip_layout'] == ['split-linear'] * 3
+    assert json.loads((output / 'manifest.json').read_text())['timesfm_flip_layout'] == 'split-linear'
+    for mode in ('single', 'whole', 'continuous'):
+        point = json.loads((output / mode / 'saturated.json').read_text())
+        assert point['server_execution']['timesfm_flip_layout'] == 'split-linear'
+
+
+@pytest.mark.parametrize('layout', ['packed', 'split'])
+def test_timesfm_rejects_noncomparable_layout_before_first_arm(simulation, monkeypatch, layout):
+    module, args, output, events, _ = simulation
+    monkeypatch.setenv('VTSFM_TIMESFM_FLIP_LAYOUT', layout)
+    args[args.index('--modes') + 1] = 'single,whole,continuous'
+    with pytest.raises(SystemExit, match='2'):
+        module.main(args)
+    assert not output.exists()
+    assert events == []
 
 
 @pytest.mark.parametrize('warmups', [0, 100])

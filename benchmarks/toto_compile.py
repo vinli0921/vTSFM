@@ -20,6 +20,7 @@ from benchmarks.model_performance import measure_requests
 from benchmarks.run import GpuMonitor, OwnedProcesses, Sampler, ensure_port_free, ensure_worker_gpu, wait_ready
 from benchmarks.timesfm_graph_http import _GuardedMonitor, _StartupSession, _reference, _rpc
 from vtsfm.adapters import get_adapter
+from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV, flip_layout
 from vtsfm.adapters.toto2.spec import COMPILE_SCOPE_ENV
 from vtsfm.cli import build_vllm_command
 
@@ -134,12 +135,12 @@ def serve(args, monitor, owner, native, common, record, cache):
         owner.stop(child)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adapter', choices=SCOPE_ENVS, default='toto2')
     parser.add_argument('--arm', required=True, choices=['eager', 'core', 'wide', 'whole', 'positioned-eager', 'positioned'])
     parser.add_argument('--toto-unit-scaling', choices=['1', 'native-layout', 'stride-aware'], default='1')
-    parser.add_argument('--timesfm-flip-layout', choices=['packed', 'split', 'split-linear'], default='packed')
+    parser.add_argument('--timesfm-flip-layout', choices=['split-linear', 'split'])
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--shapes', nargs='+', type=shape, default=[(1, 2048, 96), (4, 512, 96)])
@@ -149,17 +150,28 @@ def main():
     parser.add_argument('--port', type=int, default=18572)
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--startup-timeout', type=int, default=1200)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.adapter == 'toto2' and args.arm not in ('eager', 'core', 'whole'):
         parser.error(f'{args.arm} is only defined for TimesFM')
     if args.adapter != 'toto2' and args.toto_unit_scaling != '1':
         parser.error('The alternative unit-scaling policy is only defined for Toto')
-    if args.adapter != 'timesfm25' and args.timesfm_flip_layout != 'packed':
-        parser.error('The alternative flip layout is only defined for TimesFM')
-    if args.timesfm_flip_layout == 'split-linear' and args.arm != 'eager':
-        parser.error('split-linear requires --arm eager')
+    if args.adapter != 'timesfm25' and args.timesfm_flip_layout is not None:
+        parser.error('--timesfm-flip-layout is only defined for TimesFM')
     if args.adapter == 'timesfm25':
-        os.environ['VTSFM_TIMESFM_FLIP_LAYOUT'] = args.timesfm_flip_layout
+        env = os.environ if args.timesfm_flip_layout is None else {FLIP_LAYOUT_ENV: args.timesfm_flip_layout}
+        try:
+            execution = 'eager' if args.arm in ('eager', 'positioned-eager') else 'compile'
+            settings = {**env, SCOPE_ENVS['timesfm25']: args.arm}
+            args.timesfm_flip_layout = flip_layout(settings, 'fp32', execution=execution)
+        except ValueError as error:
+            parser.error(str(error))
+    return args
+
+
+def main():
+    args = parse_args()
+    if args.adapter == 'timesfm25':
+        os.environ[FLIP_LAYOUT_ENV] = args.timesfm_flip_layout
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     record = {'adapter': args.adapter, 'arm': args.arm, 'status': 'running', 'points': [], 'started_utc_epoch': time.time(),

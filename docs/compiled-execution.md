@@ -21,7 +21,7 @@ strict weight loading are preserved.
 
 | Adapter | Compiled forward | Native boundaries and the behavior they preserve |
 | --- | --- | --- |
-| TimesFM | `model.forward` | RMSNorm and activation forwards preserve eager rounding across normalization and nonlinearities. The attention SDPA callable retains upstream kernel dispatch. Attention projections remain available for tracing. |
+| TimesFM | `model.forward` | Keep RMSNorm, activations, rotary embeddings, per-dimension scaling and SDPA eager. Each projection uses the row count of its original request and sign. |
 | Toto | `model.transformer.forward` | RMSNorm and the gated FFN preserve upstream normalization, activation, and gating arithmetic. The full attention forward retains upstream tensor layout, KV cache handling, and SDPA backend selection, including the BF16 guard documented under [forecast precision](precision.md). |
 | Moirai | `model.encoder.forward` | RMSNorm and FFN activations preserve native rounding. The full grouped-query attention forward retains upstream projection, rotary embedding, mask and bias assembly, and SDPA dispatch. |
 
@@ -46,10 +46,11 @@ the comparison.
 
 The launcher sets `TRITON_DEFAULT_FP_FUSION=0` before Torch/Triton imports.
 Direct runtime users must set it before importing Torch. Compilation uses
-`dynamic=False`, `fullgraph=False`, and disables pattern matching, prologue and
-epilogue fusion to preserve recursive forecast parity. These eager boundaries
-can limit the compiled work. Inductor CUDA Graphs are disabled; explicit graph
-capture and replay are not implemented.
+`dynamic=False` and `fullgraph=False`. Core compilation disables pattern
+matching, prologue fusion and epilogue fusion. TimesFM's wider scopes keep
+pattern matching off and let Inductor select prologue and epilogue fusion.
+All of these scopes disable Inductor CUDA Graphs. The separate
+[TimesFM graph owner](timesfm-graph-serving.md) requires eager execution.
 
 The adapter constructor requests Dynamo per-frame/accumulated recompilation
 limits of 64/256. The effective limits can differ once vLLM starts the worker.
@@ -97,7 +98,25 @@ error before either patch is attempted.
 
 ### Wider FP32 scopes and native arithmetic
 
-TimesFM can opt into `VTSFM_TIMESFM_COMPILE_SCOPE=wide` or `whole` with `--forecast-execution compile` for whole-forecast serving. Whole compilation substantially improved warm HTTP throughput for repeated MetroPT shapes. Chiller condenser flow still exceeded the strict native tolerance, including with separate flip passes. Eager with `VTSFM_TIMESFM_FLIP_LAYOUT=split` matched native on the five-signal and integration suites. [TimesFM A100 study](baselines/2026-11-25-timesfm-compile/README.md)
+For TimesFM without block scheduling, set `VTSFM_TIMESFM_COMPILE_SCOPE`
+and use `--forecast-execution compile --forecast-precision fp32`.
+
+| Scope | What runs under Inductor |
+| --- | --- |
+| `core` | Model forward with the default fusion restrictions. Also supports block scheduling. |
+| `wide` | Model forward with the wider fusion settings. |
+| `whole` | Forecast assembly and model forward. Native history and running patch statistics separate the compiled regions. |
+| `positioned` | Prefill with fixed cache positions. Later blocks use eager execution. |
+
+The adapter selects the request partition before entering the compiled
+region. The `whole` scope keeps the native decoder loop eager because
+compiling the running statistics changed Chiller forecasts. The loop calls
+the compiled neural forward for every block. Use `positioned-eager` with
+`--forecast-execution eager` as the positioned control.
+
+The [earlier A100 study](baselines/2026-11-25-timesfm-compile/README.md)
+used different arithmetic boundaries. Its warm HTTP speedups and Chiller
+parity failures apply to the implementation measured in that study.
 
 Toto defaults to stride-aware scaling. Eager FP32 passed the tested stress signals and integration cases with this setting. Whole compilation still exceeded tolerance on condenser flow with stride-aware scaling. [Toto A100 follow-up](baselines/2026-11-25-toto-native-layout/README.md)
 

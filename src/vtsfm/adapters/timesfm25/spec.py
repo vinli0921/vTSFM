@@ -50,19 +50,12 @@ def flip_layout(environment, precision, *, execution):
         or environment.get(FLIP_LAYOUT_ENV, 'split-linear') != 'split-linear'
     ):
         raise ValueError('TimesFM BF16 requires independent eager whole forecasts with split-linear projections')
-    # Keep each sign's native GEMM shape. Packing can change rounding.
-    if FLIP_LAYOUT_ENV not in environment:
-        if independent and execution == 'eager' and environment.get(EAGER_PATCH_STATS_ENV) != '1':
-            return 'split-linear'
-        return 'packed'
-    layout = environment[FLIP_LAYOUT_ENV]
-    layouts = ('packed', 'split', 'split-linear')
+    layout = environment.get(FLIP_LAYOUT_ENV, 'split-linear')
+    layouts = ('split-linear', 'split')
     if layout not in layouts:
         raise ValueError(f'{FLIP_LAYOUT_ENV} must be one of {layouts}, got {layout!r}')
     if layout == 'split' and (not independent or precision == 'tf32'):
         raise ValueError('TimesFM split flips require independent whole-forecast serving in FP32')
-    if layout == 'split-linear' and (not independent or execution != 'eager'):
-        raise ValueError('TimesFM split-linear flips require independent eager whole-forecast serving in FP32 or TF32')
     return layout
 
 

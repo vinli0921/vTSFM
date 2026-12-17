@@ -200,7 +200,9 @@ def test_timesfm_default_batches_attention_with_native_projections(timesfm_nativ
 
 @pytest.mark.gpu
 @pytest.mark.skipif(ADAPTER != 'timesfm25', reason='Requires the TimesFM CUDA environment')
-def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices(timesfm_native, monkeypatch):
+@pytest.mark.parametrize('width,length,horizon,rows', [(64, 33, 129, (2, 1)), (512, 512, 96, (5, 8))])
+def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices(
+        timesfm_native, monkeypatch, width, length, horizon, rows):
     from dataclasses import replace
 
     import torch
@@ -210,17 +212,20 @@ def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices
     from vtsfm.config import FORECAST_BATCH_ROWS_ENV
     from vtsfm.execution import PreparedBatch, PreparedRequest
 
-    monkeypatch.setenv(FORECAST_BATCH_ROWS_ENV, '3')
+    monkeypatch.setenv(FORECAST_BATCH_ROWS_ENV, str(sum(rows)))
     native = timesfm_native
     runtime = _timesfm_runtime(native)
     device = native.device
     capabilities = TIMESFM25.execution_capabilities
-    width, length, horizon = 64, 33, 129
     levels = (0.2, 0.8)
     key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision,
                    width, horizon, levels, execution_options=capabilities.execution_options)
     first = [[2.0] * length, [3.0 + step / 19 for step in range(length)]]
     second = [[(step - 16) / 13 for step in range(length)]]
+    if rows == (5, 8):
+        # A single reduction over B13 can use different kernels than B5 and B8.
+        data = torch.rand((13, length), generator=torch.Generator().manual_seed(123)) * 5000
+        first, second = (chunk.tolist() for chunk in data.split(rows))
     series = {'first': first, 'second': second}
     requests = []
     for request_id, histories in series.items():
@@ -233,7 +238,7 @@ def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices
         requests.append(PreparedRequest(BatchRequest(request_id, key, (1,) * count),
             context, (length,) * count, observed, item_ids, capabilities))
 
-    plan, = plan_batches((request.metadata for request in requests), max_rows=3, max_requests=2)
+    plan, = plan_batches((request.metadata for request in requests), max_rows=sum(rows), max_requests=2)
     result = runtime.execute(PreparedBatch(plan, tuple(requests))).split()
     assert tuple(result) == ('first', 'second')
     for request in requests:
@@ -251,8 +256,8 @@ def test_timesfm_prepared_batch_preserves_requested_quantiles_and_request_slices
 
     grouped_capabilities = replace(capabilities, supports_grouped_rows=True)
     first = requests[0]
-    grouped = replace(first, metadata=BatchRequest('first', key, (2,)),
+    grouped = replace(first, metadata=BatchRequest('first', key, (rows[0],)),
                       capabilities=grouped_capabilities)
-    grouped_plan, = plan_batches([grouped.metadata], max_rows=2, max_requests=1)
+    grouped_plan, = plan_batches([grouped.metadata], max_rows=rows[0], max_requests=1)
     with pytest.raises(ValueError, match='TimesFM execution capabilities'):
         runtime.execute(PreparedBatch(grouped_plan, (grouped,)))

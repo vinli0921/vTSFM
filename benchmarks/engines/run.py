@@ -488,13 +488,15 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             max_num_seqs=4, forecast_batch_rows=cap, forecast_queue_limit=128,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision='fp32')
         for key in ('VTSFM_ADAPTER', 'VTSFM_FORECAST_LIMITS', 'VTSFM_FORECAST_BATCH_ROWS',
-                    'VTSFM_MOIRAI_ATTENTION', 'VTSFM_CONTINUOUS_BATCHING', 'VLLM_PLUGINS',
+                    'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'VTSFM_CONTINUOUS_BATCHING', 'VLLM_PLUGINS',
                     'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE'):
             if key in plugin:
                 env[key] = plugin[key]
         if args.adapter == 'moirai2':
             settings['attention'] = 'univariate' if engine == MOIRAI_UNIVARIATE_ENGINE else 'upstream'
             env['VTSFM_MOIRAI_ATTENTION'] = settings['attention']
+        if args.adapter == 'timesfm25':
+            settings['timesfm_flip_layout'] = env['VTSFM_TIMESFM_FLIP_LAYOUT']
         for key in TRACE_VARIABLES:
             env.pop(key, None)
         if '--no-async-scheduling' not in command:
@@ -503,7 +505,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         launch_keys = ('VTSFM_CONTINUOUS_BATCHING', 'VTSFM_FORECAST_EXECUTION', 'VTSFM_PRECISION',
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
                        'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
-                       'VTSFM_MOIRAI_ATTENTION')
+                       'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')

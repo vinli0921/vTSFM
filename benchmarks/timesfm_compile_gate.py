@@ -21,7 +21,7 @@ from benchmarks.model_evaluation import QUANTILES, signal_cases
 from benchmarks.run import GpuMonitor, OwnedProcesses
 from benchmarks.timesfm_graph_http import _GuardedMonitor, _reference
 from benchmarks.timesfm_native_kv import _source_metadata, _write
-from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, COMPILE_SCOPES, FLIP_LAYOUT_ENV
+from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, COMPILE_SCOPES, FLIP_LAYOUT_ENV, flip_layout
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,7 +155,7 @@ def run(args):
             for key in (COMPILE_SCOPE_ENV, 'VTSFM_CONTINUOUS_BATCHING', 'VTSFM_TIMESFM_FORECAST_MODE'):
                 env.pop(key, None)
             # Use the same flip geometry in the eager control and compiled runs.
-            env.setdefault(FLIP_LAYOUT_ENV, 'packed')
+            result['timesfm_flip_layout'] = env[FLIP_LAYOUT_ENV] = args.flip_layout
             _reference(args, owner, monitor, cases, env)
             result['reference_sha256'] = hashlib.sha256((args.output / 'native-reference.json').read_bytes()).hexdigest()
             result['cases_sha256'] = hashlib.sha256((args.output / 'cases.json').read_bytes()).hexdigest()
@@ -207,6 +207,12 @@ def main():
     parser.add_argument('--warm', type=int, default=3)
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    try:
+        execution = 'eager' if args.scope in ('eager', 'positioned-eager') else 'compile'
+        settings = {**os.environ, COMPILE_SCOPE_ENV: args.scope}
+        args.flip_layout = flip_layout(settings, 'fp32', execution=execution)
+    except ValueError as error:
+        parser.error(str(error))
     args.output = args.output.resolve()
     if (args.data_dir is None and not args.retained) or args.warm < 1 or args.startup_timeout <= 0:
         parser.error('Select prepared signals and/or retained shapes, positive warm calls and positive timeout')

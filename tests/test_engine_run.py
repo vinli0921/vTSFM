@@ -1,6 +1,7 @@
 """CPU checks for evidence written by the cross-engine benchmark runner."""
 
 import base64
+from contextlib import nullcontext
 import json
 import struct
 import sys
@@ -9,6 +10,24 @@ from types import SimpleNamespace
 import pytest
 
 from benchmarks.engines import run
+
+
+@pytest.mark.parametrize('layout', [None, 'packed', 'split'])
+def test_prevent_replaying_a_timesfm_export_with_another_projection_layout(monkeypatch, tmp_path, layout):
+    from benchmarks.engines.exports import ExportedForecaster, MANIFEST_FILE
+    from vtsfm.adapters import get_adapter
+
+    spec = get_adapter('timesfm25')
+    manifest = dict(format='torchscript-trace', adapter='timesfm25', precision='fp32',
+                    model_id=spec.model_id, model_revision=spec.model_revision,
+                    geometry=[1, 2048, 96], torch='2', cuda='13', device='cuda:0',
+                    atol=1e-4, rtol=1e-4)
+    if layout is not None:
+        manifest['timesfm_flip_layout'] = layout
+    (tmp_path / MANIFEST_FILE).write_text(json.dumps(manifest))
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(__version__='2', version=SimpleNamespace(cuda='13')))
+    with pytest.raises(ValueError, match='timesfm_flip_layout'):
+        ExportedForecaster('timesfm25', tmp_path)
 
 
 def test_trace_reload_rejects_a_parameter_on_another_gpu(monkeypatch):
@@ -106,18 +125,21 @@ def test_experimental_arms_refuse_incompatible_configuration(monkeypatch, capsys
     assert error in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('engine,expected_attention', [
-    ('vtsfm-whole', 'upstream'),
-    ('vtsfm-moirai-univariate', 'univariate'),
+@pytest.mark.parametrize('adapter,engine,setting,variable,expected', [
+    ('moirai2', 'vtsfm-whole', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'upstream'),
+    ('moirai2', 'vtsfm-moirai-univariate', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'univariate'),
+    ('timesfm25', 'vtsfm-whole', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+    ('timesfm25', 'vtsfm-continuous', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
 ])
-def test_run_http_propagates_moirai_attention_to_env_and_server_json(
-    tmp_path, monkeypatch, engine, expected_attention,
+def test_run_http_records_the_launched_model_policy(
+    tmp_path, monkeypatch, adapter, engine, setting, variable, expected,
 ):
     from benchmarks import run as benchmarks_run
 
     # Ambient Moirai attention must not leak into the opposite arm.
-    ambient = 'univariate' if expected_attention == 'upstream' else 'upstream'
+    ambient = 'univariate' if expected == 'upstream' else 'upstream'
     monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
+    monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
     captured = {}
 
     class FakeOwner:
@@ -135,6 +157,8 @@ def test_run_http_propagates_moirai_attention_to_env_and_server_json(
             captured['env'] = dict(env)
             return SimpleNamespace(pid=4321)
 
+    listener = SimpleNamespace(bind=lambda address: None, getsockname=lambda: ('127.0.0.1', 18579))
+    monkeypatch.setattr(run, 'socket', SimpleNamespace(socket=lambda: nullcontext(listener)))
     monkeypatch.setattr(run, 'EngineProcesses', FakeOwner)
     monkeypatch.setattr(run, 'ServingMonitor', lambda mon, child: SimpleNamespace(
         verify=lambda: None, used=lambda: 1024, checks=1, conflicts=[],
@@ -147,7 +171,7 @@ def test_run_http_propagates_moirai_attention_to_env_and_server_json(
     monkeypatch.setattr(benchmarks_run, 'ensure_worker_gpu', lambda *args, **kwargs: None)
 
     args = SimpleNamespace(
-        adapter='moirai2', gpu=0, payload_form='json', diagnostic=False, nsys=None,
+        adapter=adapter, gpu=0, payload_form='json', diagnostic=False, nsys=None,
         startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
@@ -156,10 +180,10 @@ def test_run_http_propagates_moirai_attention_to_env_and_server_json(
                           reference={}, number=1)
 
     assert record['status'] == 'passed'
-    assert captured['env']['VTSFM_MOIRAI_ATTENTION'] == expected_attention
+    assert captured['env'][variable] == expected
     server_json = json.loads((directory / 'server.json').read_text())
-    assert server_json['settings']['attention'] == expected_attention
-    assert server_json['settings']['launch_environment']['VTSFM_MOIRAI_ATTENTION'] == expected_attention
+    assert server_json['settings'][setting] == expected
+    assert server_json['settings']['launch_environment'][variable] == expected
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])
