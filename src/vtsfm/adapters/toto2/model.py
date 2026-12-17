@@ -6,11 +6,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vtsfm.adapters.multimodal import ForecastInputBuilder, ForecastMultiModalProcessor, ForecastProcessingInfo
 from vtsfm.adapters.pooling import ForecastModel
 from vtsfm.compilation import execution_mode
+from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_configuration
 
 from .graph_config import (
-    GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
+    FUSED_GRAPH_ROWS, FUSED_GRAPH_SLOTS, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
     parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from .runtime import TotoRuntime
@@ -52,6 +53,15 @@ class VTSFMTotoForForecasting(ForecastModel):
                     or vllm_config.parallel_config.data_parallel_size != 1
                     or vllm_config.lora_config is not None or vllm_config.weight_transfer_config is not None):
                 raise ValueError('Toto CUDA graphs require synchronous V1 pooling with fixed weights and no sleep mode')
+            if shape == 'fused':
+                parallel = vllm_config.parallel_config
+                if (vllm_config.scheduler_config.max_num_seqs != FUSED_GRAPH_SLOTS
+                        or os.environ.get(FORECAST_BATCH_ROWS_ENV) != str(FUSED_GRAPH_ROWS)
+                        or model_config.runner_type != 'pooling' or parallel.worker_cls != 'vtsfm.worker.ForecastWorker'
+                        or parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1
+                        or vllm_config.speculative_config is not None):
+                    raise ValueError('Toto fused CUDA graphs require ForecastWorker on one GPU, '
+                                     'four slots and a 16-row fusion limit')
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if shape is not None:
             from .graph_serving import TotoForecastGraph

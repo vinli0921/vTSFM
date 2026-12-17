@@ -70,10 +70,12 @@ def toto_model_class(monkeypatch):
 
 def _toto_graph_vllm_config():
     return SimpleNamespace(
-        model_config=SimpleNamespace(enforce_eager=True, enable_sleep_mode=False),
-        scheduler_config=SimpleNamespace(async_scheduling=False),
+        model_config=SimpleNamespace(enforce_eager=True, enable_sleep_mode=False, runner_type='pooling'),
+        scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=4),
         use_v2_model_runner=False,
-        parallel_config=SimpleNamespace(data_parallel_size=1),
+        parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=1, pipeline_parallel_size=1,
+                                        worker_cls='vtsfm.worker.ForecastWorker'),
+        speculative_config=None,
         lora_config=None,
         weight_transfer_config=None,
     )
@@ -88,6 +90,30 @@ def _set_valid_graph_env(monkeypatch):
     monkeypatch.setenv(PRECISION_ENV, 'fp32')
     monkeypatch.setenv(TF32_OVERRIDE_ENV, '0')
     monkeypatch.setenv(EXECUTION_ENV, 'eager')
+
+
+def test_toto_worker_checks_fused_graph_settings_before_loading_model(monkeypatch, toto_model_class):
+    from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
+    from vtsfm.config import FORECAST_BATCH_ROWS_ENV
+
+    model_cls, init_calls = toto_model_class
+    _set_valid_graph_env(monkeypatch)
+    monkeypatch.setenv(GRAPH_SHAPE_ENV, 'fused')
+    config = _toto_graph_vllm_config()
+    monkeypatch.setenv(FORECAST_BATCH_ROWS_ENV, '2')
+    with pytest.raises(ValueError, match='fused'):
+        model_cls(vllm_config=config)
+    monkeypatch.setenv(FORECAST_BATCH_ROWS_ENV, '16')
+    config.scheduler_config.max_num_seqs = 1
+    with pytest.raises(ValueError, match='fused'):
+        model_cls(vllm_config=config)
+    config.scheduler_config.max_num_seqs = 4
+    config.parallel_config.worker_cls = 'auto'
+    with pytest.raises(ValueError, match='fused'):
+        model_cls(vllm_config=config)
+    assert not init_calls
+    model = model_cls(vllm_config=_toto_graph_vllm_config())
+    assert model.runtime.fixed_forecast.shape == 'fused'
 
 
 @pytest.mark.parametrize('override, match', [
@@ -127,21 +153,26 @@ def test_toto_model_init_accepts_unset_or_stride_aware_graph_scaling(
 @pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get('VTSFM_RUN_TOTO_GRAPH_HTTP') != '1',
                     reason='Run on an idle A100 with VTSFM_RUN_TOTO_GRAPH_HTTP=1')
-def test_toto_graph_survives_multiblock_eager_fallback_and_fused_requests(gpu, tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode, rows, width, horizon, captures', [
+    ('2,64,800', 2, 64, 800, 1),
+    ('fused', 1, 2048, 96, 4),
+])
+def test_toto_graph_survives_multiblock_eager_fallback_and_fused_requests(
+        gpu, tmp_path, monkeypatch, mode, rows, width, horizon, captures):
     from model_integration_support import compare_response
     from model_serving_support import save_json
     from test_model_admission import _bounded_calls, _case, _empty, _measure, _native, _post, _rpc, _server, _wave
     from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS, forecast_cost
     from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
 
-    monkeypatch.setenv(GRAPH_SHAPE_ENV, '2,64,800')
-    matched = _case('matched', (64, 64), -1., horizon=800)
+    monkeypatch.setenv(GRAPH_SHAPE_ENV, mode)
+    matched = _case('matched', (width,) * rows, -1., horizon=horizon)
     max_shape = (16, 8192, 1024)
     maximum = _case('maximum', (max_shape[1],) * max_shape[0], 0.25, horizon=max_shape[2], quantiles=(.5,))
-    parts = {name: _case(name, (64,), offset, horizon=800) for name, offset in (('a', -2.), ('b', 3.))}
+    parts = {name: _case(name, (width,), offset, horizon=horizon) for name, offset in (('a', -2.), ('b', 3.))}
     cases = {'matched': matched, 'maximum': maximum, **parts}
     references = _native(tmp_path / 'native', gpu, 'toto2', cases)
-    record = {'graph_shape': [2, 64, 800], 'fallback_shape': max_shape, 'parity': []}
+    record = {'graph_shape': [rows, width, horizon], 'fallback_shape': max_shape, 'parity': []}
 
     def compare(label, predictions):
         parity = compare_response({'data': {'predictions': predictions}},
@@ -163,7 +194,7 @@ def test_toto_graph_survives_multiblock_eager_fallback_and_fused_requests(gpu, t
             compare(label, predictions)
         record['state'] = _empty(server)
         record['route'] = _rpc(control, url, 'bench_toto_forecast')
-        assert record['route']['capture_attempts'] == 1
+        assert record['route']['capture_attempts'] == captures
         assert record['route']['graph_replays'] == 3
         assert record['route']['fallbacks'] == 1
     save_json(tmp_path / 'toto-graph-evidence.json', record)

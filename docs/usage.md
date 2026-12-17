@@ -221,16 +221,29 @@ four-row dense CUDA Graph path in PR #113 captures at startup and replays a
 fixed forecast. Ragged and off-shape calls use eager execution while the graph
 stays resident. Enable one mode per worker. [PR #113 setup and A100 results](https://github.com/vinli0921/vTSFM/pull/113)
 
-Toto also supports an experimental fixed-shape CUDA graph in its vLLM worker.
+For Toto requests with 2,048 history points and 96 forecast steps, use
+experimental fused replay to serve one client and concurrent clients with
+the same worker.
+
+```bash
+./scripts/serve.sh --adapter toto2 --toto-forecast-graph fused --port 8001
+```
+
+The worker enables four slots and a 16-row fusion limit. At startup it
+captures a separate CUDA graph for each batch size from one to four rows.
+It replays the graph that matches the actual row count. Larger batches,
+other context widths and other horizons run eagerly.
+
+To capture only one shape and use less graph memory, specify its dimensions.
 
 ```bash
 ./scripts/serve.sh --adapter toto2 --toto-forecast-graph 5 512 96 --port 8001
 ```
 
 The three values are the series count, context width, and forecast horizon.
-The worker captures one FP32 graph at startup and uses eager execution for other
-shapes. The same `/pooling` schema accepts ragged histories if the widest
-history still matches the captured width. The graph uses stride-aware unit
+The worker captures one graph at startup and runs other shapes eagerly.
+Both modes accept ragged histories through `/pooling`. The widest history
+determines the context width. Each graph uses FP32 and stride-aware unit
 scaling with TF32 disabled. Its private CUDA memory stays resident until
 worker shutdown, including during eager fallback. The graph uses the default
 numerical admission ceiling and supports tighter request limits.

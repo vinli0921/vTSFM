@@ -727,6 +727,57 @@ def test_timesfm_chiller_graph_requires_the_fixed_request_row_count(tmp_path):
                            timesfm_forecast_shape=(5, 512, 96), forecast_limits=str(limits))
 
 
+@pytest.mark.parametrize('args, shape, slots', [
+    (['fused'], 'fused', '4'),
+    (['1', '2048', '96'], '1,2048,96', '1'),
+])
+def test_toto_graph_dry_run(monkeypatch, capsys, args, shape, slots):
+    from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
+    from vtsfm.cli import main
+
+    monkeypatch.setenv(GRAPH_SHAPE_ENV, '5,512,96')
+    main(['serve', '--adapter', 'toto2', '--toto-forecast-graph', *args, '--dry-run'])
+    result = json.loads(capsys.readouterr().out)
+    command, env = result['command'], result['environment']
+    assert command[command.index('--max-num-seqs') + 1] == slots
+    assert env[GRAPH_SHAPE_ENV] == shape
+    assert env.get('VTSFM_FORECAST_BATCH_ROWS') == ('16' if shape == 'fused' else None)
+    assert '--no-async-scheduling' in command
+
+
+@pytest.mark.parametrize('settings,reason', [
+    ({'max_num_seqs': 1}, 'four slots'),
+    ({'forecast_batch_rows': 4}, 'four slots'),
+    ({'forecast_precision': 'tf32'}, 'eager FP32'),
+    ({'continuous_batching': True}, 'continuous-batching'),
+    ({'forecast_execution': 'compile'}, 'eager FP32'),
+])
+def test_toto_fused_graph_rejects_incompatible_settings(settings, reason):
+    from vtsfm.cli import build_vllm_command
+
+    with pytest.raises(ValueError, match=reason):
+        build_vllm_command(adapter='toto2', toto_forecast_graph='fused', **settings)
+
+
+def test_toto_fused_graph_checks_execution_capacity_for_single_row_requests(tmp_path, monkeypatch):
+    from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(GRAPH_SHAPE_ENV, 'fused')
+    limits = tmp_path / 'limits.json'
+    options = dict(adapter='toto2', max_num_seqs=4, forecast_batch_rows=16, forecast_limits=limits)
+    limits.write_text(json.dumps({'max_request_rows': 1, 'max_execution_rows': 4}))
+    _, env = build_vllm_command(**options)
+    assert env[GRAPH_SHAPE_ENV] == 'fused'
+    for override, reason in [
+            ({'max_context': 2047}, 'context 2048'), ({'max_horizon': 95}, 'horizon 96'),
+            ({'max_execution_rows': 3}, 'four execution rows'),
+            ({'max_execution_work': 4 * 67**2 - 1}, 'four execution rows')]:
+        limits.write_text(json.dumps({'max_request_rows': 1, **override}))
+        with pytest.raises(ValueError, match=reason):
+            build_vllm_command(**options)
+
+
 def test_toto_graph_is_opt_in_and_configures_the_existing_worker(monkeypatch):
     from vtsfm.cli import build_vllm_command
     from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
