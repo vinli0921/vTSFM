@@ -11,7 +11,7 @@ from vtsfm.execution import ExecutionResult, PreparedBatch
 from vtsfm.precision import PRECISION_ENV, configure_precision
 from vtsfm.stepping import CONTINUOUS_ENV
 
-from .spec import FORECAST_SETTINGS, MODEL_ID, MODEL_REVISION, MOIRAI2, resolve_attention_config
+from .spec import FORECAST_SETTINGS, MIXED_GRAPH_HORIZON, MODEL_ID, MODEL_REVISION, MOIRAI2, resolve_attention_config
 
 
 class _InferenceMoiraiForecast(Moirai2Forecast):
@@ -100,7 +100,19 @@ class MoiraiRuntime:
         if not (padding | (observed & torch.isfinite(context))).all():
             raise ValueError('Moirai execution requires finite, fully observed histories after left padding')
 
-        quantiles = self._forecast_by_length(context, observed, padding, key.prediction_length, lengths)
+        horizon = key.prediction_length
+        graph = getattr(self, 'fixed_forecast', None)
+        if graph is not None and graph.mixed and horizon == MIXED_GRAPH_HORIZON and len(batch.requests) > 1:
+            # A larger GEMM can change rounding across 16 recursive rounds.
+            # Keep each client's native row count even when slots share a batch.
+            parts = []
+            for part in batch.plan.request_slices:
+                rows = slice(part.start, part.stop)
+                parts.append(self._forecast_by_length(
+                    context[rows], observed[rows], padding[rows], horizon, lengths[rows]))
+            quantiles = torch.cat(parts)
+        else:
+            quantiles = self._forecast_by_length(context, observed, padding, horizon, lengths)
         channels = [FORECAST_SETTINGS.quantiles.index(level) for level in key.quantile_levels]
         return ExecutionResult(batch, quantiles[:, channels])
 

@@ -525,7 +525,7 @@ def test_forecast_graph_replay_and_fallback_across_streams(moirai):
 
 @pytest.mark.gpu
 @requires_moirai
-def test_mixed_graph_routes_fused_requests_and_skips_padding(moirai):
+def test_mixed_graph_preserves_client_rows_and_skips_padding(moirai):
     """Compare each captured batch with native Moirai and check the split outputs."""
     from vtsfm.adapters.moirai2.forecast_graph import MoiraiForecastGraph
 
@@ -537,25 +537,24 @@ def test_mixed_graph_routes_fused_requests_and_skips_padding(moirai):
     runtime.fixed_forecast = owner
     try:
         owner.warm(runtime)
-        batches = [execute(moirai, *requests[:n]).split() for n in range(1, 5)]
+        batch = execute(moirai, *requests).split()
+        singles = {n: runtime.forecast(nan_padded(moirai, histories[:n]), 1024) for n in (4, 6, 8)}
         ragged = [histories[0][1:], histories[1]]
         padded = runtime.forecast(nan_padded(moirai, ragged), 1024)
         changed = runtime.forecast(nan_padded(moirai, histories[-2:]), 1024)
         route = owner.snapshot()
-        assert route['capture_attempts'] == 4 and route['graph_replays'] == 5
+        assert route['capture_attempts'] == 4 and route['graph_replays'] == 8
         assert route['replays_by_shape'] == {
-            '2x512x1024': 2, '4x512x1024': 1, '6x512x1024': 1, '8x512x1024': 1}
+            '2x512x1024': 5, '4x512x1024': 1, '6x512x1024': 1, '8x512x1024': 1}
         assert route['fallbacks'] == 1 and route['fallback_rows'] == 2
     finally:
         runtime.fixed_forecast = None
         owner.close()
 
-    separate = [official(moirai, histories[i:i + 2], 1024) for i in range(0, 8, 2)]
-    for rows, batch in zip((2, 4, 6, 8), batches, strict=True):
-        expected = official(moirai, histories[:rows], 1024)
-        for i in range(0, rows, 2):
-            assert_forecast(batch[str(i)].values, expected[i:i + 2], moirai)
-            assert_forecast(batch[str(i)].values, separate[i // 2], moirai)
+    for i in range(0, 8, 2):
+        assert_forecast(batch[str(i)].values, official(moirai, histories[i:i + 2], 1024), moirai)
+    for rows, forecast in singles.items():
+        assert_forecast(forecast, official(moirai, histories[:rows], 1024), moirai)
     assert_forecast(changed, official(moirai, histories[-2:], 1024), moirai)
     assert_forecast(padded, isolated(moirai, ragged, 1024), moirai)
 

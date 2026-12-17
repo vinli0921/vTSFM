@@ -179,9 +179,10 @@ eight rows per model call.
 
 The worker captures four graphs at startup, one each for 2, 4, 6 and 8
 rows. Each graph runs all 16 decoder rounds and their quantile reductions.
-The worker can fuse adjacent compatible requests. It uses eager execution
-for other shapes and for padded histories. A replay counter counts model
-calls. A single call can serve more than one request.
+The worker keeps the original row count of each 1,024-step request.
+Combining clients in one matrix multiplication can change rounding across
+16 rounds. Shorter forecasts can still share calls. The worker uses eager
+execution for other shapes and for padded histories.
 
 Both modes require synchronous FP32 execution on one GPU with fixed
 weights and TF32 disabled. Leave block scheduling off. The mixed mode

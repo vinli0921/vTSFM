@@ -918,7 +918,7 @@ def test_moirai_mixed_graph_dry_run(monkeypatch, capsys, attention):
     assert env[MOIRAI_ATTENTION_ENV] == attention
 
 
-def test_moirai_mixed_graph_checks_request_and_fused_batch_limits(monkeypatch, tmp_path):
+def test_moirai_mixed_graph_checks_all_capture_limits(monkeypatch, tmp_path):
     from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV
     from vtsfm.cli import build_vllm_command
 
@@ -929,11 +929,8 @@ def test_moirai_mixed_graph_checks_request_and_fused_batch_limits(monkeypatch, t
     policy.write_text(json.dumps({'max_horizon': 512}))
     with pytest.raises(ValueError, match='horizon 1024 exceeds limit'):
         build_vllm_command(adapter='moirai2', forecast_limits=policy)
-    # A two-row request can use each slot, with eight rows in the fused call.
-    policy.write_text(json.dumps({'max_request_rows': 2}))
-    build_vllm_command(adapter='moirai2', forecast_limits=policy)
-    policy.write_text(json.dumps({'max_request_rows': 2, 'max_execution_rows': 6}))
-    with pytest.raises(ValueError, match='eight execution rows'):
+    policy.write_text(json.dumps({'max_request_rows': 6}))
+    with pytest.raises(ValueError, match='request rows 8 exceeds limit'):
         build_vllm_command(adapter='moirai2', forecast_limits=policy)
 
 

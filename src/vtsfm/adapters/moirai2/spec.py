@@ -14,7 +14,8 @@ MODEL_REVISION = '30f43ff08c8494f4943ae1521e9d4e94a0fbb389'
 BLOCK_GRAPH_ENV = 'VTSFM_EXPERIMENTAL_MOIRAI_BLOCK_GRAPH'
 FORECAST_GRAPH_ENV = 'VTSFM_MOIRAI_FORECAST_GRAPH'
 FORECAST_GRAPH_SHAPE = (5, 512, 96)
-MIXED_GRAPH_SHAPES = tuple((rows, 512, 1024) for rows in (2, 4, 6, 8))
+MIXED_GRAPH_HORIZON = 1024
+MIXED_GRAPH_SHAPES = tuple((rows, 512, MIXED_GRAPH_HORIZON) for rows in (2, 4, 6, 8))
 MIXED_GRAPH_SLOTS = 4
 MIXED_GRAPH_ROWS = MIXED_GRAPH_SHAPES[-1][0]
 FORECAST_SETTINGS = ForecastSettings(
@@ -71,11 +72,8 @@ def validate_forecast_graph_admission(limits, *, mixed=False):
         if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
             raise ValueError(f'Moirai CUDA graphs require the default numerical admission ceiling ({field.name})')
     if mixed:
-        # One request has two rows. The largest fused call has eight.
-        limits.validate_request(forecast_cost(*MIXED_GRAPH_SHAPES[0]))
-        cost = forecast_cost(*MIXED_GRAPH_SHAPES[-1])
-        if limits.execution_row_cap(cost.work_units // cost.rows) < cost.rows:
-            raise ValueError('Moirai mixed CUDA graphs require capacity for eight execution rows at C512/H1024')
+        # Keep the default row ceiling for all four resident captures.
+        limits.validate_request(forecast_cost(*MIXED_GRAPH_SHAPES[-1]))
     else:
         limits.validate_request(forecast_cost(*FORECAST_GRAPH_SHAPE))
 
