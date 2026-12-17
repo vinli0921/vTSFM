@@ -865,7 +865,7 @@ def test_moirai_whole_graph_environment_is_strict_and_adapter_specific(monkeypat
     with pytest.raises(ValueError, match='univariate'):
         build_vllm_command(adapter='moirai2')
     monkeypatch.setenv(FORECAST_GRAPH_ENV, 'true')
-    with pytest.raises(ValueError, match=f'{FORECAST_GRAPH_ENV} must be 0 or 1'):
+    with pytest.raises(ValueError, match=f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed'):
         build_vllm_command(adapter='moirai2')
 
 
@@ -899,3 +899,50 @@ def test_moirai_whole_graph_preserves_admission_limits(tmp_path):
         build_vllm_command(**options)
     policy.write_text(json.dumps({'max_request_rows': 5, 'max_context': 512, 'max_horizon': 96}))
     build_vllm_command(**options)
+
+
+@pytest.mark.parametrize('attention', ['univariate', 'upstream'])
+def test_moirai_mixed_graph_dry_run(monkeypatch, capsys, attention):
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV, MOIRAI_ATTENTION_ENV
+    from vtsfm.cli import main
+
+    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, attention)
+    main(['serve', '--adapter', 'moirai2', '--moirai-forecast-graph', 'mixed', '--dry-run'])
+    result = json.loads(capsys.readouterr().out)
+    command, env = result['command'], result['environment']
+    assert command[command.index('--max-num-seqs') + 1] == '4'
+    assert '--no-async-scheduling' in command and '--enforce-eager' in command
+    assert env[FORECAST_GRAPH_ENV] == 'mixed'
+    assert env['VTSFM_FORECAST_BATCH_ROWS'] == '8'
+    assert env['VTSFM_PRECISION'] == 'fp32' and env['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert env[MOIRAI_ATTENTION_ENV] == attention
+
+
+def test_moirai_mixed_graph_checks_request_and_fused_batch_limits(monkeypatch, tmp_path):
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'mixed')
+    _, env = build_vllm_command(adapter='moirai2')
+    assert env[FORECAST_GRAPH_ENV] == 'mixed' and env['VTSFM_FORECAST_BATCH_ROWS'] == '8'
+    policy = tmp_path / 'limits.json'
+    policy.write_text(json.dumps({'max_horizon': 512}))
+    with pytest.raises(ValueError, match='horizon 1024 exceeds limit'):
+        build_vllm_command(adapter='moirai2', forecast_limits=policy)
+    # A two-row request can use each slot, with eight rows in the fused call.
+    policy.write_text(json.dumps({'max_request_rows': 2}))
+    build_vllm_command(adapter='moirai2', forecast_limits=policy)
+    policy.write_text(json.dumps({'max_request_rows': 2, 'max_execution_rows': 6}))
+    with pytest.raises(ValueError, match='eight execution rows'):
+        build_vllm_command(adapter='moirai2', forecast_limits=policy)
+
+
+@pytest.mark.parametrize('settings', [
+    {'max_num_seqs': 1}, {'forecast_batch_rows': 4}, {'continuous_batching': True},
+    {'forecast_execution': 'compile'}, {'forecast_precision': 'tf32'}, {'forecast_precision': 'bf16'},
+])
+def test_moirai_mixed_graph_rejects_incompatible_modes(settings):
+    from vtsfm.cli import build_vllm_command
+
+    with pytest.raises(ValueError, match='Moirai mixed CUDA graphs'):
+        build_vllm_command(adapter='moirai2', moirai_forecast_graph='mixed', **settings)

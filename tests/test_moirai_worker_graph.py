@@ -89,7 +89,7 @@ def test_graph_worker_rejects_incompatible_execution_before_load(worker, monkeyp
 def test_graph_worker_owns_one_graph(worker):
     model, config, _, graph = worker
     instance = model(vllm_config=config)
-    graph.assert_called_once_with()
+    graph.assert_called_once_with(mixed=False)
     owner = graph.return_value
     assert instance.runtime.fixed_forecast is owner
     owner.warm.assert_not_called()
@@ -110,3 +110,25 @@ def test_eager_worker_skips_graph(worker, monkeypatch):
         'mode': 'eager', 'calls': 0, 'capture_attempts': 0, 'graph_replays': 0, 'fallbacks': 0}
     instance.close_fixed_forecast()
     graph.assert_not_called()
+
+
+def test_mixed_graph_worker_accepts_upstream_attention(worker, monkeypatch):
+    model, config, _, graph = worker
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'mixed')
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'upstream')
+    monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', '8')
+    config.scheduler_config.max_num_seqs = 4
+    instance = model(vllm_config=config)
+    graph.assert_called_once_with(mixed=True)
+    assert instance.runtime.fixed_forecast is graph.return_value
+
+
+@pytest.mark.parametrize('slots, rows', [(1, '8'), (4, '0'), (4, '16')])
+def test_mixed_graph_worker_rejects_wrong_scheduling_limits_before_load(worker, monkeypatch, slots, rows):
+    model, config, load, _ = worker
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'mixed')
+    monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', rows)
+    config.scheduler_config.max_num_seqs = slots
+    with pytest.raises(ValueError, match='Moirai .*CUDA graphs'):
+        model(vllm_config=config)
+    load.assert_not_called()

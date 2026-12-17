@@ -17,7 +17,7 @@ from vtsfm.config import (
 from vtsfm.adapters import get_adapter, list_adapters
 from vtsfm.adapters.moirai2.spec import (
     BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, FORECAST_GRAPH_ENV as MOIRAI_FORECAST_GRAPH_ENV,
-    MOIRAI_ATTENTION_ENV, forecast_graph_enabled as moirai_forecast_graph_enabled,
+    MIXED_GRAPH_ROWS, MIXED_GRAPH_SLOTS, MOIRAI_ATTENTION_ENV, forecast_graph_mode as moirai_graph_mode,
     resolve_attention_config, validate_forecast_graph_admission,
 )
 from vtsfm.adapters.timesfm25.spec import (
@@ -81,15 +81,22 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        timesfm_forecast_shape: tuple[int, int, int] | None = None,
                        timesfm_eager_patch_stats: bool = False,
                        toto_forecast_graph: tuple[int, int, int] | None = None,
-                       moirai_forecast_graph: bool = False,
+                       moirai_forecast_graph: bool | str = False,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
     if selected.name == 'moirai2' and not moirai_forecast_graph:
-        moirai_forecast_graph = moirai_forecast_graph_enabled()
+        moirai_forecast_graph = moirai_graph_mode()
     if moirai_forecast_graph:
         if selected.name != 'moirai2' or backend != 'vtsfm':
             raise ValueError('--moirai-forecast-graph applies to Moirai through the vTSFM backend')
-        if continuous_batching or forecast_batch_rows is not None or max_num_seqs not in (None, 1):
+        if moirai_forecast_graph == 'mixed':
+            if continuous_batching or max_num_seqs not in (None, MIXED_GRAPH_SLOTS) or forecast_batch_rows not in (
+                    None, MIXED_GRAPH_ROWS):
+                raise ValueError('Moirai mixed CUDA graphs require four slots, eight batch rows and no blocks')
+            max_num_seqs, forecast_batch_rows = MIXED_GRAPH_SLOTS, MIXED_GRAPH_ROWS
+        elif moirai_forecast_graph not in (True, 'fixed'):
+            raise ValueError('--moirai-forecast-graph requires fixed or mixed')
+        elif continuous_batching or forecast_batch_rows is not None or max_num_seqs not in (None, 1):
             raise ValueError('--moirai-forecast-graph requires one scheduled request without blocks or fusion')
     if toto_forecast_graph is None and selected.name == 'toto2':
         toto_forecast_graph = os.environ.get(GRAPH_SHAPE_ENV)
@@ -180,7 +187,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         # Keep custom capacity profiles on their measured path unless the
         # caller explicitly selects another attention implementation.
         if moirai_forecast_graph:
-            environment[MOIRAI_FORECAST_GRAPH_ENV] = '1'
+            environment[MOIRAI_FORECAST_GRAPH_ENV] = 'mixed' if moirai_forecast_graph == 'mixed' else '1'
         elif forecast_limits is not None:
             environment.setdefault(MOIRAI_ATTENTION_ENV, 'upstream')
         environment[MOIRAI_ATTENTION_ENV], forecast_precision = resolve_attention_config(
@@ -268,7 +275,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if toto_graph_shape is not None:
             validate_graph_shape(toto_graph_shape, limits)
         if moirai_forecast_graph:
-            validate_forecast_graph_admission(limits)
+            validate_forecast_graph_admission(limits, mixed=moirai_forecast_graph == 'mixed')
         slots = int(command[command.index('--max-num-seqs') + 1])
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
@@ -368,8 +375,8 @@ def main(argv: list[str] | None = None) -> int:
                        help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--toto-forecast-graph', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
                        help='Opt in to one Toto/vtsfm CUDA graph; other forecast shapes run eager')
-    serve.add_argument('--moirai-forecast-graph', action='store_true',
-                       help='Replay Moirai B5/C512/H96 as one CUDA graph. Other shapes run eager.')
+    serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed'),
+                       help='Replay Moirai B5/C512/H96 (fixed) or B2/4/6/8 C512/H1024 (mixed, four slots).')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
                        help='Select FP32, TF32 matmuls, or native BF16 (Toto/Moirai)')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,

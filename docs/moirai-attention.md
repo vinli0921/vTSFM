@@ -167,6 +167,29 @@ the worker uses eager execution and the same history-length groups as native
 inference. On Chiller 6, shortening one history to 511 points exposed an
 FP32 rounding error in another row when all five ran together.
 
+### Mixed bursts
+
+Use the mixed mode when long requests have complete 512-point histories
+and a horizon of 1,024. It enables four scheduling slots and a limit of
+eight rows per model call.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph mixed
+```
+
+The worker captures four graphs at startup, one each for 2, 4, 6 and 8
+rows. Each graph runs all 16 decoder rounds and their quantile reductions.
+The worker can fuse adjacent compatible requests. It uses eager execution
+for other shapes and for padded histories. A replay counter counts model
+calls. A single call can serve more than one request.
+
+Both modes require synchronous FP32 execution on one GPU with fixed
+weights and TF32 disabled. Leave block scheduling off. The mixed mode
+uses optimized univariate attention by default. Set
+`VTSFM_MOIRAI_ATTENTION=upstream` for a comparison with block replay.
+Measure startup and peak GPU memory separately from warm throughput.
+The four resident graphs cost more memory than a single graph.
+
 ### Reproduce the HTTP comparison
 
 Prepare the [pinned AssetOps signals](model-integration.md#assetops-signals)
