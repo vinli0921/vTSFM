@@ -212,8 +212,8 @@ def test_moirai_native_precision_rotary_tables_match_cpu_construction_on_cuda(pr
                     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('precision', ['bf16', 'tf32'])
-def test_reduced_precision_ragged_serving_preserves_native_batch_geometry(monkeypatch, precision):
+@pytest.mark.parametrize('precision', ['fp32', 'bf16', 'tf32'])
+def test_ragged_serving_preserves_native_batch_geometry(monkeypatch, precision):
     """CPU outputs can hide CUDA rounding changes, so compare decoder inputs too."""
     torch = pytest.importorskip('torch')
     np = pytest.importorskip('numpy')
@@ -225,7 +225,7 @@ def test_reduced_precision_ragged_serving_preserves_native_batch_geometry(monkey
     from vtsfm.adapters.moirai2.runtime import MoiraiRuntime
 
     monkeypatch.setenv('VTSFM_PRECISION', precision)
-    monkeypatch.setenv('NVIDIA_TF32_OVERRIDE', '0' if precision == 'bf16' else '1')
+    monkeypatch.setenv('NVIDIA_TF32_OVERRIDE', '1' if precision == 'tf32' else '0')
     config = dict(d_model=64, d_ff=128, num_layers=1, patch_size=16,
                   num_predict_token=4, max_seq_len=64, attn_dropout_p=0.0,
                   dropout_p=0.0, scaling=True)

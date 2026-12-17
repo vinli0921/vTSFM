@@ -83,7 +83,7 @@ The prepared interfaces have different rules.
   KV cache and uses the median forecast for continuation.
 - **Moirai** accepts different lengths. It distinguishes padding from gaps
   and rejects gaps because this path omits native causal mean imputation.
-  BF16 and TF32 execution group rows by true length. After the first
+  FP32, BF16 and TF32 group rows by true length. After the first
   64 points, the decoder continues all nine quantile trajectories.
 
 ### Work and memory limits

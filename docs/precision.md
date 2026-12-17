@@ -68,11 +68,13 @@ Toto's sinh/sorting/median feedback and Moirai's recursive nine-trajectory
 quantile reduction. SDPA retains its native accumulation behavior. Moirai uses
 the tensor forecast path from #10; no forecast loop or attention kernel is copied.
 
-Moirai BF16 and TF32 group rows by their original history length, matching the native
-reference's batch geometry. Mixed padded batches can otherwise change CUDA
-BF16/TF32 rounding. Outputs retain their original row order and histories stay on
-the device. The live tensor entrypoint synchronizes only integer length metadata;
-prepared execution reuses the known lengths. FP32 batching is unchanged.
+Moirai groups unequal histories by their original lengths in FP32, BF16 and
+TF32. This matches the native reference. Padding one history can change
+CUDA rounding in the other rows. The worker copies only length metadata
+to the host and returns forecasts in the original order. Prepared execution
+reuses the supplied lengths. [Whole-forecast replay](moirai-attention.md#whole-forecast-replay)
+requires five complete histories of 512 points and a 96-step horizon.
+
 Moirai BF16 and TF32 require upstream attention. See the
 [Moirai settings matrix](compiled-execution.md#moirai-attention-and-precision).
 

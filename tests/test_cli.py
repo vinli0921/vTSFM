@@ -828,3 +828,74 @@ def test_toto_graph_preserves_its_admission_ceiling(tmp_path):
     build_vllm_command(**options, toto_forecast_graph=(5, 256, 96))
     with pytest.raises(ValueError, match='graph shape exceeds the numerical admission limits'):
         build_vllm_command(**options, toto_forecast_graph=(5, 512, 96))
+
+
+def test_moirai_whole_graph_dry_run(monkeypatch, capsys):
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV, MOIRAI_ATTENTION_ENV
+    from vtsfm.cli import build_vllm_command, main
+
+    monkeypatch.delenv(FORECAST_GRAPH_ENV, raising=False)
+    _, default = build_vllm_command(adapter='moirai2')
+    assert FORECAST_GRAPH_ENV not in default
+
+    main(['serve', '--adapter', 'moirai2', '--moirai-forecast-graph', '--dry-run'])
+    result = json.loads(capsys.readouterr().out)
+    command, env = result['command'], result['environment']
+    assert env[FORECAST_GRAPH_ENV] == '1'
+    assert env[MOIRAI_ATTENTION_ENV] == 'univariate'
+    assert env['VTSFM_PRECISION'] == 'fp32' and env['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert env['VTSFM_FORECAST_EXECUTION'] == 'eager'
+    assert command[command.index('--max-num-seqs') + 1] == '1'
+    assert '--no-async-scheduling' in command and '--enforce-eager' in command
+    assert 'vtsfm.worker.ForecastWorker' in command
+
+
+def test_moirai_whole_graph_environment_is_strict_and_adapter_specific(monkeypatch):
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV, MOIRAI_ATTENTION_ENV, resolve_attention_config
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, '1')
+    _, env = build_vllm_command(adapter='moirai2')
+    assert env[FORECAST_GRAPH_ENV] == '1'
+    _, other = build_vllm_command(adapter='toto2')
+    assert FORECAST_GRAPH_ENV not in other
+    with pytest.raises(ValueError, match='independent'):
+        resolve_attention_config('eager', 'fp32', {FORECAST_GRAPH_ENV: '1', 'VTSFM_FORECAST_BATCH_ROWS': '5'})
+    monkeypatch.setenv(MOIRAI_ATTENTION_ENV, 'upstream')
+    with pytest.raises(ValueError, match='univariate'):
+        build_vllm_command(adapter='moirai2')
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'true')
+    with pytest.raises(ValueError, match=f'{FORECAST_GRAPH_ENV} must be 0 or 1'):
+        build_vllm_command(adapter='moirai2')
+
+
+@pytest.mark.parametrize('settings, reason', [
+    ({'adapter': 'toto2'}, 'applies to Moirai'),
+    ({'backend': 'upstream'}, 'vTSFM backend'),
+    ({'max_num_seqs': 2}, 'one scheduled request'),
+    ({'forecast_batch_rows': 5}, 'without blocks or fusion'),
+    ({'continuous_batching': True}, 'without blocks or fusion'),
+    ({'forecast_execution': 'compile'}, 'eager FP32'),
+    ({'forecast_precision': 'tf32'}, 'eager FP32'),
+    ({'forecast_precision': 'bf16'}, 'eager FP32'),
+])
+def test_moirai_whole_graph_rejects_incompatible_modes(settings, reason):
+    from vtsfm.cli import build_vllm_command
+
+    with pytest.raises(ValueError, match=reason):
+        build_vllm_command(**({'adapter': 'moirai2', 'moirai_forecast_graph': True} | settings))
+
+
+def test_moirai_whole_graph_preserves_admission_limits(tmp_path):
+    from vtsfm.cli import build_vllm_command
+
+    policy = tmp_path / 'limits.json'
+    options = dict(adapter='moirai2', moirai_forecast_graph=True, forecast_limits=policy)
+    policy.write_text(json.dumps({'max_scheduled_requests': 5}))
+    with pytest.raises(ValueError, match='default numerical admission ceiling'):
+        build_vllm_command(**options)
+    policy.write_text(json.dumps({'max_context': 256}))
+    with pytest.raises(ValueError, match='context 512 exceeds limit'):
+        build_vllm_command(**options)
+    policy.write_text(json.dumps({'max_request_rows': 5, 'max_context': 512, 'max_horizon': 96}))
+    build_vllm_command(**options)

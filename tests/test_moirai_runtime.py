@@ -473,6 +473,58 @@ def test_forecast_a_b_a_has_no_stale_state(moirai):
 
 @pytest.mark.gpu
 @requires_moirai
+def test_forecast_graph_replay_and_fallback_across_streams(moirai):
+    """Replay only fully observed B5/C512/H96 requests and preserve earlier outputs."""
+    import torch
+
+    from vtsfm.adapters.moirai2.forecast_graph import MoiraiForecastGraph
+
+    runtime = moirai.runtime
+    a = [signal(512, row / 3) for row in range(5)]
+    b = [signal(512, 3 + row / 3) for row in range(5)]
+    ragged = [a[0][1:], *a[1:]]
+    inputs = nan_padded(moirai, a)
+    other = nan_padded(moirai, b)
+    owner = MoiraiForecastGraph()
+    assert runtime.fixed_forecast is None
+    runtime.fixed_forecast = owner
+    try:
+        owner.warm(runtime)
+        owner.warm(runtime)
+        first = runtime.forecast(inputs, 96)
+        caller = torch.cuda.current_stream(moirai.device)
+        stream = torch.cuda.Stream(device=moirai.device)
+        stream.wait_stream(caller)
+        with torch.cuda.stream(stream):
+            second = runtime.forecast(other, 96)
+        caller.wait_stream(stream)
+
+        # Padding preserves the captured tensor shape. A different horizon
+        # changes the forecast shape even though the input is identical.
+        padded = runtime.forecast(nan_padded(moirai, ragged), 96)
+        shorter = runtime.forecast(inputs, 95)
+        again = runtime.forecast(inputs, 96)
+        route = owner.snapshot()
+        assert route['capture_attempts'] == 1 and route['setup'] is not None
+        assert route['graph_replays'] == 3 and route['fallbacks'] == 2
+    finally:
+        runtime.fixed_forecast = None
+        owner.close()
+        owner.close()
+
+    expected = official(moirai, a, 96)
+    assert_forecast(first, expected, moirai)
+    assert_forecast(second, official(moirai, b, 96), moirai)
+    assert_forecast(again, expected, moirai)
+    assert first.data_ptr() != again.data_ptr()
+    # Native inference groups the four complete histories in one call.
+    expected_ragged = torch.cat([official(moirai, ragged[:1], 96), official(moirai, ragged[1:], 96)])
+    assert_forecast(padded, expected_ragged, moirai)
+    assert_forecast(shorter, official(moirai, a, 95), moirai)
+
+
+@pytest.mark.gpu
+@requires_moirai
 def test_forecast_stays_on_device_and_keeps_input(moirai, monkeypatch):
     """Ragged and recursive, so padding, masks and recursion all run guarded."""
     import torch

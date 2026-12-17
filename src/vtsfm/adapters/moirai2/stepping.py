@@ -20,6 +20,14 @@ from .spec import BLOCK_GRAPH_ENV
 _FORWARD_SHA256 = 'eb826593fd54756927e4e15a5bab8dce97c43e905ca8dc2ce8520bea82d2a086'
 
 
+def validate_decoder(model):
+    if hashlib.sha256(inspect.getsource(Moirai2Forecast.forward).encode()).hexdigest() != _FORWARD_SHA256:
+        raise RuntimeError('Moirai forecast implementation changed; revalidate the pinned block recurrence')
+    if (model.patch_size != PATCH_SIZE or model.num_predict_token * PATCH_SIZE != OUTPUT_BLOCK_SIZE
+            or tuple(model.quantile_levels) != tuple(i / 10 for i in range(1, 10))):
+        raise ValueError('Moirai block mode requires the pinned 16-point patch and nine-quantile decoder')
+
+
 @dataclass
 class LengthGroup:
     indices: tuple[int, ...]
@@ -27,6 +35,31 @@ class LengthGroup:
     prediction_tokens: int
     inputs: tuple
     output: torch.Tensor
+
+    def advance(self, model, round_index, quantiles, predictions=None):
+        """Decode one group for either a scheduled block or a whole forecast."""
+        if predictions is None:
+            predictions = model(*self.inputs, training_mode=False)
+        per_call = model.num_predict_token
+        start = round_index * per_call
+        count = min(per_call, self.prediction_tokens - start)
+        absolute = self.context_tokens + start
+        # Recursive rounds add a trajectory axis after the row axis in
+        # [rows, future patches, quantiles, points per patch].
+        block = predictions[..., absolute - 1, :].unflatten(-1, (per_call, 9, PATCH_SIZE))[..., :count, :, :]
+        if round_index:
+            candidates = block.permute(0, 2, 1, 3, 4).flatten(2, 3)
+            block = torch.quantile(candidates, quantiles, dim=2).permute(1, 2, 0, 3)
+        self.output[:, start:start + count].copy_(block)
+        if start + count == self.prediction_tokens:
+            self.inputs = ()
+            return
+        if not round_index:
+            # Clone only the targets and prediction masks. Later rounds write to both.
+            expanded = tuple(field.unsqueeze(1).expand(-1, 9, *field.shape[1:]) for field in self.inputs)
+            self.inputs = (expanded[0].clone(), *expanded[1:5], expanded[5].clone())
+        self.inputs[0][:, :, absolute:absolute + count].copy_(block.transpose(1, 2))
+        self.inputs[5][:, :, absolute:absolute + count] = False
 
 
 @dataclass
@@ -66,12 +99,7 @@ class MoiraiStepper:
                 or execution_mode() != 'eager' or os.environ.get('NVIDIA_TF32_OVERRIDE') == '1'
                 or torch.backends.cuda.matmul.allow_tf32):
             raise ValueError('Moirai block mode requires eager FP32 and upstream attention')
-        if hashlib.sha256(inspect.getsource(Moirai2Forecast.forward).encode()).hexdigest() != _FORWARD_SHA256:
-            raise RuntimeError('Moirai forecast implementation changed; revalidate the pinned block recurrence')
-        model = runtime.model
-        if (model.patch_size != PATCH_SIZE or model.num_predict_token * PATCH_SIZE != self.block_size
-                or tuple(model.quantile_levels) != tuple(i / 10 for i in range(1, 10))):
-            raise ValueError('Moirai block mode requires the pinned 16-point patch and nine-quantile decoder')
+        validate_decoder(runtime.model)
         self.runtime = runtime
         self.quantiles = None
         self.graph_enabled = block_graph_enabled(BLOCK_GRAPH_ENV)
@@ -150,28 +178,7 @@ class MoiraiStepper:
 
                 self.block_graph = RecursiveBlockGraph(model, group.inputs)
             predictions = self.block_graph.try_run(group.inputs)
-        if predictions is None:
-            predictions = model(*group.inputs, training_mode=False)
-        per_call = self.runtime.model.num_predict_token
-        start = round_index * per_call
-        count = min(per_call, group.prediction_tokens - start)
-        absolute = group.context_tokens + start
-        # Recursive rounds add a trajectory axis after the row axis in
-        # [rows, future patches, quantiles, points per patch].
-        block = predictions[..., absolute - 1, :].unflatten(-1, (per_call, 9, PATCH_SIZE))[..., :count, :, :]
-        if round_index:
-            candidates = block.permute(0, 2, 1, 3, 4).flatten(2, 3)
-            block = torch.quantile(candidates, self.quantiles, dim=2).permute(1, 2, 0, 3)
-        group.output[:, start:start + count].copy_(block)
-        if start + count == group.prediction_tokens:
-            group.inputs = ()
-            return
-        if not round_index:
-            # Clone only the targets and prediction masks. Later rounds write to both.
-            expanded = tuple(field.unsqueeze(1).expand(-1, 9, *field.shape[1:]) for field in group.inputs)
-            group.inputs = (expanded[0].clone(), *expanded[1:5], expanded[5].clone())
-        group.inputs[0][:, :, absolute:absolute + count].copy_(block.transpose(1, 2))
-        group.inputs[5][:, :, absolute:absolute + count] = False
+        group.advance(model, round_index, self.quantiles, predictions)
 
     def model_call_work(self, states):
         return sum(len(group.indices) * (9 if state.blocks_done else 1)
