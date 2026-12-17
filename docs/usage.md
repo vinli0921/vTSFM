@@ -234,6 +234,13 @@ captures a separate CUDA graph for each batch size from one to four rows.
 It replays the graph that matches the actual row count. Larger batches,
 other context widths and other horizons run eagerly.
 
+Each batch size has its own CUDA stream and memory pool. The worker lock
+orders launches on the CPU. Work from different callers can still overlap
+on the GPU. [Sharing a pool](https://docs.pytorch.org/docs/2.14/notes/cuda.html#sharing-memory-across-captures)
+would require preventing that overlap. See the
+[Toto replay comparison](#reproduce-the-toto-replay-comparison) for the
+benchmark settings.
+
 To capture only one shape and use less graph memory, specify its dimensions.
 
 ```bash
@@ -281,6 +288,37 @@ Use `--profile accuracy` for forecast scoring. [Model integration guide](model-i
 neural compilation. Eager execution stays the default. See
 [compiled execution](compiled-execution.md) for the native numerical
 boundaries, manual validation commands and remaining qualification work.
+
+## Reproduce the Toto replay comparison
+
+Use a clean checkout, the [Toto environment](model-integration.md), a cached
+checkpoint and an idle GPU. Set `chiller_file` to the pinned
+[Chiller 6 file](../benchmarks/engines/workloads.py) from IBM AssetOpsBench.
+Choose new output paths for each run.
+
+```bash
+export PYTHONPATH=src:tests:.
+.venv-toto2/bin/python -m benchmarks.engines.workloads --adapter toto2 \
+  --chiller-file "$chiller_file" --out results/toto-cases.json
+.venv-toto2/bin/python -m benchmarks.toto_replay_http --gpu 0 \
+  --cases results/toto-cases.json --output results/toto-replay
+```
+
+The [comparison driver](../benchmarks/toto_replay_http.py) runs native
+FastAPI (`fastapi`), eager fusion (`vtsfm`), fixed one-row (`graph1`),
+fixed four-row (`graph`) and one-to-four-row replay (`fused`). All vTSFM
+runs use four slots and a 16-row limit. Each server handles W1 with one
+client, then W3 at 10, 20, 40, 80, 160 and 320 arrivals/s. Three rounds
+rotate server order. Each point has three warmups and 100 timed requests.
+Use `--smoke` for a short functional check.
+
+The driver checks all nine quantiles against native FP32 at
+`atol=rtol=1e-4`. In `summary.json`, throughput includes queue drain.
+Latency pools individual replies from submission (W1) or scheduled
+arrival (W3). Each request contains one series, so a four-row replay
+serves four requests. The driver subtracts warmup counters and checks
+each captured size. The separate `benchmarks.toto_graph_http` probe
+checks one fixed shape, changed inputs and eager fallback.
 
 ## Reproduce the Chronos-2 comparison
 

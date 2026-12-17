@@ -460,10 +460,14 @@ def native_pass(args, output, workloads, cases, model, monitor):
             settings=metadata, points=points, ownership=dict(checks=guarded.checks, foreign_processes=guarded.conflicts)))
 
 
-def run_http(args, engine, directory, monitor, cases, workloads, model, reference, number):
+def run_http(args, engine, directory, monitor, cases, workloads, model, reference, number, *,
+             toto_forecast_graph=None):
     import requests
     from benchmarks.run import memory, ensure_worker_gpu
     from vtsfm.cli import build_vllm_command
+
+    if toto_forecast_graph is not None and (engine != 'vtsfm-whole' or args.adapter != 'toto2'):
+        raise ValueError('Toto replay requires the Toto whole-forecast engine')
 
     directory.mkdir()
     monitor.assert_idle()
@@ -486,7 +490,15 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         continuous = engine == 'vtsfm-continuous'
         command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
             max_num_seqs=4, forecast_batch_rows=cap, forecast_queue_limit=128,
-            continuous_batching=continuous, forecast_execution='eager', forecast_precision='fp32')
+            continuous_batching=continuous, forecast_execution='eager', forecast_precision='fp32',
+            toto_forecast_graph=toto_forecast_graph)
+        if toto_forecast_graph is not None:
+            from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
+            from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
+
+            env[GRAPH_SHAPE_ENV] = plugin[GRAPH_SHAPE_ENV]
+            env[UNIT_SCALING_ENV] = plugin[UNIT_SCALING_ENV]
+            settings['toto_forecast_graph'] = env[GRAPH_SHAPE_ENV]
         for key in ('VTSFM_ADAPTER', 'VTSFM_FORECAST_LIMITS', 'VTSFM_FORECAST_BATCH_ROWS',
                     'VTSFM_MOIRAI_ATTENTION', 'VTSFM_CONTINUOUS_BATCHING', 'VLLM_PLUGINS',
                     'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE'):
@@ -576,7 +588,12 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
 
             def stats(reset):
                 if engine in (*VTSFM_ENGINES, 'ray'):
-                    return memory(control, url, 'vllm', 'reset' if reset else 'stats')
+                    counters = memory(control, url, 'vllm', 'reset' if reset else 'stats')
+                    if toto_forecast_graph is not None:
+                        from benchmarks.toto_graph_http import _route
+
+                        counters['graph'] = _route(control, url)
+                    return counters
                 if engine == 'fastapi':
                     response = control.get(url + '/issue51/memory', params={'reset': str(reset).lower()}, timeout=15)
                     response.raise_for_status()
