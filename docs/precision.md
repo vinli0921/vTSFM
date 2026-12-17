@@ -26,10 +26,10 @@ modes. CLI discovery, help and dry-runs stay CPU-safe.
 ## TimesFM independent forecasts
 
 Independent eager TimesFM forecasts use [native projection sizes](timesfm-full-graph.md#serving-with-strict-native-parity)
-and select FP32 by default. The CLI sets `NVIDIA_TF32_OVERRIDE=0` for the
-worker. For a direct launch without a precision setting, unset
-`NVIDIA_TF32_OVERRIDE` or set it to `0`. The worker rejects
-`NVIDIA_TF32_OVERRIDE=1` at startup.
+in FP32 and TF32. The default is FP32 with `NVIDIA_TF32_OVERRIDE=0`.
+With `--forecast-precision tf32`, the launcher sets `NVIDIA_TF32_OVERRIDE=1`
+and the worker keeps TF32 enabled for both signs. Compare this mode with
+native TimesFM running in TF32. The four-slot limit still applies.
 
 ## Toto inference unit scaling
 

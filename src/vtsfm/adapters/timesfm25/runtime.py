@@ -41,10 +41,10 @@ class TimesFMRuntime:
                                        continuous=os.environ.get(CONTINUOUS_ENV) == '1',
                                        graph=FORECAST_MODE_ENV in os.environ,
                                        scope=scope, layout=self.flip_layout)
-        self.precision = configure_precision(
-            'timesfm25',
-            'fp32' if self.eager_patch_statistics or scope != 'core' or self.flip_layout != 'packed' else None,
-        )
+        precision = os.environ.get(PRECISION_ENV)
+        if precision is None and (self.eager_patch_statistics or scope != 'core' or self.flip_layout != 'packed'):
+            precision = 'fp32'
+        self.precision = configure_precision('timesfm25', precision)
         self.model = timesfm.TimesFM_2p5_200M_torch(torch_compile=False).model
         if self.flip_layout == 'split-linear':
             self._split_linear_rows = _install_split_linear(self.model)

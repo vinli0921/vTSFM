@@ -159,8 +159,12 @@ def test_timesfm_default_batches_attention_with_native_projections(timesfm_nativ
     if torch.cuda.get_device_capability(timesfm_native.device) != (8, 0):
         pytest.skip('The split-linear fast path requires SM80')
     monkeypatch.delenv(FLIP_LAYOUT_ENV, raising=False)
+    precision = timesfm_native.metadata()['runtime']['precision']
+    monkeypatch.setenv('VTSFM_PRECISION', precision)
     runtime = _timesfm_runtime(timesfm_native)
     assert runtime.flip_layout == 'split-linear'
+    assert runtime.precision == precision
+    assert torch.backends.cuda.matmul.allow_tf32 == (precision == 'tf32')
     first = next(layer for layer in runtime.model.tokenizer.modules() if isinstance(layer, torch.nn.Linear))
     decode, linear = runtime.model.decode, F.linear
     calls, projections = [], []

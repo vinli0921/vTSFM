@@ -186,7 +186,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             if timesfm_forecast_mode is not None:
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
             forecast_precision = 'fp32'
-        if layout != 'packed':
+        if layout != 'packed' and forecast_precision is None:
             forecast_precision = 'fp32'
     else:
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)

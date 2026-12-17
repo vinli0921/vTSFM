@@ -45,7 +45,7 @@ not aliases of the graph's reusable output.
 
 ## Serving with strict native parity
 
-Independent eager FP32 forecasts use `split-linear` by default. On SM80,
+Independent eager forecasts use `split-linear` in FP32 and TF32. On SM80,
 one decode runs attention over both signs. Each linear layer processes
 each sign at the native batch size, including during autoregressive steps.
 For one to three series, hidden-state RMS normalization also runs per sign
@@ -72,13 +72,13 @@ decodes. The runtime selects the path before it starts decoding.
 ./scripts/serve.sh --adapter timesfm25
 ```
 
-Set `VTSFM_TIMESFM_FLIP_LAYOUT=split` to always run two decodes.
+In FP32, set `VTSFM_TIMESFM_FLIP_LAYOUT=split` to always run two decodes.
 If the two-decode fallback is too slow for your inputs, set
 `VTSFM_TIMESFM_FLIP_LAYOUT=packed` to restore the previous single decode.
-Packed projections can change FP32 rounding enough to exceed the native
+Packed projections can change rounding enough to exceed the native
 parity tolerance.
 
-Cross-request fusion, block scheduling, compilation, TF32, fixed graphs and
+Cross-request fusion, block scheduling, compilation, fixed graphs and
 fused patch statistics keep their own execution rules.
 
 ### Shape coverage on the HPML A100
@@ -100,6 +100,18 @@ split, the same sweep missed 31 values at B1/C2048/H1024 and five at
 B3/C128/H96. A layer trace showed that hidden-state RMS normalization
 could change rounding on four-patch blocks. Splitting that operation for
 the affected sizes removed the differences without splitting attention.
+
+With TF32 enabled on both sides, the same 194 inputs matched native
+TF32 exactly with `split-linear`. Packed projections missed 423,536 of
+1,565,856 values at the same tolerance across 156 inputs.
+
+Run the TF32 checkpoint sweep in a fresh process on an idle A100.
+
+```bash
+VTSFM_TEST_ADAPTER=timesfm25 VTSFM_TEST_PRECISION=tf32 NVIDIA_TF32_OVERRIDE=1 \
+  .venv-timesfm25/bin/python -m pytest -q tests/test_forecast_runtime.py \
+  -k test_timesfm_default_batches_attention_with_native_projections
+```
 
 The checkpoint test in `tests/test_forecast_runtime.py` checks all enabled
 shapes on a separate synthetic input. It verifies one decode, two
