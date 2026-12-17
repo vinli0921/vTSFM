@@ -109,11 +109,17 @@ For Moirai:
 ```
 
 Use `--adapter timesfm25` with the first file and `--adapter moirai2` with the
-Moirai file. The wider TimesFM profile requires the core scope and packed
-flips. The fusion command above selects packed flips. For independent
-requests, set `VTSFM_TIMESFM_FLIP_LAYOUT=packed` to use 16 slots. The
-[default split-linear path](timesfm-full-graph.md#serving-with-strict-native-parity),
-fixed forecast modes and fused eager patch statistics retain the four-slot ceiling.
+Moirai file. TimesFM uses [split-linear](timesfm-full-graph.md#serving-with-strict-native-parity)
+for both independent and fused requests. To enable the wider profile, keep
+the core scope and the default flip layout. Fixed graphs, positioned runs,
+fused patch statistics and the explicit two-decode control retain the
+four-slot ceiling.
+
+The HPML A100 probe with 16 concurrent TimesFM requests used 16 series,
+8,192 context points and 1,024 forecast steps per request. The worker
+peaked at 3.68 GiB allocated and 4.48 GiB reserved. NVML sampled 5.51 GiB
+of device memory in use. This probe exercised bounded model calls on
+the split-linear path.
 
 TimesFM and Toto admit up to 16 rows per request and Moirai up to eight. All
 three can fuse 16 compatible
@@ -124,7 +130,6 @@ To qualify the same profile with the admission suite, set
 `VTSFM_FORECAST_LIMITS="$(cat limits.json)"`, `VTSFM_PRECISION=fp32`,
 `VTSFM_FORECAST_EXECUTION=eager`, and `NVIDIA_TF32_OVERRIDE=0` before running
 the adapter's command under [measurement and reproduction](#measurement-and-reproduction).
-For the 16-slot TimesFM check, also export `VTSFM_TIMESFM_FLIP_LAYOUT=packed`.
 
 ## Work and memory accounting
 
@@ -273,8 +278,8 @@ TimesFM revision `1d952420fba87f3c6dee4f240de0f1a0fbc790e3`:
 | 16 series, C8192, H1024 | 2.42 GiB | 2.72 GiB | 3.74 GiB |
 | Four maximum requests in one forward, four bounded model calls | 2.43 GiB | 2.72 GiB | 3.74 GiB |
 
-The packed layout from #52 decodes the normal and flipped passes as one
-`[x; -x]` call, so both passes' decode caches and activations are live at once.
+The former packed layout from #52 decoded the normal and flipped passes as one
+`[x; -x]` call, so both passes' decode caches and activations were live at once.
 The same suite on an RTX A6000 (November 16, 2026; driver 575.57.08 with the
 CUDA 13.0 compat libraries, otherwise the stack above) reproduced the rows above
 on the previous two-call code (2.43 / 2.72 / 3.64 GiB for the 16-series row).

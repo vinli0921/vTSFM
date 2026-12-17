@@ -5,13 +5,15 @@ import threading
 
 import torch
 
-from .graph_config import CHILLER_GRAPH_SHAPE, FORECAST_GRAPH_SHAPE, FUSED_GRAPH_SHAPE
+from .graph_config import FORECAST_GRAPH_SHAPE, FUSED_GRAPH_SHAPE
 
 
 class ServingFixedForecast:
     def __init__(self, mode, shape=FORECAST_GRAPH_SHAPE):
         self.mode, self.shape = mode, shape
-        self.split_flips = shape == CHILLER_GRAPH_SHAPE
+        # W3 captures four independent singleton projections per sign. Other
+        # graphs capture one request with all its series in the same projection.
+        self.request_rows = (1,) * shape[0] if shape == FUSED_GRAPH_SHAPE else (shape[0],)
         self.backend, execution = mode.split('-')
         self.capture = execution == 'graph'
         self.owner = None
@@ -19,15 +21,17 @@ class ServingFixedForecast:
         self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
         self.lock = threading.Lock()
 
-    def try_forecast(self, context, horizon, *, prevalidated=False):
+    def try_forecast(self, context, horizon, *, prevalidated=False, request_rows=None):
         """Run a matching forecast or return ``None`` for eager fallback."""
         with self.lock:
             rows, width = context.shape
             fixed_rows, fixed_width, fixed_horizon = self.shape
             valid_rows = 1 <= rows <= fixed_rows if self.shape == FUSED_GRAPH_SHAPE else rows == fixed_rows
+            partition = (rows,) if request_rows is None else request_rows
             # Left NaNs mark ragged histories. Use the ordinary decoder even
             # when the padded width matches the fixed shape.
-            if (not valid_rows or (width, horizon) != (fixed_width, fixed_horizon)
+            if (not valid_rows or partition != self.request_rows[:rows]
+                    or (width, horizon) != (fixed_width, fixed_horizon)
                     or (not prevalidated and not torch.isfinite(context).all())):
                 self.fallbacks += 1
                 return None
@@ -68,7 +72,7 @@ class ServingFixedForecast:
         rows, context_length, horizon = self.shape
         context = torch.zeros((rows, context_length), dtype=parameter.dtype, device=parameter.device)
         self.owner = FixedForecast(runtime, context, horizon, backend=self.backend, capture=self.capture,
-                                   split_flips=self.split_flips)
+                                   request_rows=self.request_rows)
         self.setup = dict(self.owner.setup, free_bytes_before=free_bytes)
 
     def snapshot(self):

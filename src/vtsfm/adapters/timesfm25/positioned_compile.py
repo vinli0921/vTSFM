@@ -3,11 +3,8 @@
 from vtsfm.compilation import compile_method
 
 from .block_decode import block_decode_forward
+from .sign_batch import WIDER_INDUCTOR_OPTIONS, native_arithmetic
 from .stepping import TimesFMStepper
-
-
-# Preserve default Inductor fusion while keeping explicit CUDA graphs separate.
-INDUCTOR_OPTIONS = {'triton.cudagraphs': False}
 
 
 class PositionedForecast(TimesFMStepper):
@@ -18,7 +15,8 @@ class PositionedForecast(TimesFMStepper):
         if compiled:
             # Prefill always writes at position zero. Compile it once per input
             # shape. Run decode eagerly to avoid compiling each write position.
-            compile_method(self, '_prefill_forward', inductor_options=INDUCTOR_OPTIONS)
+            compile_method(self, '_prefill_forward', native_arithmetic(self.model),
+                           inductor_options=WIDER_INDUCTOR_OPTIONS)
 
     def _forward(self, inputs, masks, caches, positions, *, prefill):
         return block_decode_forward(self.model, inputs, masks, caches, positions,
@@ -31,8 +29,9 @@ class PositionedForecast(TimesFMStepper):
     def _block_decode_forward(self, states, inputs, masks, cache_groups, positions):
         return self._forward(inputs, masks, cache_groups, positions, prefill=False)
 
-    def run(self, context, observed, horizon):
-        state = self.initialize(context.masked_fill(~observed, float('nan')), horizon)
+    def run(self, context, observed, horizon, *, request_rows=None):
+        state = self.initialize(context.masked_fill(~observed, float('nan')), horizon,
+                                request_rows=request_rows)
         try:
             self.prefill([state])
             while not self.complete(state):

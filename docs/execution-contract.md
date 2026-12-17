@@ -75,8 +75,10 @@ The prepared interfaces have different rules.
 
 - **TimesFM** requires equal lengths and finite observations after padding.
   Its outer normalization includes zero padding to the next 32-point patch.
-  A wider batch can change that normalization. Only the packed sign layout
-  supports multiple requests per call.
+  A wider context can change that normalization. Multiple requests require
+  `split-linear`. Each projection uses one request's original row count
+  for each sign. If any request fails the [whole-forecast shape check](timesfm-full-graph.md#serving-with-strict-native-parity),
+  the ordinary decoder runs each request separately with two sign passes.
 - **Toto** requires equal history lengths. It removes excess left padding
   and replaces masked values with zero. Each row has one variate so that
   attention cannot mix independent series. The native decoder manages the

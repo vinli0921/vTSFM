@@ -8,7 +8,7 @@ import pytest
 torch = pytest.importorskip('torch')
 pytest.importorskip('timesfm')
 
-from test_timesfm_block_decode import _clone_caches, _new_caches, tiny_model  # noqa: E402
+from test_timesfm_block_decode import _clone_caches, _new_caches, tiny_model, tiny_runtime  # noqa: E402
 from vtsfm.adapters.timesfm25.block_decode import block_decode_forward  # noqa: E402
 
 
@@ -71,7 +71,6 @@ def test_prefill_checks_full_query_capacity_before_cache_mutation(model):
 
 
 def test_paged_graph_freezes_one_prefill_plan_for_both_signs(monkeypatch):
-    from types import SimpleNamespace
 
     from vtsfm.adapters.timesfm25 import full_graph
 
@@ -92,7 +91,7 @@ def test_paged_graph_freezes_one_prefill_plan_for_both_signs(monkeypatch):
 
     monkeypatch.setattr(full_graph._PagedStepper, '_arena_type', PlanArena)
     model = tiny_model()
-    with full_graph._PagedStepper(SimpleNamespace(model=model), rows=2, patches=3, horizon=257) as stepper:
+    with full_graph._PagedStepper(tiny_runtime(model), rows=2, patches=3, horizon=257) as stepper:
         routes = stepper.identities[0] + stepper.identities[1]
         assert len(set(routes)) == 4
         assert stepper.arena.plans == [(routes, 0, 3), (routes, 3, 4), (routes, 7, 4)]
@@ -104,11 +103,10 @@ def test_paged_graph_freezes_one_prefill_plan_for_both_signs(monkeypatch):
 
 @torch.inference_mode()
 def test_dense_graph_control_preserves_historical_layerwise_counter_updates(model):
-    from types import SimpleNamespace
     from torch.utils._python_dispatch import TorchDispatchMode
     from vtsfm.adapters.timesfm25.full_graph import _DenseStepper
 
-    stepper = _DenseStepper(SimpleNamespace(model=model))
+    stepper = _DenseStepper(tiny_runtime(model))
     state = stepper.initialize(torch.linspace(-1, 1, 64).reshape(1, 64), 257)
     stepper.prefill([state])
     counter_ptrs = {cache.next_index.data_ptr() for stream in state.passes for cache in stream.caches}
@@ -127,4 +125,36 @@ def test_dense_graph_control_preserves_historical_layerwise_counter_updates(mode
     for stream in state.passes:
         for cache in stream.caches:
             torch.testing.assert_close(cache.next_index, torch.tensor([6], dtype=torch.int32))
+    stepper.release(state)
+
+
+@pytest.mark.parametrize('request_rows', [None, (1, 1, 1, 1), (2, 1, 1)])
+@torch.inference_mode()
+def test_dense_graph_and_positioned_projections_keep_request_boundaries(model, monkeypatch, request_rows):
+    from torch.nn import functional as F
+    from vtsfm.adapters.timesfm25.full_graph import _DenseStepper
+    from vtsfm.adapters.timesfm25.positioned_compile import PositionedForecast
+
+    runtime = tiny_runtime(model)
+    first = next(module for module in model.tokenizer.modules() if isinstance(module, torch.nn.Linear))
+    linear, calls = F.linear, []
+
+    def project(inputs, weight, bias=None):
+        if weight is first.weight:
+            calls.append(inputs.shape[0])
+        return linear(inputs, weight, bias)
+
+    monkeypatch.setattr(F, 'linear', project)
+    context = torch.linspace(-2, 3, 4 * 128).reshape(4, 128)
+    expected = list(request_rows or (4,)) * 4  # Both signs at prefill and continuation.
+    stepper = _DenseStepper(runtime)
+    state = stepper.initialize(context, 129, request_rows=request_rows)
+    stepper.prefill([state])
+    stepper.advance([state])
+    assert calls == expected
+    calls.clear()
+    positioned = PositionedForecast(runtime, compiled=False)
+    result = positioned.run(context, torch.isfinite(context), 129, request_rows=request_rows)
+    assert calls == expected
+    torch.testing.assert_close(result, stepper.finalize(state))
     stepper.release(state)

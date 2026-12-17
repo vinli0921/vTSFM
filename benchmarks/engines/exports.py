@@ -19,6 +19,7 @@ OUTPUT_SHAPE = (1, 9, HORIZON)
 TOLERANCE = 1e-4
 MODEL_FILE = 'model.pt'
 MANIFEST_FILE = 'artifact.json'
+TIMESFM_TRACE_LAYOUT = 'split-linear'
 
 
 def validate_geometry(rows, contexts, horizon):
@@ -32,9 +33,11 @@ def tensor_forecaster(adapter, reference):
 
     if adapter == 'timesfm25':
         from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime
+        from vtsfm.adapters.timesfm25.sign_batch import install_split_linear
 
         runtime = TimesFMRuntime.__new__(TimesFMRuntime)
         runtime.model = reference.model
+        runtime._split_linear_rows = install_split_linear(runtime.model)
     elif adapter == 'toto2':
         from vtsfm.adapters.toto2 import fast_scaling
         from vtsfm.adapters.toto2.runtime import TotoRuntime
@@ -55,6 +58,11 @@ def tensor_forecaster(adapter, reference):
             self.model = model
 
         def forward(self, context):
+            if adapter == 'timesfm25':
+                # The exporter and loader accept only a single B1/C2048/H96
+                # request. Capture that partition before TorchScript tracing.
+                with runtime.split_linear((1,)):
+                    return runtime._forecast_body(context, torch.isfinite(context), HORIZON)
             return runtime._forecast(context, torch.isfinite(context), HORIZON)
 
     return TensorForecast(runtime.model).eval().requires_grad_(False)
@@ -181,6 +189,8 @@ class ExportedForecaster:
             'cuda': torch.version.cuda, 'device': 'cuda:0',
             'atol': TOLERANCE, 'rtol': TOLERANCE,
         }
+        if adapter == 'timesfm25':
+            checks['timesfm_flip_layout'] = TIMESFM_TRACE_LAYOUT
         for field, required in checks.items():
             if manifest.get(field) != required:
                 raise ValueError(f'TorchScript artifact {field} is {manifest.get(field)!r}, expected {required!r}')
@@ -261,6 +271,8 @@ def main():
     module = tensor_forecaster(args.adapter, native.reference)
     root = Path(__file__).resolve().parents[2]
     metadata = native.metadata()
+    if args.adapter == 'timesfm25':
+        metadata['timesfm_flip_layout'] = TIMESFM_TRACE_LAYOUT
     metadata.update(
         commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
         workload_sha256=_sha256(args.cases),

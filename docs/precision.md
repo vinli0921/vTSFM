@@ -1,8 +1,10 @@
 # Forecast precision
 
-Precision applies for the worker's lifetime. Some serving modes select FP32
-by default. The FP32 request and result formats and pinned checkpoints
-stay the same.
+Precision applies for the worker's lifetime. TimesFM defaults to FP32 with
+TF32 disabled. An explicit TF32 request keeps the
+[same projection sizes](timesfm-full-graph.md#serving-with-strict-native-parity).
+Compare its results with the pinned native model running in TF32.
+The FP32 numerical request and result formats and pinned checkpoints are unchanged.
 
 ```bash
 ./scripts/serve.sh --adapter toto2 --forecast-precision bf16

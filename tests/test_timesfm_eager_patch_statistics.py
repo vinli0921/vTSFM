@@ -68,6 +68,7 @@ def test_fused_patch_statistics_match_upstream_bits(rows, patches, device_monito
         torch.testing.assert_close(value.view(torch.int32), native.view(torch.int32), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('masked', [False, True])
 @pytest.mark.parametrize('rows,width,horizon,used_fused', [
     (1, 2048, 96, True),
     (2, 2048, 96, True),
@@ -80,17 +81,18 @@ def test_fused_patch_statistics_match_upstream_bits(rows, patches, device_monito
     (1, 512, 96, False),
 ])
 def test_opt_in_whole_forecast_preserves_parity_and_fallback(
-        runtimes, patch_calls, rows, width, horizon, used_fused):
+        runtimes, patch_calls, rows, width, horizon, used_fused, masked):
     import torch
 
     reference, candidate = runtimes
     context = _context((width,) * rows)
-    # A left mask spanning at least one full patch must preserve native positions.
-    context[0, :49] = torch.nan
+    if masked:
+        # Left padding across a patch requires independent native decodes.
+        context[0, :49] = torch.nan
     expected = reference.forecast(context, horizon)
     assert not patch_calls
     actual = candidate.forecast(context, horizon)
-    assert patch_calls == ([(rows * 2, width // 32, 32)] if used_fused else [])
+    assert patch_calls == ([(rows * 2, width // 32, 32)] if used_fused and not masked else [])
     assert actual.device == context.device and actual.shape == (rows, 9, horizon)
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
