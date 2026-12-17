@@ -184,14 +184,31 @@ Combining clients in one matrix multiplication can change rounding across
 16 rounds. Shorter forecasts can still share calls. The worker uses eager
 execution for other shapes and for padded histories.
 
-Both modes require synchronous FP32 execution on one GPU with fixed
-weights and TF32 disabled. Leave block scheduling off. The mixed mode
-uses optimized univariate attention by default. Set
+Mixed mode uses optimized univariate attention by default. Set
 `VTSFM_MOIRAI_ATTENTION=upstream` for a comparison with block replay.
-Measure startup and peak GPU memory separately from warm throughput.
-The four resident graphs cost more memory than a single graph.
 
-### Reproduce the HTTP comparison
+### Fused requests
+
+Use fused mode for 2,048-point histories and a 96-step horizon.
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph fused
+```
+
+The worker uses four scheduling slots and permits eight rows per model
+call. It captures a graph for each batch size from one to four rows.
+Partial batches replay without waiting for four rows. Larger batches,
+left-padded histories and other shapes run eagerly. Fused replay requires
+optimized univariate attention.
+
+### Requirements for all three modes
+
+Use synchronous FP32 execution on one GPU with fixed weights and TF32
+disabled. Leave block scheduling and compilation off. Measure startup and
+peak GPU memory separately from warm throughput. Mixed and fused modes
+each keep four graphs in memory, even during eager fallback.
+
+### Reproduce the fixed-mode HTTP comparison
 
 Prepare the [pinned AssetOps signals](model-integration.md#assetops-signals)
 and cache the Moirai checkpoint. Use an idle GPU. Choose a new output

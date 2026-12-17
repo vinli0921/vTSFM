@@ -77,11 +77,12 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        forecast_queue_limit: int | None = None,
                        forecast_precision: str | None = None,
                        forecast_execution: str | None = None,
+                       *,
+                       moirai_forecast_graph: bool | str = False,
                        timesfm_forecast_mode: str | None = None,
                        timesfm_forecast_shape: tuple[int, int, int] | None = None,
                        timesfm_eager_patch_stats: bool = False,
                        toto_forecast_graph: tuple[int, int, int] | None = None,
-                       moirai_forecast_graph: bool | str = False,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
     if selected.name == 'moirai2' and not moirai_forecast_graph:
@@ -368,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
                        help='Enable forecast-block scheduling for TimesFM, Toto or Moirai (default: 4 slots)')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
+    serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed', 'fused'),
+                       help='Replay Moirai B5/C512/H96 (fixed), B2/4/6/8 C512/H1024 (mixed), '
+                            'or B1–4 C2048/H96 (fused). Mixed and fused use four slots.')
     rows, context, horizon = FORECAST_GRAPH_SHAPE
     serve.add_argument('--timesfm-forecast-mode', choices=FORECAST_MODES,
                        help=f'Experimental TimesFM/vtsfm whole forecast (default: B{rows}/C{context}/H{horizon})')
@@ -377,9 +381,6 @@ def main(argv: list[str] | None = None) -> int:
                        help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--toto-forecast-graph', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
                        help='Opt in to one Toto/vtsfm CUDA graph; other forecast shapes run eager')
-    serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed', 'fused'),
-                       help='Replay Moirai B5/C512/H96 (fixed), B2/4/6/8 C512/H1024 (mixed), '
-                            'or B1–4 C2048/H96 (fused). Mixed and fused use four slots.')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
                        help='Select FP32, TF32 matmuls, or native BF16 (Toto/Moirai)')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,

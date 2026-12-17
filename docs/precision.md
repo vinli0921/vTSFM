@@ -72,8 +72,11 @@ Moirai groups unequal histories by their original lengths in FP32, BF16 and
 TF32. This matches the native reference. Padding one history can change
 CUDA rounding in the other rows. The worker copies only length metadata
 to the host and returns forecasts in the original order. Prepared execution
-reuses the supplied lengths. [Whole-forecast replay](moirai-attention.md#whole-forecast-replay)
-requires five complete histories of 512 points and a 96-step horizon.
+reuses the supplied lengths. The default eager FP32 path makes one model
+call per distinct history length. For example, histories of 511 and 512
+points need two calls. [Whole-forecast replay](moirai-attention.md#whole-forecast-replay)
+supports fixed, mixed and fused modes. Each mode requires complete histories
+of the lengths it captures. Other inputs run eagerly.
 
 Moirai BF16 and TF32 require upstream attention. See the
 [Moirai settings matrix](compiled-execution.md#moirai-attention-and-precision).
