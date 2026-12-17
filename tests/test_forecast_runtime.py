@@ -97,12 +97,11 @@ def timesfm_native():
 
 
 def _timesfm_runtime(native):
-    import torch
     from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime
 
     runtime = TimesFMRuntime({})
     runtime.model.load_state_dict(native.reference.model.state_dict())
-    runtime.model.to(device=native.device, dtype=torch.float32).eval()
+    runtime.model.to(device=native.device).eval()
     return runtime
 
 

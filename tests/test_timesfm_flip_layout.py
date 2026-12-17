@@ -12,13 +12,13 @@ from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 from vtsfm.stepping import CONTINUOUS_ENV
 
 
-@pytest.mark.parametrize('precision', [None, 'fp32'])
+@pytest.mark.parametrize('precision', [None, 'fp32', 'bf16'])
 def test_default_independent_forecast_preserves_native_projection_sizes(monkeypatch, precision):
     monkeypatch.delenv(FLIP_LAYOUT_ENV, raising=False)
     monkeypatch.setenv(TF32_OVERRIDE_ENV, '1')
     _, environment = build_vllm_command(adapter='timesfm25', forecast_precision=precision)
     assert environment.get(FLIP_LAYOUT_ENV) == 'split-linear'
-    assert environment[PRECISION_ENV] == 'fp32'
+    assert environment[PRECISION_ENV] == (precision or 'fp32')
     assert environment[TF32_OVERRIDE_ENV] == '0'
 
 
@@ -34,6 +34,23 @@ def test_independent_tf32_preserves_requested_precision(monkeypatch, layout):
     assert env[PRECISION_ENV] == 'tf32'
     assert env[TF32_OVERRIDE_ENV] == '1'
     assert resolve_adapter_limits(TIMESFM25, env).max_scheduled_requests == 4
+
+
+@pytest.mark.parametrize('options', [
+    {'forecast_execution': 'compile'},
+    {'forecast_batch_rows': 4, 'max_num_seqs': 2},
+    {'continuous_batching': True},
+    {'timesfm_eager_patch_stats': True},
+])
+def test_bf16_rejects_unqualified_execution_modes(options):
+    with pytest.raises(ValueError, match='TimesFM BF16 requires independent eager'):
+        build_vllm_command(adapter='timesfm25', forecast_precision='bf16', **options)
+
+
+@pytest.mark.parametrize('layout', ['packed', 'split'])
+def test_bf16_requires_native_projection_sizes(layout):
+    with pytest.raises(ValueError, match='split-linear'):
+        flip_layout({FLIP_LAYOUT_ENV: layout}, 'bf16', execution='eager')
 
 
 def test_cli_ignores_inherited_batch_settings_when_selecting_the_layout(monkeypatch):

@@ -39,12 +39,17 @@ def flip_layout(environment, precision, *, execution):
     from vtsfm.config import FORECAST_BATCH_ROWS_ENV
 
     independent = (
-        precision in (None, 'fp32', 'tf32')
+        precision in (None, 'fp32', 'tf32', 'bf16')
         and FORECAST_MODE_ENV not in environment
         and environment.get(CONTINUOUS_ENV) != '1'
         and environment.get(FORECAST_BATCH_ROWS_ENV, '0') == '0'
         and environment.get(COMPILE_SCOPE_ENV) not in ('positioned', 'positioned-eager')
     )
+    if precision == 'bf16' and (
+        not independent or execution != 'eager' or environment.get(EAGER_PATCH_STATS_ENV) == '1'
+        or environment.get(FLIP_LAYOUT_ENV, 'split-linear') != 'split-linear'
+    ):
+        raise ValueError('TimesFM BF16 requires independent eager whole forecasts with split-linear projections')
     # Keep each sign's native GEMM shape. Packing can change rounding.
     if FLIP_LAYOUT_ENV not in environment:
         if independent and execution == 'eager' and environment.get(EAGER_PATCH_STATS_ENV) != '1':

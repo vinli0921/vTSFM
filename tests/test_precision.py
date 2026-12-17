@@ -47,15 +47,16 @@ def test_tf32_is_explicit_and_keeps_the_fp32_transport(adapter, monkeypatch):
     assert command[command.index('--dtype') + 1] == 'float32'
 
 
-def test_toto_bf16_changes_compute_selection_not_the_wire_dtype():
-    command, environment = build_vllm_command(adapter='toto2', forecast_precision='bf16')
+@pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
+def test_bf16_changes_compute_selection_not_the_wire_dtype(adapter):
+    command, environment = build_vllm_command(adapter=adapter, forecast_precision='bf16')
     assert environment[PRECISION_ENV] == 'bf16'
     assert environment[TF32_OVERRIDE_ENV] == '0'
     assert command[command.index('--dtype') + 1] == 'float32'
 
 
 @pytest.mark.parametrize('adapter,precision', [
-    ('chronos2', 'tf32'), ('chronos2', 'bf16'), ('timesfm25', 'bf16'),
+    ('chronos2', 'tf32'), ('chronos2', 'bf16'),
     ('toto2', 'autocast'),
 ])
 def test_unsupported_modes_fail_before_starting_a_worker(adapter, precision):
@@ -104,8 +105,9 @@ def test_continuous_fp32_transport_keeps_explicit_tf32_selection_available():
 
 def test_invalid_worker_mode_does_not_import_torch(monkeypatch):
     monkeypatch.setenv(PRECISION_ENV, 'bf16')
-    with pytest.raises(ValueError, match='Toto and Moirai'):
-        configure_precision('timesfm25')
+    monkeypatch.setitem(sys.modules, 'torch', None)
+    with pytest.raises(ValueError, match='numerical TSFM adapters'):
+        configure_precision('chronos2')
 
 
 def test_unspecified_worker_precision_preserves_existing_torch_settings(monkeypatch):

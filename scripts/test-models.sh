@@ -100,7 +100,11 @@ esac
 [[ -z "$cases" || "$profile" == accuracy ]] || fail '--cases requires --profile accuracy'
 case "$forecast_precision" in
   ''|fp32|tf32) ;;
-  bf16) [[ "$adapter" != all && "$adapter" != timesfm25 ]] || fail 'Native BF16 requires --adapter toto2 or moirai2' ;;
+  bf16)
+    if [[ "$adapter" == timesfm25 || "$adapter" == all ]]; then
+      [[ "$forecast_execution" == eager ]] || fail 'TimesFM BF16 requires eager execution'
+    fi
+    ;;
   *) fail '--forecast-precision must be fp32, tf32, or bf16' ;;
 esac
 [[ "$requests" =~ ^[0-9]+$ && ${#requests} -le 7 && 10#$requests -ge 1 ]] || fail '--requests must be positive'

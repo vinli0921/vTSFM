@@ -45,7 +45,7 @@ not aliases of the graph's reusable output.
 
 ## Serving with strict native parity
 
-Independent eager forecasts use `split-linear` in FP32 and TF32. On SM80,
+Independent eager forecasts use `split-linear` in FP32, TF32 and BF16. On SM80,
 one decode runs attention over both signs. Each linear layer processes
 each sign at the native batch size, including during autoregressive steps.
 For one to three series, hidden-state RMS normalization also runs per sign
@@ -105,7 +105,13 @@ With TF32 enabled on both sides, the same 194 inputs matched native
 TF32 exactly with `split-linear`. Packed projections missed 423,536 of
 1,565,856 values at the same tolerance across 156 inputs.
 
+With [BF16](precision.md#timesfm-independent-forecasts), all 1,565,856 values
+across the same 194 inputs matched the native forecast exactly. Both paths used
+the same BF16 weight and activation conversions. This comparison checks the
+serving implementation at that precision.
+
 Run the TF32 checkpoint sweep in a fresh process on an idle A100.
+For BF16, set `VTSFM_TEST_PRECISION=bf16` and `NVIDIA_TF32_OVERRIDE=0`.
 
 ```bash
 VTSFM_TEST_ADAPTER=timesfm25 VTSFM_TEST_PRECISION=tf32 NVIDIA_TF32_OVERRIDE=1 \

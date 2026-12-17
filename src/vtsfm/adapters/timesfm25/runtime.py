@@ -46,6 +46,10 @@ class TimesFMRuntime:
             precision = 'fp32'
         self.precision = configure_precision('timesfm25', precision)
         self.model = timesfm.TimesFM_2p5_200M_torch(torch_compile=False).model
+        if self.precision == 'bf16':
+            from .precision import prepare_native_bf16
+
+            self._precision_handles = prepare_native_bf16(self.model)
         if self.flip_layout == 'split-linear':
             self._split_linear_rows = _install_split_linear(self.model)
         self.fixed_forecast = None

@@ -234,7 +234,11 @@ class NativeForecaster:
             self.reference = Moirai2Module.from_pretrained(directory).to(device=device, dtype=torch.float32).eval()
             self.forecast_class = Moirai2Forecast
         if precision == 'bf16':
-            if adapter == 'toto2':
+            if adapter == 'timesfm25':
+                from vtsfm.adapters.timesfm25.precision import prepare_native_bf16
+
+                self._precision_handles = prepare_native_bf16(self.reference.model)
+            elif adapter == 'toto2':
                 from dd_unit_scaling import RMSNorm
                 from toto2.model import RotaryProjection, SelfAttention
                 from vtsfm.adapters.toto2.precision import prepare_native_bf16

@@ -8,13 +8,14 @@ stay the same.
 ./scripts/serve.sh --adapter toto2 --forecast-precision bf16
 ./scripts/serve.sh --adapter moirai2 --forecast-precision bf16
 ./scripts/serve.sh --adapter timesfm25 --forecast-precision tf32
+./scripts/serve.sh --adapter timesfm25 --forecast-precision bf16
 ```
 
 Modes:
 
 - `fp32`: highest FP32 matmul precision, with TF32 disabled.
 - `tf32`: FP32 weights and tensors, with high matmul precision and TF32 enabled.
-- `bf16`: native BF16 compute weights for Toto and Moirai, without autocast.
+- `bf16`: BF16 compute weights for TimesFM, Toto and Moirai, without autocast.
 
 The launcher reads `VTSFM_PRECISION`. An explicit `--forecast-precision`
 takes precedence. When a serving mode selects a precision, the launcher
@@ -26,10 +27,23 @@ modes. CLI discovery, help and dry-runs stay CPU-safe.
 ## TimesFM independent forecasts
 
 Independent eager TimesFM forecasts use [native projection sizes](timesfm-full-graph.md#serving-with-strict-native-parity)
-in FP32 and TF32. The default is FP32 with `NVIDIA_TF32_OVERRIDE=0`.
+in FP32, TF32 and BF16. The default is FP32 with `NVIDIA_TF32_OVERRIDE=0`.
 With `--forecast-precision tf32`, the launcher sets `NVIDIA_TF32_OVERRIDE=1`
 and the worker keeps TF32 enabled for both signs. Compare this mode with
 native TimesFM running in TF32. The four-slot limit still applies.
+TimesFM block scheduling with TF32 still needs separate GPU validation.
+
+TimesFM BF16 supports independent eager forecasts with the default
+`split-linear` layout. This mode packs both signs for qualified shapes and
+uses separate calls for other shapes. It excludes cross-request fusion,
+block scheduling, compilation, graph replay and fused patch statistics.
+
+The worker and the official TimesFM reference use the same conversion policy.
+Linear layers, hidden states and attention use BF16. Normalization, rotary math,
+the KV cache and forecast feedback stay in FP32. Each attention call casts
+the query and cached keys and values to BF16. Both output heads return FP32
+before the decoder reverses normalization. Check parity against the reference
+at the same precision. Compare accuracy against observed values separately.
 
 ## Toto inference unit scaling
 
@@ -47,7 +61,7 @@ signals and the integration suite. Under the `stride-aware` default, eager
 BF16 parity was qualified on the MetroPT B4/C2048/H96 HTTP check (3,456
 values); five-signal BF16 parity remains to be re-run. [Toto A100 study](baselines/2026-11-25-toto-native-layout/README.md)
 
-## Native BF16
+## Native BF16 for Toto and Moirai
 
 Each adapter selects its existing input/output projections, normalization and
 rotary modules. A shared conversion helper casts compute weights once, preserving
@@ -86,16 +100,13 @@ launcher exceeds its CUDA grid limit. The matching BF16 native reference records
 and uses this same explicit backend policy because the original full-shape
 kernel fails. The preserved original failure is not a parity pass.
 
-TimesFM native BF16 is outside #21; it is rejected by this option. TF32 keeps the
-existing FP32 transport/cache layout and is not prohibited with TimesFM block
-scheduling. That combination still needs its own GPU qualification.
-
 ## Manual checks
 
 The existing manual runner forwards precision to both official native inference
 and vTSFM HTTP, and records the mode in runtime and performance artifacts:
 
 ```bash
+./scripts/test-models.sh --adapter timesfm25 --forecast-precision bf16 --profile integration
 ./scripts/test-models.sh --adapter moirai2 --forecast-precision bf16 --profile integration
 ./scripts/test-models.sh --adapter toto2 --forecast-precision bf16 --profile accuracy
 ./scripts/test-models.sh --adapter all --forecast-precision tf32 --profile performance

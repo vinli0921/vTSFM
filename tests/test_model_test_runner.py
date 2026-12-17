@@ -141,6 +141,18 @@ def test_precision_is_forwarded_before_model_startup(checkout, precision, overri
     assert record['env']['NVIDIA_TF32_OVERRIDE'] == override
 
 
+def test_timesfm_bf16_runner_requires_eager_execution(checkout):
+    root, env = checkout
+    install_environments(root)
+    args = ('--adapter', 'timesfm25', '--forecast-precision', 'bf16')
+    invalid = run(root, env, *args, '--forecast-execution', 'compile')
+    assert invalid.returncode and 'TimesFM BF16 requires eager' in invalid.stderr
+    result = run(root, env, *args)
+    assert result.returncode == 0, result.stderr
+    record, = calls(env)
+    assert record['precision'] == 'bf16' and record['env']['NVIDIA_TF32_OVERRIDE'] == '0'
+
+
 def test_default_profile_does_not_inherit_an_experimental_precision(checkout):
     root, env = checkout
     install_environments(root)
