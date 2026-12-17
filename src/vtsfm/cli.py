@@ -186,8 +186,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             if timesfm_forecast_mode is not None:
                 raise ValueError('TimesFM positioned forecasts require the standard whole-forecast serving path')
             forecast_precision = 'fp32'
-        if layout != 'packed':
-            forecast_precision = 'fp32'
+        forecast_precision = forecast_precision or 'fp32'
     else:
         environment.pop(TIMESFM_COMPILE_SCOPE_ENV, None)
         environment.pop(TIMESFM_FLIP_LAYOUT_ENV, None)
@@ -353,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--toto-forecast-graph', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
                        help='Opt in to one Toto/vtsfm CUDA graph; other forecast shapes run eager')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
-                       help='Select FP32, TF32 matmuls, or native BF16 (Toto/Moirai)')
+                       help='Select FP32, TF32 matmuls, or native BF16')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,
                        help='Opt-in neural compilation (default: environment, otherwise eager)')
     serve.add_argument('--dry-run', action='store_true', help='Print a command without starting a server')

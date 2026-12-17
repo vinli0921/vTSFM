@@ -5,23 +5,26 @@ fixed-owner implementation.
 
 See the [measured four-arm results](baselines/2026-11-13-full-forecast-graphs/README.md)
 for source pins, setup/memory costs, validation and measurement limits. Those
-measurements used separate sign prefills. Rerun all four arms to measure the
-current batched prefill.
+measurements used separate sign prefills. See the
+[split-linear measurements](#split-linear-measurements-on-hpml) for the current paths.
 
 `FixedForecast` in `adapters/timesfm25/full_graph.py` captures the complete
-numerical forecast in one CUDA graph: outer normalization, one prefill for both signs,
-all continuation blocks and running statistics, both heads, quantile correction,
-denormalization and positivity handling. It uses the optimized stepper and shared
-neural helper; no decoder is replaced by a cached prediction.
+numerical forecast in one CUDA graph. It includes outer normalization, one
+prefill for both signs, all continuation blocks and running statistics, both
+heads, quantile correction, denormalization and positivity handling.
 
-This page describes the in-process experiment. The owner accepts
-one fixed batch/context/horizon of finite, equal-length, contiguous CUDA FP32 histories.
-Calls are serialized; concurrent use of one owner is unsupported. Dynamic shape
-caches, ragged masks, per-block joins, admission and request cancellation are not
-implemented. Construct another owner when geometry changes.
+The in-process owner accepts finite, equal-length, contiguous CUDA FP32
+histories. It fixes the context length, horizon and number of series in each
+request at setup. By default all rows belong to one request. For four
+independent single-series requests, pass `request_rows=(1, 1, 1, 1)` to
+`FixedForecast`. These two layouts need different projections even when
+both input tensors have four rows. Serialize calls and create a new owner
+if the shape or request boundaries change.
 
 ## Capture and ownership
 
+Warmup and capture use the same request boundaries for every block. Replay
+executes the captured kernels without selecting the projection sizes again.
 Dense prefill uses a known-position hook to avoid upstream CUDA-scalar slice
 bounds. Paged execution freezes one stream-major prefill plan and one plan
 per continuation, holding independent `(series, sign)` leases until owner destruction. All warmup,
@@ -45,15 +48,23 @@ not aliases of the graph's reusable output.
 
 ## Serving with strict native parity
 
-Independent eager FP32 forecasts use `split-linear` by default. On SM80,
-one decode runs attention over both signs. Each linear layer processes
-each sign at the native batch size, including during autoregressive steps.
-For one to three series, hidden-state RMS normalization also runs per sign
-when a block has four patches. This keeps FP32 rounding consistent at
-128-point prefill and during continuation.
+TimesFM defaults to `split-linear`. Independent eager forecasts support
+FP32, TF32 and BF16. Attention can process both signs in
+one decode. Each linear layer processes each request and sign at its native
+batch size. For example, when one request has one series and another has
+two, the projection sizes are `1, 2, 1, 2`. If any request has fewer than
+four series, hidden-state RMS normalization uses the same boundaries on
+four-patch blocks. This includes 128-point prefill and continuation.
 
-This path requires fully observed inputs and one of the shapes below.
-Each row lists the combinations of series, history and horizon it covers.
+Compute the history mean and standard deviation per request before joining
+the rows. A reduction over 13 rows can round differently from separate
+reductions over five and eight rows on an A100. This difference can affect
+forecasts even when all projection sizes match native execution.
+
+For ordinary whole forecasts, the runtime checks **each request** before
+it combines the signs. Each request must have fully observed CUDA FP32
+inputs on SM80 and match a row in this table. History lengths and forecast
+steps must also match across requests in a shared call.
 
 | Series per request | History points | Forecast steps |
 | --- | --- | --- |
@@ -65,21 +76,66 @@ Each row lists the combinations of series, history and horizon it covers.
 | 16 | 2048 | 800 |
 | 16 | 8192 | 1024 |
 
-For other shapes, other GPUs or masked inputs, `split-linear` runs two
-decodes. The runtime selects the path before it starts decoding.
+If any request fails this check, the runtime runs two decodes per request
+for the whole group. This includes masked inputs, other shapes and other
+GPU architectures. A [fixed graph](timesfm-graph-serving.md) that declines
+a call passes it back to this ordinary whole-forecast path.
+
+[Block scheduling](continuous-batching.md), positioned forecasts and
+matching fixed graphs use the stepper directly. They preserve request
+boundaries on each block without applying the table above. Their execution
+and parity checks are separate from the whole-forecast measurements.
 
 ```bash
 ./scripts/serve.sh --adapter timesfm25
 ```
 
-Set `VTSFM_TIMESFM_FLIP_LAYOUT=split` to always run two decodes.
-If the two-decode fallback is too slow for your inputs, set
-`VTSFM_TIMESFM_FLIP_LAYOUT=packed` to restore the previous single decode.
-Packed projections can change FP32 rounding enough to exceed the native
-parity tolerance.
+Leave `VTSFM_TIMESFM_FLIP_LAYOUT` unset or set it to `split-linear`.
+Use `split` only as a two-decode control for independent FP32 whole
+forecasts. Fusion, block scheduling, positioned forecasts, fixed graphs,
+TF32 and fused patch statistics require `split-linear`. The launcher
+rejects the retired `packed` value.
 
-Cross-request fusion, block scheduling, compilation, TF32, fixed graphs and
-fused patch statistics keep their own execution rules.
+The fixed TorchScript export for the cross-engine benchmark captures two
+signs for one 2,048-point series at horizon 96. Rebuild older artifacts.
+The loader checks the declared projection layout before accepting a trace.
+See [compiled execution](compiled-execution.md) for the Inductor scopes.
+
+## Split-linear measurements on HPML
+
+On December 14, 2026, the HPML A100-SXM4-40GB ran TimesFM 3.0.2 with
+Torch 2.14.0+cu130. The table compares revision `128676d4` with the
+request-aware split-linear implementation. Inputs stayed on the device.
+Each cell reports the median of 200 synchronized warm calls across two
+rounds. The second round reversed the order. The timed inputs passed the
+independent native FP32 check before and after timing at `atol=rtol=1e-4`.
+
+| Direct call | Requests × series | History | Horizon | Prior median | Split-linear median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dense graph, Chiller flow | 1 × 5 | 512 | 96 | 19.27 ms | 14.46 ms |
+| Dense graph, fused | 4 × 1 | 2048 | 96 | 26.85 ms | 36.51 ms |
+| Dense graph, long forecast | 1 × 2 | 512 | 1024 | 55.64 ms | 76.87 ms |
+| Paged graph, long forecast | 1 × 2 | 512 | 1024 | 52.20 ms | 73.62 ms |
+| Fused patch statistics | 4 × 1 | 2048 | 96 | 45.32 ms | 65.49 ms |
+
+The earlier five-series graph used two independent sign passes. It now
+shares attention across signs. The other rows previously used larger
+combined projections. Preserving each request's native projection sizes
+increased latency on those rows. These direct times exclude HTTP, queueing,
+graph setup and compilation.
+
+The earlier implementation also failed the separate Chiller flow test
+on block scheduling, patch fallback and long-graph fallback. Each missed
+69 of 4,320 values. Fusion of a five-series and an eight-series request
+missed 192 of 11,232 values. The split-linear rerun had zero misses in
+these cases. The table excludes timing comparisons on failed inputs.
+
+## Historical independent-forecast results
+
+Revision `128676d4` records the following A100 measurements, including
+the former packed control. Use that revision to reproduce the three-layout
+comparisons. These timings predate the change to per-request projections
+in fused calls, scheduled blocks and fixed graphs.
 
 ### Shape coverage on the HPML A100
 
@@ -100,6 +156,24 @@ split, the same sweep missed 31 values at B1/C2048/H1024 and five at
 B3/C128/H96. A layer trace showed that hidden-state RMS normalization
 could change rounding on four-patch blocks. Splitting that operation for
 the affected sizes removed the differences without splitting attention.
+
+With TF32 enabled on both sides, the same 194 inputs matched native
+TF32 exactly with `split-linear`. Packed projections missed 423,536 of
+1,565,856 values at the same tolerance across 156 inputs.
+
+With [BF16](precision.md#timesfm-independent-forecasts), all 1,565,856 values
+across the same 194 inputs matched the native forecast exactly. Both paths used
+the same BF16 weight and activation conversions. This comparison checks the
+serving implementation at that precision.
+
+Run the TF32 checkpoint sweep in a fresh process on an idle A100.
+For BF16, set `VTSFM_TEST_PRECISION=bf16` and `NVIDIA_TF32_OVERRIDE=0`.
+
+```bash
+VTSFM_TEST_ADAPTER=timesfm25 VTSFM_TEST_PRECISION=tf32 NVIDIA_TF32_OVERRIDE=1 \
+  .venv-timesfm25/bin/python -m pytest -q tests/test_forecast_runtime.py \
+  -k test_timesfm_default_batches_attention_with_native_projections
+```
 
 The checkpoint test in `tests/test_forecast_runtime.py` checks all enabled
 shapes on a separate synthetic input. It verifies one decode, two
@@ -179,10 +253,6 @@ rotated each round. Timing excluded five warmups per layout per round,
 parity checks and HTTP. The host used driver 595.91.07, Torch 2.14.0+cu130
 and vLLM 0.33.0.
 
-Use the [model integration guide](model-integration.md) with
-`--adapter timesfm25`. Prepare the two AssetOpsBench manifests with
-`--signal-windows 5` and `--signal-windows non-overlapping`.
-
 ### Why packed projections can miss tolerance
 
 On the A100 at `e3cef7c8`, full split matched the independent native GPU
@@ -216,37 +286,56 @@ matched the independent native forecast bit for bit at `atol=rtol=1e-4`.
 Split linear reduced this direct median by 44% relative to full split.
 Serving revision `2fbaa2d3` matched independent native bit for bit over HTTP
 for all 25,290 values across the six integration cases and all five archived
-AssetOpsBench signals. The integration cases exercise the split fallback.
-The five-signal run includes condenser flow on the SM80 fast path. The
+AssetOpsBench signals. Those integration cases exercised the split fallback.
+The five-signal run included condenser flow on the SM80 fast path. The
 parity gate remained `atol=rtol=1e-4`.
 
-Whole-forecast cross-request fusion, block scheduling, and this fixed graph
-use their own batch geometries. Qualify them against native separately for
-workloads with parity requirements.
 See the [eager and compile comparison](baselines/2026-11-25-timesfm-compile/README.md)
 and [parity investigation](https://github.com/vinli0921/vTSFM/issues/123).
 
 ## Manual validation
 
 Use the pinned Linux TimesFM environment, cached checkpoint and an idle GPU.
+For independent forecasts, follow the [model integration guide](model-integration.md)
+with `--adapter timesfm25`. Prepare the two AssetOpsBench manifests with
+`--signal-windows 5` and `--signal-windows non-overlapping`.
+
+For the fixed graph checks, run the following commands.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 NVIDIA_TF32_OVERRIDE=0
 export OMP_NUM_THREADS=4 TRITON_F32_DEFAULT=ieee
 export TRITON_CACHE_DIR="$PWD/results/full-graph-triton-ieee"
 export VTSFM_RUN_TIMESFM_FULL_GRAPH=1 VTSFM_RUN_TIMESFM_NATIVE_KV=1
+export VTSFM_TIMESFM_FLIP_LAYOUT=split-linear
 export PYTHONPATH=src:tests:.
 .venv-timesfm25/bin/python -m pytest tests/test_timesfm_full_graph.py -q \
   --basetemp results/full-graph-validation-NEW
 ```
 
-The checks cover A→B→A changed inputs, retained output ownership, independent
-rows, batches of 1/2/8, C31/32/33/512/8192 and H1/128/129/257/1024. All nine
-quantiles use `rtol=atol=1e-4`. They also reject changes to input shape, device,
+The checks cover A→B→A changed inputs, retained output ownership and
+independent rows. At C2048/H96 they compare both a single four-series
+request and four singleton requests against independent two-pass forecasts.
+They also cover B5/C512/H96 and long-horizon dense and paged forecasts.
+All nine quantiles use `rtol=atol=1e-4`. The tests reject changes to input shape, device,
 dtype, contiguity and finiteness, and check paged resource release after close
 or a capture failure. Full-model tests run manually on an idle GPU.
 
 ## Matched performance comparison
+
+For a direct comparison of `split` and `split-linear`, use the native FP32
+archive from the five-window run. The harness checks the archive against
+a fresh native forecast and rejects inputs that would fall back to two
+decodes. It times synchronized calls with the inputs already on the GPU.
+
+```bash
+mkdir -p results
+.venv-timesfm25/bin/python -m benchmarks.timesfm_flip_ablation \
+  --archived-native /path/to/archived-native/native.json \
+  --rounds 2 --timed-calls 100 --warmups 5 --output results/timesfm-flip-NEW.json
+```
+
+Use the fixed-owner harness to compare graph replay with eager execution.
 
 ```bash
 .venv/bin/python -m benchmarks.timesfm_full_graph --help

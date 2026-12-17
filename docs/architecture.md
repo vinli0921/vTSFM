@@ -134,10 +134,13 @@ conservative model capability metadata.
 Moirai implements the prepared executor for independent rows, including ragged lengths, and its live worker path uses the
 same tensor forecast core for each scheduled request.
 
-TimesFM implements the prepared
-executor for equal-length independent rows. The runner supplies scheduled
-requests in slot order. The shared execution helper plans batches, calls the
-executor, and splits outputs by request ID before the pooler crops each slot.
+TimesFM implements the prepared executor for equal-length independent
+rows. The runner supplies scheduled requests in slot order. The shared
+execution helper plans batches, calls the executor, and splits outputs
+by request ID before the pooler crops each slot. TimesFM's
+[`split-linear` policy](timesfm-full-graph.md#serving-with-strict-native-parity)
+preserves each request's projection sizes for each sign when attention
+runs on a shared batch.
 Each adapter's [numerical admission policy](numerical-admission.md) checks request
 cost before submission, validates scheduled residency at startup, and splits
 compatible model calls by row/work budgets. The adapter owns its patch/block
@@ -145,8 +148,8 @@ cost formula and ceilings; other model families do not inherit them. Toto and
 Moirai caps are qualified by the documented A100 native/HTTP and memory probes.
 The optional [continuous path](continuous-batching.md) resumes TimesFM between
 forecast blocks. vLLM schedules one marker per block and returns results only at
-completion. The adapter owns both flip-pass caches; shared policy bounds total
-active state and individual packed calls.
+completion. The adapter owns both flip-pass caches. Shared admission limits
+bound total active state and the work in each model call.
 
 ## Benchmark contract
 

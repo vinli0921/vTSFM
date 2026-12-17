@@ -15,8 +15,6 @@ def validate_precision(adapter: str, precision: str | None) -> str | None:
         raise ValueError(f'forecast precision must be one of {PRECISIONS}')
     if precision != 'fp32' and adapter not in ('timesfm25', 'toto2', 'moirai2'):
         raise ValueError('Experimental precision supports only numerical TSFM adapters')
-    if precision == 'bf16' and adapter not in ('toto2', 'moirai2'):
-        raise ValueError('Native BF16 supports Toto and Moirai')
     return precision
 
 

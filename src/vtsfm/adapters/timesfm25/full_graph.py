@@ -10,7 +10,6 @@ CUDA scalars on the CPU during prefill.
 import time
 
 import torch
-from timesfm.torch.util import revin, update_running_stats
 
 from .block_decode import _decode_positions, block_decode_forward
 from .native_stepping import PagedTimesFMStepper, _run_cleanups
@@ -77,13 +76,13 @@ class _PagedStepper(PagedTimesFMStepper):
             _run_cleanups((self.close,), primary_error=error)
             raise
 
-    def initialize(self, context, horizon):
+    def initialize(self, context, horizon, *, request_rows=None):
         # Track writes on the CPU during eager execution and capture. Replay
         # resets the GPU counters and overwrites each valid KV prefix before
         # reading it. Keep the page leases for the lifetime of the graph.
         for lease in self.arena._leases.values():
             lease.positions.clear()
-        state = TimesFMStepper.initialize(self, context, horizon)
+        state = TimesFMStepper.initialize(self, context, horizon, request_rows=request_rows)
         self._routes[id(state)] = (state, self.identities, [0] * state.rows)
         return state
 
@@ -123,7 +122,7 @@ class _PagedStepper(PagedTimesFMStepper):
 class FixedForecast:
     """Manage one forecast shape and return a separate output for each call.
 
-    Setup fixes the row count, context length, horizon, cache plans and leases.
+    Setup fixes the rows per request, context length, horizon, cache plans and leases.
     The graph includes normalization, prefill for both signs, all continuation
     blocks, both output heads and quantile processing.
 
@@ -132,7 +131,7 @@ class FixedForecast:
     """
 
     @torch.inference_mode()
-    def __init__(self, runtime, example, horizon, *, backend='dense', capture=True, warmups=3, split_flips=False):
+    def __init__(self, runtime, example, horizon, *, backend='dense', capture=True, warmups=3, request_rows=None):
         if backend not in ('dense', 'paged') or type(capture) is not bool:
             raise ValueError('Require dense/paged backend and boolean capture')
         if (not isinstance(example, torch.Tensor) or example.ndim != 2 or example.dtype != torch.float32
@@ -142,19 +141,19 @@ class FixedForecast:
             raise ValueError('Require finite nonempty contiguous CUDA FP32 example [rows,context]')
         if type(horizon) is not int or not 1 <= horizon <= 1024 or type(warmups) is not int or warmups < 1:
             raise ValueError('Require horizon 1..1024 and at least one warmup')
-        if split_flips and (backend != 'dense' or horizon > runtime.model.o):
-            raise ValueError('Split-flip capture requires dense, prefill-only forecasts')
         if next(runtime.model.parameters()).device != example.device:
             raise ValueError('Example and model must share a CUDA device')
         self.runtime, self.backend, self.horizon = runtime, backend, horizon
-        self.split_flips = split_flips
+        self.request_rows = (example.shape[0],) if request_rows is None else request_rows
         self.shape, self.device = tuple(example.shape), example.device
         self.stream = torch.cuda.Stream(device=self.device)
         self.graph = self.stepper = self.static_output = self.input = None
         self.replay_count = 0
         self._closed = False
         self.setup = {'backend': backend, 'capture': capture, 'shape': self.shape, 'horizon': horizon,
-                      'warmups': warmups, 'split_flips': split_flips, 'scope': 'Fixed finite equal-length contiguous CUDA FP32 forecasts; no HTTP/runner integration. Both modes include input validation/copy and owned output clone. Cache leases/plans fixed for owner lifetime.'}
+                      'warmups': warmups, 'request_rows': self.request_rows,
+                      'scope': 'Fixed finite equal-length contiguous CUDA FP32 forecasts. Both modes include '
+                               'input validation, a device copy and an output clone. Timing excludes HTTP.'}
         started = time.perf_counter()
         caller = torch.cuda.current_stream(self.device)
         self.stream.wait_stream(caller)
@@ -209,10 +208,7 @@ class FixedForecast:
             raise body_error
 
     def _body(self):
-        if self.split_flips:
-            return self.runtime._forecast(self.input, torch.isfinite(self.input), self.horizon,
-                                          split_flips=True, decode_quantiles=self._prefill_quantiles)
-        state = self.stepper.initialize(self.input, self.horizon)
+        state = self.stepper.initialize(self.input, self.horizon, request_rows=self.request_rows)
         try:
             self.stepper.prefill([state])
             while not self.stepper.complete(state):
@@ -220,30 +216,6 @@ class FixedForecast:
             return self.stepper.finalize(state)
         finally:
             self.stepper.release(state)
-
-    def _prefill_quantiles(self, context, padding, horizon):
-        # Prefill starts at index zero. Use that index to avoid reading a
-        # CUDA scalar during capture. Keep the native batch size and dense KV layout.
-        model = self.runtime.model
-        rows = context.shape[0]
-        inputs = context.reshape(rows, -1, model.p)
-        masks = padding.reshape(rows, -1, model.p)
-        patches = inputs.shape[1]
-        n = torch.zeros(rows, device=context.device)
-        mean = torch.zeros_like(n)
-        std = torch.zeros_like(n)
-        means, stds = [], []
-        for patch in range(patches):
-            (n, mean, std), _ = update_running_stats(n, mean, std, inputs[:, patch], masks[:, patch])
-            means.append(mean)
-            stds.append(std)
-        mean, std = torch.stack(means, dim=1), torch.stack(stds, dim=1)
-        normalized = torch.where(masks, 0.0, revin(inputs, mean, std, reverse=False))
-        caches = self.stepper._new_caches(rows, patches, context.device)
-        (_, _, point, spread), _ = self.stepper._prefill_forward(normalized, masks, caches)
-        point = revin(point, mean, std, reverse=True).reshape(rows, -1, model.o, model.q)
-        spread = revin(spread, mean, std, reverse=True).reshape(rows, -1, model.os, model.q)
-        return point[:, -1, :horizon, 1:], spread[:, -1, :horizon, 1:]
 
     @torch.inference_mode()
     def run(self, context, *, prevalidated=False):

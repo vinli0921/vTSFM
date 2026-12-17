@@ -34,6 +34,20 @@ GPU_OWNERSHIP_METHOD = (
 )
 
 
+def _validate_runtime_settings(parser):
+    """Keep the reference model in eager FP32 even when the shell sets serving options."""
+    required = {
+        'VTSFM_TIMESFM_FLIP_LAYOUT': 'split-linear',
+        'VTSFM_PRECISION': 'fp32',
+        'VTSFM_FORECAST_EXECUTION': 'eager',
+        'VTSFM_TIMESFM_COMPILE_SCOPE': 'core',
+        'VTSFM_TIMESFM_EAGER_PATCH_STATS': '0',
+    }
+    for key, value in required.items():
+        if os.environ.get(key, value) != value:
+            parser.error(f'This comparison requires {key}={value}')
+
+
 def _assert_gpu_owned(monitor, record):
     """Fail a point if another process arrives after the initial idle gate."""
     owner = os.getpid()
@@ -246,6 +260,8 @@ def _point(args, runtime, torch, monitor, data, rows, length, horizon, point_pat
         elif args.backend == 'stepper':
             from vtsfm.adapters.timesfm25.stepping import TimesFMStepper
 
+            if not hasattr(TimesFMStepper, '_split_linear'):
+                raise RuntimeError('The control stepper must preserve projection sizes for each sign')
             selected = TimesFMStepper(runtime)
         else:
             selected = None
@@ -357,11 +373,13 @@ def _child(args):
         directory = snapshot_download(MODEL_ID, revision=MODEL_REVISION, local_files_only=True,
                                       allow_patterns=['config.json', 'model.safetensors'])
         runtime = TimesFMRuntime({})
+        if runtime.flip_layout != 'split-linear':
+            raise RuntimeError('This comparison requires the split-linear runtime')
         runtime.model.load_state_dict(load_file(str(Path(directory) / 'model.safetensors')))
         runtime.model.cuda().float().eval()
         data, provenance = _data(args)
         metadata = dict(_source_metadata(), backend=args.backend, repetition=args.child_repetition,
-                        python=sys.version, platform=platform.platform(), gpu=monitor.metadata(),
+                        timesfm_flip_layout=runtime.flip_layout, python=sys.version, platform=platform.platform(), gpu=monitor.metadata(),
                         gpu_ownership_method=GPU_OWNERSHIP_METHOD,
                         packages=_installed_metadata(), model_id=MODEL_ID, model_revision=MODEL_REVISION,
                         torch_cuda_runtime=torch.version.cuda,
@@ -401,7 +419,7 @@ def _orchestrate(args):
     manifest = dict(_source_metadata(), benchmark='experimental-timesfm-native-kv',
                     scope='Direct in-process tensor/stepper/backend comparison; no GPUModelRunner or HTTP integration.',
                     gpu_ownership_method=GPU_OWNERSHIP_METHOD,
-                    configuration={key: str(value) if isinstance(value, Path) else value
+                    timesfm_flip_layout='split-linear', configuration={key: str(value) if isinstance(value, Path) else value
                                    for key, value in vars(args).items()}, status='running', runs=[])
     _write(args.output / 'manifest.json', manifest)
     backends = (('stepper', 'paged') if args.backend == 'ablation' else
@@ -429,7 +447,7 @@ def _orchestrate(args):
                     if args.profile:
                         command.append('--profile')
                     environment = os.environ.copy()
-                    environment.setdefault('VTSFM_TIMESFM_FLIP_LAYOUT', 'packed')
+                    environment['VTSFM_TIMESFM_FLIP_LAYOUT'] = 'split-linear'
                     environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu), CUDA_DEVICE_ORDER='PCI_BUS_ID',
                                        NVIDIA_TF32_OVERRIDE='0', OMP_NUM_THREADS='4',
                                        PYTHONPATH=os.pathsep.join([str(source / 'src'), str(source)]))
@@ -489,6 +507,7 @@ def main():
         parser.error('Invalid internal child configuration')
     if os.environ.get('VTSFM_RUN_TIMESFM_NATIVE_KV') != '1':
         parser.error('Set VTSFM_RUN_TIMESFM_NATIVE_KV=1 to opt in to this manual GPU experiment')
+    _validate_runtime_settings(parser)
     if os.environ.get('TRITON_F32_DEFAULT') != 'ieee':
         parser.error('Set TRITON_F32_DEFAULT=ieee before launching the benchmark')
     if args.control_checkout is not None:

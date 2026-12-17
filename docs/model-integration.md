@@ -306,8 +306,9 @@ scores. In the November 23 A100 run at `8518a0e`, all three adapters exceeded
 the `rtol=atol=1e-4` gate on 3 of 13 non-overlapping cases, all on condenser
 water flow. Forecasts near zero in a series reaching about 10,000 differed
 from native by a few FP32 rounding steps. The CPU-built rotary-table fix
-applies to Toto and Moirai. TimesFM's magnitude-aware floor is tracked
-separately. See the [November 23 baseline](baselines/2026-11-23-assetops-signal-accuracy-nonoverlap/README.md),
+applies to Toto and Moirai. The later [TimesFM projection change](timesfm-full-graph.md#serving-with-strict-native-parity)
+preserves per-request batch sizes and keeps the same tolerance. See the
+[November 23 baseline](baselines/2026-11-23-assetops-signal-accuracy-nonoverlap/README.md),
 [#90](https://github.com/vinli0921/vTSFM/pull/90), and
 [#71](https://github.com/vinli0921/vTSFM/issues/71).
 

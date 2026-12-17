@@ -199,7 +199,7 @@ def model_run():
 
                     metadata['server_execution'][kind].update(
                         timesfm_compile_scope=serve_environment.get(COMPILE_SCOPE_ENV, 'core'),
-                        timesfm_flip_layout=serve_environment.get(FLIP_LAYOUT_ENV, 'packed'))
+                        timesfm_flip_layout=serve_environment[FLIP_LAYOUT_ENV])
                 if kind == 'vtsfm' and adapter == 'toto2':
                     from vtsfm.adapters.toto2.spec import COMPILE_SCOPE_ENV, unit_scaling_mode
 

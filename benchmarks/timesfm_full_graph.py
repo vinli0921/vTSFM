@@ -22,7 +22,7 @@ import traceback
 
 from benchmarks.timesfm_native_kv import (
     GPU_OWNERSHIP_METHOD, TOLERANCE, _assert_gpu_owned, _context, _data,
-    _integers, _installed_metadata, _sha, _source_metadata, _trace_summary, _write,
+    _integers, _installed_metadata, _sha, _source_metadata, _trace_summary, _validate_runtime_settings, _write,
 )
 
 
@@ -236,11 +236,13 @@ def _child(args):
         directory = snapshot_download(MODEL_ID, revision=MODEL_REVISION, local_files_only=True,
                                       allow_patterns=['config.json', 'model.safetensors'])
         runtime = TimesFMRuntime({})
+        if runtime.flip_layout != 'split-linear':
+            raise RuntimeError('This comparison requires the split-linear runtime')
         runtime.model.load_state_dict(load_file(str(Path(directory) / 'model.safetensors')))
         runtime.model.cuda().float().eval()
         data, provenance = _data(args)
         metadata = dict(_sources(), backend=args.backend, repetition=args.child_repetition,
-                        python=sys.version, platform=platform.platform(), gpu=monitor.metadata(),
+                        timesfm_flip_layout=runtime.flip_layout, python=sys.version, platform=platform.platform(), gpu=monitor.metadata(),
                         gpu_ownership_method=GPU_OWNERSHIP_METHOD, packages=_installed_metadata(),
                         model_id=MODEL_ID, model_revision=MODEL_REVISION, torch_cuda_runtime=torch.version.cuda,
                         precision={'dtype': 'float32', 'matmul_precision': torch.get_float32_matmul_precision(),
@@ -278,7 +280,7 @@ def _orchestrate(args):
     manifest = dict(_sources(), benchmark='timesfm-full-forecast-graphs',
                     scope='FixedForecast numerical wrapper in fresh processes; no HTTP/EngineCore integration.',
                     gpu_ownership_method=GPU_OWNERSHIP_METHOD,
-                    configuration={key: str(value) if isinstance(value, Path) else value
+                    timesfm_flip_layout='split-linear', configuration={key: str(value) if isinstance(value, Path) else value
                                    for key, value in vars(args).items()}, status='running', runs=[])
     _write(args.output / 'manifest.json', manifest)
     try:
@@ -300,7 +302,7 @@ def _orchestrate(args):
                     if args.profile:
                         command.append('--profile')
                     environment = os.environ.copy()
-                    environment.setdefault('VTSFM_TIMESFM_FLIP_LAYOUT', 'packed')
+                    environment['VTSFM_TIMESFM_FLIP_LAYOUT'] = 'split-linear'
                     environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu), CUDA_DEVICE_ORDER='PCI_BUS_ID',
                                        NVIDIA_TF32_OVERRIDE='0', OMP_NUM_THREADS='4', HF_HUB_OFFLINE='1',
                                        PYTHONPATH=os.pathsep.join([str(ROOT / 'src'), str(ROOT)]))
@@ -358,6 +360,7 @@ def main():
         parser.error('Invalid internal child configuration')
     if os.environ.get('VTSFM_RUN_TIMESFM_NATIVE_KV') != '1':
         parser.error('Set VTSFM_RUN_TIMESFM_NATIVE_KV=1 to opt in to this manual GPU experiment')
+    _validate_runtime_settings(parser)
     if os.environ.get('TRITON_F32_DEFAULT') != 'ieee':
         parser.error('Set TRITON_F32_DEFAULT=ieee before launching the benchmark')
     if args.child_repetition is not None and (os.environ.get('NVIDIA_TF32_OVERRIDE') != '0'

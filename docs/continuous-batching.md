@@ -8,6 +8,8 @@ forecasts. Partial forecast streaming is not implemented or required.
 The examples and state description below cover TimesFM. The experimental
 [Moirai](#experimental-moirai-quantile-rounds) and [Toto](#experimental-toto-decode-blocks)
 adapters use the same scheduling bridge with their own forecast blocks.
+TimesFM block execution requires `split-linear`. Leave
+`VTSFM_TIMESFM_FLIP_LAYOUT` unset or set it to `split-linear`.
 
 ```bash
 ./scripts/setup.sh --adapter timesfm25
@@ -42,22 +44,29 @@ forecasts into the request's output buffer. When the request finishes, it
 combines that history with the two prefill spreads to assemble all nine
 quantiles, correct crossings, reverse normalization and apply positivity once.
 A request canceled between blocks releases its buffers before that final work.
-The [A100 quantile assembly benchmark](baselines/2026-11-20-timesfm-quantile-assembly/README.md) compares it with both whole-forecast and the previous block epilogue.
-Prefill and autoregressive (AR) decode batch the normal and sign-flipped rows
-in one neural call per phase. Each stream retains its own statistics and feedback.
+The [A100 quantile assembly benchmark](baselines/2026-11-20-timesfm-quantile-assembly/README.md)
+compared this operation with whole forecasting and the earlier block epilogue.
+
+Prefill and autoregressive (AR) decode put all original rows before all
+sign-flipped rows. The stepper reads the current request sizes before
+each block. For example, a two-series request followed by a single-series
+request gives projection sizes `2, 1, 2, 1`. If the first request finishes,
+the next block uses `1, 1`. Four-patch blocks also use these boundaries for
+hidden-state RMS normalization when any request has fewer than four series.
+The stepper applies this policy directly, including for padded histories.
+The [whole-forecast shape check](timesfm-full-graph.md#serving-with-strict-native-parity)
+applies separately to ordinary whole forecasts.
 
 Prefill calls can share a padded context width. AR calls can also combine
 requests at different physical cache positions. The pinned upstream attention
 writes every cache row through the first row's index, so simply combining those
-requests would corrupt state. Shared calls instead batch the native tokenizer,
-projections, RoPE, normalization, MLP and forecast heads. Equal-capacity groups
-temporarily gather layer K/V for one native attention call with their native
-row masks; unequal capacities keep separate native attention calls. Each
+requests would corrupt state. Equal-capacity groups temporarily gather
+layer K/V for one native attention call with their original row masks.
+Unequal capacities keep separate native attention calls. Each
 request writes its four new patches at its CPU-known position, without reading
 a CUDA counter back to the host. Attention keeps that owner's original cache
-width. Singleton AR also combines its two flip streams. Class-source guards
-require revalidation before changing the pinned implementation; model methods
-and weights are not replaced.
+width. The adapter checks the source of the pinned model, transformer and
+attention classes before it enables block decoding.
 
 During eager CUDA FP32 decode, equal-capacity groups with dense cache rows use
 one Triton copy kernel per layer. It writes the four new patches into the
@@ -135,9 +144,10 @@ capacity for every row and split within the model-call budget, even though each
 request's attention uses its own width.
 
 Admission and fusion rows count prepared independent series. Combining both
-flip passes gives an internal AR neural batch of `2*sum(series_count)`, at most
-32 rows. The existing work charge already includes both passes. All ceilings
-and persistent KV accounting remain unchanged. The standalone eager decoder
+flip passes gives an internal AR batch of `2*sum(series_count)`, at most
+32 rows. Each projection still uses the original request size. The existing
+work charge already includes both passes. The ceilings and persistent KV
+accounting remain unchanged. The standalone eager decoder
 at `b9fffd25` passed the native-parity and capacity checks described below,
 including the 32-row internal AR capacity corner.
 
@@ -205,6 +215,9 @@ Bounded test-only gates prove that later requests start before older ones finish
 and actual AR calls batch multiple active requests. Serving has no gate files
 or sleeps. The gates are not used for performance measurements.
 
+The November checks and timing results below predate per-request
+`split-linear` projections. Use the recorded revisions to reproduce them.
+
 On 2026-11-11, standalone eager commit `b9fffd25` passed 21 pinned-checkpoint
 stepper tests, three real HTTP stagger/lifecycle/capacity tests, and six
 independent native CUDA versus block-mode HTTP cases. The latter include pinned
@@ -238,7 +251,7 @@ Torch peaks were reset after `empty_cache` outside each probe. NVML sampled
 whole-device residency every 20 ms; it is separate from Torch allocator memory
 and can miss brief peaks. These finite synthetic measurements cover the tested
 shape and lifecycle behavior on this pinned stack; they are not exact total-memory
-guarantees. Use these current probes separately from historical baseline results.
+guarantees.
 
 Tiny official-model CPU regressions need the existing TimesFM environment and
 no downloaded weights:
@@ -246,7 +259,8 @@ no downloaded weights:
 ```bash
 CUDA_VISIBLE_DEVICES='' PYTHONPATH=src:tests:. \
   .venv-timesfm25/bin/python -m pytest tests/test_timesfm_block_decode.py \
-  tests/test_timesfm_block_state.py -q
+  tests/test_timesfm_block_state.py tests/test_timesfm_graph_prefill.py \
+  tests/test_timesfm_graph_serving.py tests/test_timesfm_native_lifecycle.py -q
 ```
 
 They explicitly initialize nonzero RMS scales so the mixed-position negative
@@ -260,7 +274,7 @@ shared block decoding. Throughput was measured separately below.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 NVIDIA_TF32_OVERRIDE=0 TRITON_DEFAULT_FP_FUSION=0 \
-  VTSFM_PREFILL_GROUP_STEPS=1 \
+  VTSFM_PREFILL_GROUP_STEPS=1 VTSFM_TIMESFM_FLIP_LAYOUT=split-linear \
   PYTHONPATH=src:tests:. \
   .venv-timesfm25/bin/python -m benchmarks.continuous \
   --data-dir data --output results/continuous-NEW --requests 100 \
@@ -279,8 +293,8 @@ correlated windows; no future labels or accuracy scores are fabricated.
 The command selects the tuned one-step prefill grouping policy. Set
 `VTSFM_PREFILL_GROUP_STEPS=0` to measure the default block scheduler. The
 cross-engine comparison clears inherited `VTSFM_` overrides and uses the
-default policy for its continuous arm. Benchmark manifests record the
-grouping setting.
+default policy for its continuous arm. The TimesFM benchmark manifest
+records the grouping setting and the selected flip layout.
 
 Primary timing runs disable scheduler/worker trace writes. Separate diagnostic
 servers replay a prefix to measure **engine enqueue to first scheduled block**.

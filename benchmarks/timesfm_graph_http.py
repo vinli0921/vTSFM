@@ -172,6 +172,8 @@ def _route_state(state, mode, *, ready=False):
                 'setup', 'fixed_pool_bytes', 'leased_cache_bytes'}
     if not required <= state.keys() or state['mode'] != mode or not isinstance(state['setup'], dict):
         raise AssertionError(f'Wrong/uninitialized TimesFM serving mode: {state}')
+    if not state.get('shape') or state['setup'].get('request_rows') != [state['shape'][0]]:
+        raise AssertionError('The fixed owner must project all rows as one request per sign')
     graph = mode.endswith('-graph')
     if state['capture_attempts'] != int(graph):
         raise AssertionError('Graph construction must happen exactly once during startup')
@@ -289,6 +291,7 @@ def _point(args, owner, monitor, mode, repetition, native, environment):
         ('CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER', 'NVIDIA_TF32_OVERRIDE', 'OMP_NUM_THREADS',
          'PYTHONPATH', 'TRITON_F32_DEFAULT', 'HF_HUB_OFFLINE', 'PYTHONUNBUFFERED')})
     record['command'] = command
+    record['timesfm_flip_layout'] = server_environment['VTSFM_TIMESFM_FLIP_LAYOUT']
     url = f'http://127.0.0.1:{args.port}'
     try:
         monitor.assert_idle()
@@ -434,6 +437,8 @@ def main():
         parser.error('Invalid counts, GPU, port, utilization or timeout')
     if os.environ.get('VTSFM_RUN_TIMESFM_NATIVE_KV') != '1':
         parser.error('Set VTSFM_RUN_TIMESFM_NATIVE_KV=1 to opt in to this manual GPU experiment')
+    if os.environ.get('VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear') != 'split-linear':
+        parser.error('This comparison requires VTSFM_TIMESFM_FLIP_LAYOUT=split-linear')
     if os.environ.get('TRITON_F32_DEFAULT') != 'ieee':
         parser.error('Set TRITON_F32_DEFAULT=ieee before launching the benchmark')
     if platform.system() != 'Linux':
@@ -442,6 +447,7 @@ def main():
     args.data_dir = None if args.synthetic else args.data_dir.expanduser().resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     manifest = dict(_sources(), benchmark='timesfm-four-mode-graph-http', status='running',
+                    timesfm_flip_layout='split-linear',
                     configuration={key: str(value) if isinstance(value, Path) else value
                                    for key, value in vars(args).items()},
                     workload={'rows': ROWS, 'context': CONTEXT, 'horizon': HORIZON,

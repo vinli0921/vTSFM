@@ -12,6 +12,7 @@ from test_timesfm_block_decode import (  # noqa: E402
     _clone_caches,
     _heterogeneous_prefills,
     tiny_model,
+    tiny_runtime,
 )
 from vtsfm.adapters.timesfm25.block_decode import (  # noqa: E402
     _decode_positions,
@@ -103,8 +104,6 @@ def test_optional_attention_keeps_neural_batching_and_counter_semantics(fused_qk
 @torch.inference_mode()
 def test_paged_prefill_batches_both_signs_with_independent_routes(monkeypatch):
     """Exercise stream-major routing and ragged cuts with an in-memory CPU arena."""
-    from types import SimpleNamespace
-
     from torch.nn import functional as F
     from vtsfm.adapters.timesfm25 import native_stepping
     from vtsfm.adapters.timesfm25.stepping import TimesFMStepper
@@ -150,7 +149,7 @@ def test_paged_prefill_batches_both_signs_with_independent_routes(monkeypatch):
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
-        runtime = SimpleNamespace(model=tiny_model())
+        runtime = tiny_runtime(tiny_model())
         dense = TimesFMStepper(runtime)
         t = torch.arange(96, dtype=torch.float32)
         a = torch.stack((t.sin(), -t.cos()))

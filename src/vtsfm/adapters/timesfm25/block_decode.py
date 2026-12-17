@@ -6,8 +6,8 @@
 # See the repository LICENSE.
 """Decode TimesFM blocks in batches with a separate KV cache for each request.
 
-Batch the tokenizer, QKV projections, RoPE, normalization, MLP, output
-projection and forecast heads. Even a single request batches both signs.
+The stepper batches both signs for attention. The runtime keeps each
+request's native projection size for each sign.
 Compute masks, positions and counts once per forward pass for all layers.
 
 Each request updates its cache in place. For eligible CUDA FP32 caches of

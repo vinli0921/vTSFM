@@ -4,9 +4,10 @@ The experimental `--timesfm-forecast-mode` option selects a dense or paged
 forecast inside the TimesFM vLLM V1 pooling worker. Use the pinned Linux
 TimesFM environment and a compatible NVIDIA GPU.
 
-See the [A100 HTTP benchmark](baselines/2026-11-17-timesfm-graph-http/README.md)
-for latency, throughput, GPU memory, and native forecast parity across all four
-modes.
+The [November 17 A100 HTTP benchmark](baselines/2026-11-17-timesfm-graph-http/README.md)
+reports the earlier implementation's latency, throughput, GPU memory and
+native forecast parity. Current graph modes require `split-linear`. Leave
+`VTSFM_TIMESFM_FLIP_LAYOUT` unset or set it to `split-linear`.
 
 ```bash
 ./scripts/serve.sh --adapter timesfm25 --timesfm-forecast-mode dense-graph --port 8001
@@ -18,36 +19,41 @@ with ordinary eager execution. The `POST /pooling` request and response schema
 is the standard TimesFM schema. The fixed shape defaults to two finite,
 512-value histories and a 1,024-point horizon.
 
-To serve five finite 512-value histories with a 96-point horizon, select the
-dense mode with the new geometry:
+To serve five finite 512-value histories with a 96-point horizon, select
+the dense mode and specify the shape.
 
 ```bash
 ./scripts/serve.sh --adapter timesfm25 --timesfm-forecast-mode dense-graph \
   --timesfm-forecast-shape 5 512 96 --port 8001
 ```
 
-This prefill-only shape runs the original and sign-flipped inputs in separate
-passes, which preserves the native batch geometry. `dense-eager` runs the same
-body without replay. Either geometry supports every quantile subset. Other
-shapes and ragged histories use eager execution. The B5/C512/H96 configuration
-also uses separate flip passes during fallback.
+Both shapes capture one request. The two-series graph uses two rows per
+linear projection for each sign, including during continuation. The
+five-series graph uses five rows per sign and finishes in one prefill.
+Both signs share attention. The corresponding eager modes run the same
+operations without replay. All modes support every quantile subset.
 
-Those two shapes use one scheduling slot. To keep whole-forecast fusion for
-finite 2,048-value histories and a 96-point horizon, use the dense four-row
-shape:
+Those two shapes use one scheduling slot. To combine single-series
+requests with finite 2,048-value histories and a 96-point horizon, use
+the dense four-row shape.
 
 ```bash
 ./scripts/serve.sh --adapter timesfm25 --timesfm-forecast-mode dense-graph \
   --timesfm-forecast-shape 4 2048 96 --max-num-seqs 4 --forecast-batch-rows 16 --port 8001
 ```
 
-vLLM groups ready requests as usual. A model call with one to four matching
-rows reuses the same graph. Smaller calls fill unused rows by repeating one
-history and discard the extra forecasts. The worker serves larger calls,
-ragged histories, and other contexts or horizons eagerly. The four-slot limit
-applies to the service configuration, and the original model admission policy
-still governs each request and fused call. Forecast-block scheduling uses a
-separate serving configuration.
+The four-row graph captures four independent one-series requests. It can
+serve one to four such requests per call. For smaller groups, the worker
+repeats one history to fill unused rows and discards the extra forecasts.
+Each projection still processes one series per sign.
+
+A single four-series request or two two-series requests have different
+projection sizes. The worker routes these calls, larger groups, ragged
+histories and other unmatched shapes to [ordinary eager forecasting](timesfm-full-graph.md#serving-with-strict-native-parity).
+If every request qualifies, that path can still batch attention. Otherwise
+it runs two decodes per request. The four-slot limit and numerical admission
+checks apply to both routes. Forecast-block scheduling uses a separate
+serving configuration.
 
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device
@@ -81,6 +87,7 @@ the number of graph replays during the timed phase.
 export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 NVIDIA_TF32_OVERRIDE=0
 export OMP_NUM_THREADS=4 TRITON_F32_DEFAULT=ieee PYTHONPATH=src:tests:.
 export VTSFM_RUN_TIMESFM_NATIVE_KV=1 VTSFM_RUN_TIMESFM_LIFECYCLE=1
+export VTSFM_TIMESFM_FLIP_LAYOUT=split-linear
 .venv-timesfm25/bin/python -m pytest tests/test_timesfm_lifecycle.py -k graph_owner -q
 .venv-timesfm25/bin/python -m benchmarks.timesfm_graph_http \
   --backend all --requests 100 --warmups 5 --repetitions 4 \
@@ -94,7 +101,9 @@ records Torch allocator counters and whole-device NVML memory throughout the
 steady-state measurements.
 
 For B5/C512/H96, use the TimesFM five-signal AssetOpsBench case manifest and
-its archived native FP32 outputs. The harness regenerates the official reference,
+its archived native FP32 outputs. The harness compares ordinary
+`split-linear` eager serving with `dense-eager` and `dense-graph` using
+the same projection policy. It regenerates the official reference,
 runs changed-input and fallback probes at `atol=rtol=1e-4`, and reverses server
 and client-count order for the second repetition.
 

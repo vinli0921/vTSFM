@@ -368,6 +368,15 @@ def main(argv=None):
         parser.error('--warmup-timeout must be finite and positive')
     if args.diagnostic_requests < 0:
         parser.error('--diagnostic-requests must be nonnegative')
+    if args.adapter == 'timesfm25':
+        from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV, flip_layout
+
+        try:
+            layout = flip_layout(os.environ, 'fp32', execution='eager')
+            if layout == 'split' and modes != ['single']:
+                parser.error('TimesFM split flips require independent whole-forecast serving in FP32')
+        except ValueError as error:
+            parser.error(str(error))
     args.output = args.output.resolve()
     args.data_dir = args.data_dir.resolve()
     cases = _cases(args.data_dir, 4)
@@ -378,7 +387,6 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=False)
     from .run import GpuMonitor, OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.adapters import get_adapter
-    from vtsfm.adapters.timesfm25.spec import FLIP_LAYOUT_ENV
     from vtsfm.cli import build_vllm_command
     from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
     import requests
@@ -407,8 +415,7 @@ def main(argv=None):
                                   for path in sorted((ROOT / 'src/vtsfm').rglob('*.py'))},
                 'results': [], 'commands': {}}
     if args.adapter == 'timesfm25':
-        # Match the single-request control to the packed whole and block runs.
-        metadata['timesfm_flip_layout'] = os.environ.get(FLIP_LAYOUT_ENV, 'packed')
+        metadata['timesfm_flip_layout'] = layout
     (args.output / 'manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
     manifest_hash = hashlib.sha256((args.output / 'manifest.json').read_bytes()).hexdigest()
     previous = signal.getsignal(signal.SIGTERM)
@@ -435,8 +442,8 @@ def main(argv=None):
             max_num_seqs=1 if mode == 'single' else 4,
             forecast_batch_rows=None if mode == 'single' else 8,
             continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit)
-        if args.adapter == 'timesfm25':
-            environment[FLIP_LAYOUT_ENV] = metadata['timesfm_flip_layout']
+        if args.adapter == 'timesfm25' and environment[FLIP_LAYOUT_ENV] != metadata['timesfm_flip_layout']:
+            raise RuntimeError('TimesFM flip layout changed between scheduling modes')
         if '--no-async-scheduling' not in command:
             command.append('--no-async-scheduling')
         command += ['--gpu-memory-utilization', '.35']
@@ -501,6 +508,8 @@ def main(argv=None):
                         request_prefix=f'{mode}-{scenario}', monitor=monitor,
                         cancel=lambda: owner.stop(child), record_path=directory / f'{scenario}.json')
                     after = _queue_counter(url)
+                    if args.adapter == 'timesfm25':
+                        result['server_execution'] = {'timesfm_flip_layout': layout}
                     result.update(mode=mode, scenario=scenario, manifest_sha256=manifest_hash,
                                   instrumentation='primary: no scheduler/worker trace writes',
                                   allocator_before=allocator_before,

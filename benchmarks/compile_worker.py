@@ -16,9 +16,11 @@ class CompileMetrics(MemoryMetrics):
         runtime = self.model_runner.get_model().runtime
         targets = []
         if hasattr(runtime.model.forward, '_torchdynamo_orig_callable'):
-            targets.append(getattr(runtime, 'compile_scope', 'core'))
-        if hasattr(runtime._forecast, '_torchdynamo_orig_callable'):
-            targets.append('whole')
+            if runtime.compile_scope == 'whole':
+                if hasattr(runtime._forecast_body, '_torchdynamo_orig_callable'):
+                    targets.append('whole')
+            else:
+                targets.append(runtime.compile_scope)
         staged = getattr(runtime, 'positioned_forecast', None)
         if staged is not None and hasattr(staged._prefill_forward, '_torchdynamo_orig_callable'):
             targets.append('positioned')

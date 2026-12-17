@@ -23,6 +23,14 @@ from vtsfm.adapters.timesfm25.block_decode import (  # noqa: E402
 )
 
 
+def tiny_runtime(model):
+    from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime
+
+    runtime = object.__new__(TimesFMRuntime)
+    runtime.model = model
+    return runtime
+
+
 def tiny_model(fuse_qkv=True):
     """Official two-layer width-16 model; retain real p/o/os/q/aridx geometry."""
     original = TimesFM_2p5_200M_torch_module.config

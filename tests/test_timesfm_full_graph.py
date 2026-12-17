@@ -199,20 +199,23 @@ def test_paged_capture_body_failure_releases_real_cuda_arena(runtimes, monkeypat
 
 @pytest.mark.gpu
 @full_graph
-def test_chiller_shape_split_graph_preserves_native_layout_and_owned_output(runtimes):
+@pytest.mark.parametrize('width,request_rows', [(512, (5,)), (2048, (4,)), (2048, (1, 1, 1, 1))])
+def test_fixed_graph_preserves_request_layout_and_owned_output(runtimes, monkeypatch, width, request_rows):
     import torch
     from vtsfm.adapters.timesfm25.full_graph import FixedForecast
 
     reference, candidate = runtimes
-    time = torch.arange(512, device='cuda', dtype=torch.float32)
-    a = torch.stack([torch.sin(time / period) + time * .03 for period in range(7, 12)])
+    monkeypatch.setattr(reference, 'flip_layout', 'split')
+    time = torch.arange(width, device='cuda', dtype=torch.float32)
+    a = torch.stack([torch.sin(time / period) + time * .03 for period in range(7, 7 + sum(request_rows))])
     b = a.clone()
     b[1] = b[1] * -.75 + .23
     with torch.inference_mode():
-        expected = [reference._forecast(x, torch.isfinite(x), 96, split_flips=True) for x in (a, b)]
+        expected = [torch.cat([reference.forecast(request, 96) for request in x.split(request_rows)])
+                    for x in (a, b)]
         for capture in (False, True):
             with FixedForecast(candidate, torch.zeros_like(a), 96, capture=capture,
-                               warmups=1, split_flips=True) as owner:
+                               warmups=1, request_rows=request_rows) as owner:
                 first = owner.run(a)
                 torch.testing.assert_close(owner.run(b), expected[1], rtol=1e-4, atol=1e-4)
                 torch.testing.assert_close(owner.run(a), expected[0], rtol=1e-4, atol=1e-4)

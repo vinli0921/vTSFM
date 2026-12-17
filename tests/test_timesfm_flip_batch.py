@@ -27,6 +27,8 @@ def runtime(request):
     torch.set_num_threads(1)
     actual = object.__new__(TimesFMRuntime)
     actual.model = tiny_model(request.param)
+    actual.flip_layout = 'split-linear'
+    actual.precision = 'fp32'
     try:
         yield actual
     finally:
@@ -73,6 +75,7 @@ CASES = [((40,), 1, 0.0), ((17, 32, 33), 128, -0.5), ((64, 97), 129, 3.0), ((160
 
 @pytest.mark.parametrize('lengths,horizon,offset', CASES)
 def test_whole_forecast_decodes_both_flips_in_one_call(runtime, monkeypatch, lengths, horizon, offset):
+    monkeypatch.setattr(timesfm_runtime, '_supports_split_linear', lambda *_: True)
     values = context(lengths, offset)
     original = values.clone()
     with torch.inference_mode():
@@ -90,9 +93,6 @@ def test_whole_forecast_decodes_both_flips_in_one_call(runtime, monkeypatch, len
     actual = runtime.forecast(values, horizon)
     assert calls == [2 * len(lengths)]
     assert actual.shape == (len(lengths), 9, horizon)
-    # Rows are independent, but GEMM blocking depends on the row count, so a
-    # 2x-row call is not bitwise identical: CPU differences are a few FP32 ulps
-    # (<= 4e-6 at magnitude ~10). The serving parity gate is 1e-4.
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(values, original, rtol=0, atol=0, equal_nan=True)
 
@@ -105,8 +105,7 @@ def test_split_layout_keeps_native_flip_batch_geometry(runtime, monkeypatch, len
     with torch.inference_mode():
         expected = two_call_forecast(runtime.model, values, horizon)
     if source == 'graph-fallback':
-        runtime.flip_layout = 'packed'
-        runtime.fixed_forecast = SimpleNamespace(try_forecast=lambda *_: None, split_flips=True)
+        runtime.fixed_forecast = SimpleNamespace(try_forecast=lambda *_: None)
     else:
         runtime.flip_layout = 'split'
     decode, calls = runtime.model.decode, []
@@ -142,6 +141,14 @@ def test_split_linear_requires_qualified_inputs(monkeypatch, rows, width, horizo
     assert not supports(inputs, observed, horizon)
 
 
+def test_fusion_checks_each_request_geometry_before_packing(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (8, 0))
+    context = SimpleNamespace(shape=(3, 512), device='cuda', is_cuda=True, dtype=torch.float32)
+    # B3/H256 is unqualified as one request. B1 + B2 is qualified.
+    assert timesfm_runtime._supports_split_linear(context, None, 256, (1, 2))
+    assert not timesfm_runtime._supports_split_linear(context, None, 256, (3,))
+
+
 @pytest.mark.parametrize('rows,width,horizon,expected', [
     (1, 128, 96, [1, 1]), (2, 512, 256, [4, 2, 2]), (3, 128, 96, [3, 3]), (4, 128, 96, [8]),
 ])
@@ -155,7 +162,7 @@ def test_split_linear_keeps_native_norm_size_on_small_blocks(runtime, monkeypatc
 
     monkeypatch.setattr(norm, 'forward', record)
     runtime.flip_layout = 'split-linear'
-    runtime._split_linear_rows = timesfm_runtime._install_split_linear(runtime.model)
+    runtime._split_linear_rows = timesfm_runtime.install_split_linear(runtime.model)
     monkeypatch.setattr(timesfm_runtime, '_supports_split_linear', lambda *_: True)
     runtime.forecast(context((width,) * rows), horizon)
     assert calls == expected
@@ -171,7 +178,7 @@ def test_default_limits_projection_splitting_to_active_decode(runtime, monkeypat
     assert tuple(runtime.model.state_dict()) == original_keys
     first_linear = next(module for module in runtime.model.modules() if isinstance(module, torch.nn.Linear))
     other_model = torch.nn.Sequential(torch.nn.Linear(3, 4))
-    timesfm_runtime._install_split_linear(other_model)
+    timesfm_runtime.install_split_linear(other_model)
 
     decode, linear = runtime.model.decode, F.linear
     calls, projection_calls, other_calls = [], [], []
@@ -192,7 +199,7 @@ def test_default_limits_projection_splitting_to_active_decode(runtime, monkeypat
     monkeypatch.setattr(runtime.model, 'decode', record_decode)
     # Exercise routing and projection shapes on CPU without simulating CUDA.
     monkeypatch.setattr(timesfm_runtime, '_supports_split_linear',
-                        lambda _context, observed, _horizon: bool(observed.all()))
+                        lambda _context, observed, _horizon, _rows: bool(observed.all()))
     runtime.forecast(context((64,) * 5), 96)
     assert calls == [10]
     assert projection_calls == [5, 5]
@@ -206,9 +213,50 @@ def test_default_limits_projection_splitting_to_active_decode(runtime, monkeypat
     assert not runtime._split_linear_rows.get()
 
 
-@pytest.mark.parametrize('shape,expected_decode_rows', [(CHILLER_GRAPH_SHAPE, [2, 2]), (FUSED_GRAPH_SHAPE, [4])],
-                         ids=['split-flips', 'packed-flips'])
-def test_prepared_batch_fallback_uses_fixed_forecast_flip_layout(runtime, monkeypatch, shape, expected_decode_rows):
+@pytest.fixture
+def fused_batch():
+    xs = [context((128,)), context((128, 128), 2.0)]
+    cap = TIMESFM25.execution_capabilities
+    key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision, 128, 256,
+                   (0.1, 0.5, 0.9), execution_options=cap.execution_options)
+    reqs = tuple(PreparedRequest(BatchRequest(str(i), key, (1,) * len(x)), x, (128,) * len(x),
+                                 torch.isfinite(x), tuple(f'{i}-{j}' for j in range(len(x))), cap)
+                 for i, x in enumerate(xs))
+    plan, = plan_batches([r.metadata for r in reqs], max_rows=3, max_requests=2)
+    return PreparedBatch(plan, reqs)
+
+
+def test_bf16_rejects_fusion_in_direct_execution(runtime, fused_batch):
+    runtime.precision = 'bf16'
+    with pytest.raises(ValueError, match='BF16 requires one independent forecast'):
+        runtime.execute(fused_batch)
+
+
+def test_fusion_preserves_request_boundaries_and_resets_after_error(runtime, monkeypatch, fused_batch):
+    monkeypatch.setattr(timesfm_runtime, '_supports_split_linear', lambda *_: True)
+    layer = next(m for m in runtime.model.tokenizer.modules() if isinstance(m, torch.nn.Linear))
+    linear, calls = F.linear, []
+
+    def trace(inputs, weight, bias=None):
+        if weight is layer.weight:
+            calls.append(inputs.shape[0])
+        return linear(inputs, weight, bias)
+
+    monkeypatch.setattr(F, 'linear', trace)
+    results = runtime.execute(fused_batch).split()
+    assert calls == [1, 2, 1, 2] * 2
+    with torch.inference_mode():
+        for i, request in enumerate(fused_batch.requests):
+            ref = two_call_forecast(runtime.model, request.context, 256)[:, [0, 4, 8]]
+            torch.testing.assert_close(results[str(i)].values, ref, rtol=1e-5, atol=1e-5)
+    with pytest.raises(RuntimeError, match='cancel'):
+        with runtime.split_linear((1, 2)):
+            raise RuntimeError('cancel')
+    assert not runtime._split_linear_rows.get()
+
+
+@pytest.mark.parametrize('shape', [CHILLER_GRAPH_SHAPE, FUSED_GRAPH_SHAPE])
+def test_prepared_batch_fallback_uses_native_size_for_unknown_shapes(runtime, monkeypatch, shape):
     values, horizon = context((64, 64), -0.5), 33
     capabilities = TIMESFM25.execution_capabilities
     key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision, 64, horizon,
@@ -217,7 +265,6 @@ def test_prepared_batch_fallback_uses_fixed_forecast_flip_layout(runtime, monkey
     request = PreparedRequest(metadata, values, (64, 64), torch.isfinite(values), ('a', 'b'), capabilities)
     plan, = plan_batches([metadata], max_rows=2, max_requests=1)
     batch = PreparedBatch(plan, (request,))
-    runtime.flip_layout = 'packed'
     runtime.fixed_forecast = ServingFixedForecast('dense-graph', shape)
     expected = runtime.forecast(values, horizon)[:, [0, 4, 8]]
     decode, decode_rows = runtime.model.decode, []
@@ -228,7 +275,7 @@ def test_prepared_batch_fallback_uses_fixed_forecast_flip_layout(runtime, monkey
 
     monkeypatch.setattr(runtime.model, 'decode', counted)
     actual = runtime.execute(batch).values
-    assert decode_rows == expected_decode_rows
+    assert decode_rows == [2, 2]
     assert runtime.fixed_forecast.fallbacks == 2
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -270,3 +317,49 @@ def test_shared_prefill_cohort_gives_each_request_its_own_cache_copies(runtime):
         with torch.inference_mode():
             expected = two_call_forecast(runtime.model, value, 257)
         torch.testing.assert_close(stepper.finalize(state), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_fused_history_statistics_keep_the_original_request_sizes(monkeypatch):
+    from vtsfm.adapters.timesfm25.sign_batch import request_statistics
+
+    values = context((512,) * 13)
+    calls = []
+    for name in ('mean', 'std'):
+        method = getattr(torch.Tensor, name)
+
+        def trace(x, *args, method=method, name=name, **kwargs):
+            calls.append((name, len(x)))
+            return method(x, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, name, trace)
+    mean, std = request_statistics(values, (5, 8))
+    assert sorted(calls) == [('mean', 5), ('mean', 8), ('std', 5), ('std', 8)]
+    assert mean.shape == std.shape == (13, 1)
+
+
+def test_fixed_export_batches_both_signs_and_keeps_b1_projections(runtime, monkeypatch):
+    from benchmarks.engines.exports import tensor_forecaster
+
+    inputs = context((2048,))
+    with torch.inference_mode():
+        expected = two_call_forecast(runtime.model, inputs, 96)
+    decode, calls = runtime.model.decode, []
+    layer = next(m for m in runtime.model.tokenizer.modules() if isinstance(m, torch.nn.Linear))
+    linear, sizes = F.linear, []
+
+    def record(horizon, values, padding):
+        calls.append(len(values))
+        return decode(horizon, values, padding)
+
+    def project(values, weight, bias=None):
+        if weight is layer.weight:
+            sizes.append(len(values))
+        return linear(values, weight, bias)
+
+    monkeypatch.setattr(runtime.model, 'decode', record)
+    monkeypatch.setattr(F, 'linear', project)
+    module = tensor_forecaster('timesfm25', runtime)
+    with torch.inference_mode():
+        actual = module(inputs)
+    assert calls == [2] and sizes == [1, 1]
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
