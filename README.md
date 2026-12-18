@@ -236,19 +236,23 @@ See [benchmarks/nsight/README.md](benchmarks/nsight/README.md) for the required
 
 ### 6.6 Quickstart: Headline Result
 
-The headline TimesFM throughput comparison comes from the cross-engine driver
-(about 20 minutes on one A100):
+The Toto part of the headline (native FastAPI, fusion, and fusion with CUDA graph
+replay, from one client up to 320 req/s) comes from one driver and needs one idle A100:
 
 ```bash
-export PYTHONPATH="$PWD/src:$PWD/tests:$PWD"
+./scripts/setup.sh --adapter toto2
+export PYTHONPATH=src:tests:.
 chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chiller_6.json
-.venv-timesfm25/bin/python -m benchmarks.engines.workloads --adapter timesfm25 \
-  --chiller-file "$chiller_file" --data-dir data --out results/engine-cases/timesfm25.json
-.venv-timesfm25/bin/python -m benchmarks.engines.run --adapter timesfm25 \
-  --cases results/engine-cases/timesfm25.json --output results/engine-runs/timesfm25 \
-  --engines fastapi vtsfm-whole --workloads w1 w3 --rates 10 20 40 80 \
-  --payload-form base64 --rounds 3 --requests 100
+.venv-toto2/bin/python -m benchmarks.engines.workloads --adapter toto2 \
+  --chiller-file "$chiller_file" --out results/toto-cases.json
+.venv-toto2/bin/python -m benchmarks.toto_replay_http --gpu 0 \
+  --cases results/toto-cases.json --output results/toto-replay
 ```
+
+Add `--smoke` for a short functional check. See the
+[usage guide](docs/usage.md#reproduce-the-toto-replay-comparison) for the benchmark
+settings. For FastAPI against fusion on TimesFM or Moirai, use the
+[cross-engine driver](benchmarks/engines/README.md).
 
 **Checkpoints:** not needed; pinned Hugging Face checkpoints download on first use.
 
@@ -258,10 +262,10 @@ chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chille
 
 - **Dashboard:** https://forge.coreweave.com/wandb/jc6980-columbia-university/vtsfm-a100-final
 - **Platform:** Weights & Biases
-- **Run tags:** runs are grouped by optimization (11 groups); baseline and optimized arms are tagged per group.
-  The 640 runs of the final round are tagged `round-2-dec14` (December 14, commit `5710108`);
-  the earlier December 2 round is kept and tagged `round-1-dec02`.
-- **Report:** [vTSFM on A100, round 2 (December 14, 2026)][wandb-report]
+- **Final results:** [vTSFM serving results on A100 for December 17][wandb-dec17]. The report links the
+  trial tables and the scheduling and precision runs behind Sections 3 and 4.
+- **Earlier rounds:** [December 14 report][wandb-report] (640 runs tagged `round-2-dec14`, commit `5710108`)
+  and the December 2 runs (tagged `round-1-dec02`).
 
 ---
 
@@ -269,37 +273,39 @@ chiller_file=/path/to/AssetOpsBench/src/couchdb/scenarios_data/shared/iot/chille
 
 **Correctness check:** every completed nine-quantile forecast is compared with an
 independent native FP32 forecast from the pinned upstream model at
-`atol=rtol=1e-4`. In round 2 all 22,200 timed requests of the FastAPI, native and
-vTSFM comparison passed. The November 29 cross-engine matrix, which also covers Ray
+`atol=rtol=1e-4`. In the December 17 comparison all 18,900 timed requests
+(16,329,600 values) passed. The November 29 cross-engine matrix, which also covers Ray
 Serve and Triton, passed 55,800 of 55,800 timed requests
 ([report](docs/baselines/2026-11-29-cross-engine/report.md)).
 Batched anomaly calibration flagged the same 8 anomalies with bit-identical residuals.
 
 **Observations:**
 
-- **Fusion (3.72x TimesFM, 3.59x Toto, 2.95x Moirai, 4 slots vs 1 at 80 req/s):** it
+- **Fusion (3.19x TimesFM, 3.67x Toto, 2.96x Moirai, 4 slots vs 1 at 80 req/s):** it
   works because host overhead is per call; at batch 1 the GPU was 16 to 27% busy,
-  and batching shifts work onto the idle GPU. Gains shrink to 5 to 8% on
-  mixed-size traffic, where fewer requests share a shape.
-- **CUDA graph replay (4.71x dense, 5.46x paged):** it removes the roughly 11,000
-  per-forecast launches that Nsight identified. Paged KV went from slower than
-  dense in eager mode to faster under graphs, which shows host dispatch had been
-  hiding its kernel efficiency.
-- **Toto fast unit scaling (1.63x to 1.70x; 1.72x to 1.78x stride-aware):** it removes Python autograd wrapper
+  and batching shifts work onto the idle GPU. Gains shrink to 5 to 7% on
+  mixed-horizon bursts, where fewer requests share a shape.
+- **CUDA graph replay (1.86x to 2.91x over fusion at 320 req/s):** it replaces the
+  many small per-forecast launches that Nsight identified with one. It also helps
+  a single client, which fusion cannot batch: p95 falls 58 to 73% compared with fusion alone.
+- **Partial batches matter:** at 80 req/s, 260 of 300 Toto requests ran in groups
+  smaller than four. Capturing one graph per batch size from one to four rows cut p99 from
+  133 to 59 ms compared with a single four-row graph.
+- **Toto fast unit scaling (1.72x to 1.78x, December 14):** it removes Python autograd wrapper
   overhead that cProfile identified as the main cost; outputs match the upstream path within 1e-4.
-- **Trade-offs:** batched calibration uses 434 MiB more peak memory. CUDA graphs
-  only apply to the captured shape and hold private graph memory. Fused Moirai
-  attention cuts memory but must stay opt-in. Reduced precision is not free:
-  TimesFM TF32 failed parity.
-- **What did not work:** `torch.compile` was 0.85x to 0.99x at B1/C512, because
-  compiling only the inner modules leaves outer dispatch eager and adds guard
-  transitions. Continuous block batching was 0.83x (TimesFM), 0.33x (Moirai) and
-  0.26x (Toto) on saturated load, since unshared per-block steps add overhead when
-  whole forecasts already batch fully. Packed flip decoding gave 1.97x in the
-  December 2 round but had 69 of 4,320 parity misses, so it is not safe by default;
-  the split-linear variant measured in round 2 gave 1.79x (107.8 to 60.2 ms) with no
-  misses. Moirai was 0.92x vs FastAPI at B1, because it is already the
-  cheapest model with the least overhead to remove at batch 1.
+- **Trade-offs:** CUDA graphs only apply to the captured shapes and add 52 to 348 MiB
+  of peak memory. Batched calibration uses 434 MiB more. TimesFM BF16 saves 460 MiB
+  but is 5% slower than FP32.
+- **What did not work:** `torch.compile` was 0.95x (Toto) and 0.74x (Moirai) at B1/C512
+  and only 1.09x on TimesFM; compiling only the inner modules leaves outer dispatch
+  eager and adds guard transitions. Continuous block batching was 0.91x (TimesFM),
+  0.33x (Moirai) and 0.26x (Toto) on saturated load, since unshared per-block steps
+  add overhead when whole forecasts already batch fully. Fusion alone barely helps
+  Moirai with one client (1.06x vs FastAPI), because it is already the cheapest model.
+- **Parity failures we fixed:** packed TimesFM flip decoding, TimesFM TF32 and fused
+  Moirai attention were fast but first missed the tolerance on some inputs. The current versions keep
+  the native projection sizes and attention layout, and pass. The fixed flip
+  decoding still gave 1.79x (107.8 to 60.2 ms, December 14).
 
 ---
 
