@@ -1,0 +1,7 @@
+# Please look at pyproject.toml for pinned dependency versions used for the
+# reported results (one optional extra per adapter, installed via scripts/setup.sh):
+#
+#   ./scripts/setup.sh --cpu
+#   ./scripts/setup.sh --adapter timesfm25
+#   ./scripts/setup.sh --adapter toto2
+#   ./scripts/setup.sh --adapter moirai2
