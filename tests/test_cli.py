@@ -165,8 +165,9 @@ def test_compile_bf16_keeps_the_adapter_admission_limits(adapter, max_rows, monk
         build_vllm_command(**options, max_num_seqs=5)
 
 
-@pytest.mark.parametrize('adapter', ['toto2', 'moirai2'])
-def test_wider_admission_is_explicit_and_eager_measured_precision_only(adapter, tmp_path, monkeypatch):
+@pytest.mark.parametrize(('adapter', 'precisions'), [('toto2', ('fp32',)), ('moirai2', ('fp32', 'tf32'))])
+def test_wider_admission_is_explicit_and_eager_measured_precision_only(
+        adapter, precisions, tmp_path, monkeypatch):
     from dataclasses import asdict
     from vtsfm.adapters import get_adapter
     from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits
@@ -186,8 +187,11 @@ def test_wider_admission_is_explicit_and_eager_measured_precision_only(adapter, 
     with pytest.raises(ValueError, match='Use --forecast-precision fp32 --forecast-execution eager'):
         build_vllm_command(**(options | {'forecast_execution': 'compile'}),
                            forecast_precision='bf16', forecast_limits=limits)
-    assert spec.wide_admission_precisions == ('fp32', 'tf32', 'bf16')
-    for precision in spec.wide_admission_precisions:
+    assert spec.wide_admission_precisions == precisions
+    for precision in {'fp32', 'tf32', 'bf16'} - set(precisions):
+        with pytest.raises(ValueError, match='Use --forecast-precision fp32 --forecast-execution eager'):
+            build_vllm_command(**options, forecast_precision=precision, forecast_limits=limits)
+    for precision in precisions:
         _, environment = build_vllm_command(**options, forecast_precision=precision, forecast_limits=limits)
         assert json.loads(environment[FORECAST_LIMITS_ENV]) == asdict(wider)
         assert resolve_adapter_limits(spec, environment) == wider
