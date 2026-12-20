@@ -59,6 +59,7 @@ TOTO2 = AdapterSpec(
         max_scheduled_requests=16,
         max_forward_bytes=88_081_408,
     ),
+    wide_admission_precisions=('fp32', 'tf32', 'bf16'),
     admission_cost='vtsfm.adapters.toto2.admission:forecast_cost',
     execution_capabilities=ExecutionCapabilities(
         max_context=FORECAST_SETTINGS.max_context, max_horizon=FORECAST_SETTINGS.max_horizon,
