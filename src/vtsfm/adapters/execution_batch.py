@@ -9,6 +9,7 @@ import torch
 
 from vtsfm.batching import BatchKey, BatchRequest, plan_batches
 from vtsfm.execution import PreparedBatch, PreparedRequest
+from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 
 
 # Adapters whose native forecast at horizon H equals the first H steps of a
@@ -17,12 +18,21 @@ HORIZON_FUSION_ENV = 'VTSFM_FUSE_HORIZONS'
 HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2')
 
 
+def _require_fp32(name, environment):
+    # Fused BF16 and TF32 forecasts drift from the same requests served alone (#145),
+    # and the native probes behind these options ran in FP32 with TF32 disabled.
+    if environment.get(PRECISION_ENV, 'fp32') != 'fp32' or environment.get(TF32_OVERRIDE_ENV, '0') != '0':
+        raise ValueError(f'{name}=1 requires FP32 with TF32 disabled')
+
+
 def horizon_fusion_enabled(spec, environment):
     value = environment.get(HORIZON_FUSION_ENV, '0')
     if value not in ('0', '1'):
         raise ValueError(f'{HORIZON_FUSION_ENV} must be 0 or 1')
     if value == '1' and (spec is None or spec.name not in HORIZON_FUSION_ADAPTERS):
         raise ValueError(f'{HORIZON_FUSION_ENV}=1 supports only {", ".join(HORIZON_FUSION_ADAPTERS)}')
+    if value == '1':
+        _require_fp32(HORIZON_FUSION_ENV, environment)
     return value == '1'
 
 
