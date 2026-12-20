@@ -110,6 +110,29 @@ def metropt_long_cases(data_dir, batch_cap):
     return long_horizon, sweep, provenance
 
 
+def metropt_mixed_cases(data_dir):
+    """Small mixed-shape requests at H96: the #53 offered-load shapes, not its original trace."""
+    from benchmarks.model_evaluation import _assetops_data
+    from benchmarks.prepare_data import COLUMNS
+
+    histories, _, timestamps, provenance = _assetops_data(data_dir)
+    cases = []
+    for number, contexts in enumerate(((512,), (512, 512), (1024,) * 4, (2048,), (384, 512))):
+        name = f'metropt-mixed-{number}-b{len(contexts)}-c{"-".join(map(str, sorted(set(contexts))))}-h96'
+        origin = histories.shape[1] - 1024 - 67 * number
+        inputs = [{'item_id': f'mp_1/{COLUMNS[row][0]}/{name}/row-{row}',
+                   'target': histories[row, origin - context:origin].tolist()}
+                  for row, context in enumerate(contexts)]
+        cases.append({
+            'name': name, 'source': 'metropt',
+            'provenance': {'origin': origin, 'last_history_time': timestamps[origin - 1],
+                           'uses_tiled_source': False, 'observed_future_labels_scored': False},
+            'data': {'inputs': inputs, 'parameters': {'prediction_length': 96,
+                                                      'quantile_levels': [level / 10 for level in range(1, 10)]}},
+        })
+    return cases, provenance
+
+
 def _timesfm_launch_policies(cases, limits):
     """Check launch limits for both modes and verify block admission for each case alone."""
     from vtsfm.cli import build_vllm_command
@@ -150,7 +173,7 @@ def _timesfm_launch_policies(cases, limits):
     return modes
 
 
-def build_manifest(adapter, chiller_path, data_dir=None):
+def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False):
     if adapter not in ADAPTERS:
         raise ValueError(f'Unknown issue #51 adapter {adapter!r}')
     policy = importlib.import_module(f'vtsfm.adapters.{adapter}.admission')
@@ -170,6 +193,13 @@ def build_manifest(adapter, chiller_path, data_dir=None):
     elif adapter in LONG_WORKLOAD_ADAPTERS:
         omitted = {key: 'Prepared MetroPT fixture not supplied' for key in ('w4', 'w5')}
 
+    if mixed_w3:
+        if data_dir is None:
+            raise ValueError('Mixed-shape W3 requires the prepared MetroPT fixture')
+        mixed, sources['metropt'] = metropt_mixed_cases(data_dir)
+        cases.extend(mixed)
+        workloads['w3'] = [case['name'] for case in mixed]
+
     for case in cases:
         case['geometry'] = _geometry(case, policy)
     worst = policy.forecast_cost(limits.max_request_rows, limits.max_context, limits.max_horizon)
@@ -181,7 +211,8 @@ def build_manifest(adapter, chiller_path, data_dir=None):
         'notes': {
             'w1': 'One outstanding HTTP request. Cycle the four cases in order.',
             'w2': f'One request with {batch_cap} rows at the measured adapter cap for all engines, including native.',
-            'w3': 'Use the same four input cases as W1 with a common seeded open-loop arrival schedule.',
+            'w3': ('Five mixed request shapes with a common seeded open-loop arrival schedule.' if mixed_w3 else
+                   'Use the same four input cases as W1 with a common seeded open-loop arrival schedule.'),
             'w4': 'Long-horizon HTTP comparison. B2/C512/H1024 as in the TimesFM continuous benchmark.',
             'w5': f'Memory sweep at admitted {batch_cap} rows per request. C7168 inputs reuse the prepared timeline.',
             'metrics': 'Serving workload only. No future labels or forecast accuracy are scored.',
@@ -199,9 +230,13 @@ def main():
     source.add_argument('--chiller-file', type=Path, help='Pinned AssetOpsBench chiller_6.json')
     source.add_argument('--assetops-root', type=Path, help='AssetOpsBench checkout (default AOB_ROOT)')
     parser.add_argument('--data-dir', type=Path, help='Prepared MetroPT fixture for TimesFM/Moirai W4/W5')
+    parser.add_argument('--mixed-w3', action='store_true',
+                        help='Replace the W3 cases with five mixed MetroPT request shapes (needs --data-dir)')
     args = parser.parse_args()
+    if args.mixed_w3 and args.data_dir is None:
+        parser.error('--mixed-w3 requires --data-dir')
     path = args.chiller_file or (args.assetops_root / CHILLER_PATH if args.assetops_root else workload.data_path())
-    manifest = build_manifest(args.adapter, path, args.data_dir)
+    manifest = build_manifest(args.adapter, path, args.data_dir, mixed_w3=args.mixed_w3)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open('x') as output:
         output.write(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
