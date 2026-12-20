@@ -282,3 +282,98 @@ def test_mixed_w3_replaces_only_the_offered_load_cases(monkeypatch):
     lengths = [[len(item['target']) for item in case['data']['inputs']] for case in cases]
     assert lengths == [[512], [512, 512], [1024] * 4, [2048], [384, 512]]
     assert len({case['name'] for case in cases}) == 5 and provenance == {'dataset': 'test'}
+
+
+W6_NAMES = ['metropt-b1-c128-h128', 'metropt-b2-c128-h513', 'metropt-b1-c512-h129', 'metropt-b2-c512-h1024']
+W6_ORDER = [W6_NAMES[index] for index in (3, 0, 3, 1, 2, 1, 2, 0)]
+
+
+def _w6_cases():
+    return {name: {'name': name, 'data': {
+        'inputs': [{'item_id': f'{name}/row-{row}', 'target': [1.0, 2.0]} for row in range(rows)],
+        'parameters': {'prediction_length': 4, 'quantile_levels': [0.5]},
+    }} for name, rows in zip(W6_NAMES, (1, 2, 1, 2))}
+
+
+def test_w6_trace_offers_fixed_mixed_bursts_and_keeps_a_partial_burst():
+    http, native = (next(run.configurations({'w6': W6_NAMES}, native=flag)) for flag in (False, True))
+    assert (http['load'], native['load']) == ('mixed-burst', 'sequential')
+    arrivals, _ = run.trace(http, _w6_cases(), 'model', 36, 1, 0)
+    # Two full bursts of 16 and four requests in the last one.
+    assert [arrival['offset_s'] for arrival in arrivals] == [0.] * 16 + [.25] * 16 + [.5] * 4
+    assert [arrival['case'] for arrival in arrivals] == (W6_ORDER * 5)[:36]
+    assert [arrival['series'] for arrival in arrivals[:4]] == [2, 1, 2, 2]
+    item_ids = [item for arrival in arrivals for item in arrival['item_ids']]
+    assert len(set(item_ids)) == len(item_ids)
+    # The independent native arm runs the same cases without an offer schedule.
+    direct, _ = run.trace(native, _w6_cases(), 'model', 36, 1, 0)
+    assert [arrival['case'] for arrival in direct] == [arrival['case'] for arrival in arrivals]
+    assert all(arrival['offset_s'] is None for arrival in direct)
+
+
+@pytest.mark.parametrize('names', [W6_NAMES[:3], [*W6_NAMES[:3], W6_NAMES[0]]])
+def test_w6_trace_rejects_a_malformed_case_list(names):
+    point = next(run.configurations({'w6': names}))
+    with pytest.raises(ValueError, match='four distinct'):
+        run.trace(point, _w6_cases(), 'model', 16, 1, 0)
+
+
+def test_w6_warms_every_size_before_timing(tmp_path, monkeypatch):
+    seen = []
+
+    def forecast(data):
+        seen.append(data['inputs'][0]['item_id'].split('/')[0])
+
+    monkeypatch.setattr(run, 'native_comparison', lambda *args: None)
+    monitor = SimpleNamespace(verify=lambda: None, used=lambda: 2048, conflicts=[])
+    args = SimpleNamespace(requests=8, seed=0, nsys=None, timeout=1, payload_form='json')
+    point = next(run.configurations({'w6': W6_NAMES}, native=True))
+    run.measure(tmp_path / 'W6', point, _w6_cases(), 'model', args, 1, monitor, lambda _: {},
+                engine='native', native=SimpleNamespace(predict_array=forecast),
+                reference=dict.fromkeys(W6_NAMES))
+    # The first three requests cover only two sizes. One warmup per size comes first.
+    assert sorted(seen[:4]) == sorted(W6_NAMES)
+    assert seen[4:] == W6_ORDER
+    result = json.loads((tmp_path / 'W6' / 'point.json').read_text())
+    assert result['status'] == 'passed' and result['completed'] == 8
+    assert [sample['case'] for sample in result['samples']] == W6_ORDER
+
+
+@pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
+def test_manifest_adds_w6_for_every_model_and_explains_a_missing_fixture(monkeypatch, adapter):
+    import numpy as np
+
+    from benchmarks import model_evaluation
+    from benchmarks.engines import workloads
+    from benchmarks.prepare_data import COLUMNS
+
+    steps = 9000
+    series = np.sin(np.arange(len(COLUMNS) * steps).reshape(len(COLUMNS), steps) / 50).astype(np.float32)
+    monkeypatch.setattr(model_evaluation, '_assetops_data', lambda _: (
+        series, np.ones(steps, dtype=bool), [str(step) for step in range(steps)], {'source': 'synthetic'}))
+
+    def chiller(_, path, rows):
+        def one(name, count):
+            inputs = [{'item_id': f'{name}/{row}', 'target': [0.] * 2048} for row in range(count)]
+            return {'name': name, 'source': 'chiller6', 'provenance': {}, 'data': {
+                'inputs': inputs, 'parameters': {'prediction_length': 96, 'quantile_levels': [.1, .5, .9]}}}
+        return [one(f'b1-{index}', 1) for index in range(4)], one('large', rows), {}
+
+    monkeypatch.setattr(workloads, 'chiller_cases', chiller)
+    manifest = workloads.build_manifest(adapter, None, 'fixture')
+    assert manifest['workloads']['w6'] == W6_NAMES and 'w6' not in manifest['omitted_workloads']
+    names = [case['name'] for case in manifest['cases']]
+    # W4 and W6 share one B2/C512/H1024 case.
+    assert len(set(names)) == len(names) and set(W6_NAMES) <= set(names)
+    cases = {case['name']: case for case in manifest['cases']}
+    assert [(cases[name]['geometry']['rows'], cases[name]['geometry']['context'], cases[name]['geometry']['horizon'])
+            for name in W6_NAMES] == [(1, 128, 128), (2, 128, 513), (1, 512, 129), (2, 512, 1024)]
+    if adapter != 'toto2':
+        assert manifest['workloads']['w4'] == [W6_NAMES[3]]
+    point = next(run.configurations({'w6': manifest['workloads']['w6']}))
+    arrivals, _ = run.trace(point, cases, 'model', 16, 1, 0)
+    assert [arrival['case'] for arrival in arrivals] == W6_ORDER * 2
+
+    without = workloads.build_manifest(adapter, None)
+    assert 'w6' not in without['workloads']
+    assert without['omitted_workloads']['w6'] == 'Prepared MetroPT fixture not supplied'
