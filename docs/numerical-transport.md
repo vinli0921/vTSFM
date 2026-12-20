@@ -84,6 +84,7 @@ when their horizons end in the same output block (128 steps for TimesFM,
 768 for Toto). The call runs at the longest horizon and each response keeps
 its own leading steps. A native A100 probe found the leading steps of a
 longer forecast equal to the shorter forecast for these two models in FP32
+on synthetic inputs at context widths 128, 512 and 2048
 (TimesFM exactly, Toto within 4e-5); Moirai did not hold at every horizon
 and is excluded. Served parity under load has to pass before this becomes a
 default. Every row must fill the context width. Clients can request
