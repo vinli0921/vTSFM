@@ -46,7 +46,8 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
     block = capabilities.output_block_size if fuse_horizons else None
 
     def bucket(horizon):
-        # Horizons in one output block run the same model calls.
+        # Horizons in one output block may share a call. For Toto the decoded patch
+        # count still grows with the horizon, so short members pay for the longest.
         if block is None:
             return horizon
         return min(-(-horizon // block) * block, capabilities.max_horizon)
@@ -91,7 +92,10 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
     for key, compatible in groups.items():
         row_cap = max_rows
         if limits is not None:
-            cost = cost_for_shape(1, key.context_length, key.prediction_length)
+            # The call runs at the longest scheduled horizon, so charge that and not the
+            # block ceiling. Short members can still get a tighter cap than they would alone.
+            longest = max(by_id[request.request_id].horizon for request in compatible)
+            cost = cost_for_shape(1, key.context_length, longest)
             row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))
         for fits, group in groupby(compatible, key=lambda request: request.row_count <= row_cap):
             if not fits:
