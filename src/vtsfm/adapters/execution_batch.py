@@ -48,6 +48,8 @@ def context_fusion_enabled(spec, environment):
         raise ValueError(f'{CONTEXT_FUSION_ENV} must be 0 or 1')
     if value == '1' and (spec is None or spec.name not in CONTEXT_FUSION_ADAPTERS):
         raise ValueError(f'{CONTEXT_FUSION_ENV}=1 supports only {", ".join(CONTEXT_FUSION_ADAPTERS)}')
+    if value == '1':
+        _require_fp32(CONTEXT_FUSION_ENV, environment)
     return value == '1'
 
 

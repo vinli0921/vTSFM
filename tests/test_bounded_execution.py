@@ -253,3 +253,8 @@ def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
     assert context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1'}) and not context_fusion_enabled(spec, {})
     with pytest.raises(ValueError, match='supports only'):
         context_fusion_enabled(get_adapter('timesfm25'), {CONTEXT_FUSION_ENV: '1'})
+    for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
+                    {'NVIDIA_TF32_OVERRIDE': '1'}):
+        with pytest.raises(ValueError, match='requires FP32'):
+            context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1', **reduced})
+        assert not context_fusion_enabled(spec, reduced)
