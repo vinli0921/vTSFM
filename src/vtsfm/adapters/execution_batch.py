@@ -92,8 +92,8 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
     for key, compatible in groups.items():
         row_cap = max_rows
         if limits is not None:
-            # Charge the longest scheduled horizon in this group, not the block ceiling,
-            # so fusion never caps rows more tightly than same-horizon grouping would.
+            # The call runs at the longest scheduled horizon, so charge that and not the
+            # block ceiling. Short members can still get a tighter cap than they would alone.
             longest = max(by_id[request.request_id].horizon for request in compatible)
             cost = cost_for_shape(1, key.context_length, longest)
             row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))

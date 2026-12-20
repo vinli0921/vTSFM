@@ -172,6 +172,25 @@ def test_horizon_fusion_shares_one_call_within_an_output_block(torch, adapter, t
     assert sorted(runtime.calls) == [('single', 1, 17), ('single', 1, 33)]
 
 
+def test_horizon_fusion_charges_the_longest_scheduled_horizon(torch):
+    """A tight work limit that fits the scheduled horizons must not be charged at the block ceiling."""
+    from dataclasses import replace
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter('toto2')
+    cost = resolve_cost(spec)
+    limits = replace(spec.admission_limits, max_execution_work=cost(4, 32, 64).work_units)
+    ceiling = spec.execution_capabilities.output_block_size
+    assert limits.execution_row_cap(cost(1, 32, ceiling).work_units) < 4
+    requests = [_request(torch, name, rows=1, horizon=horizon)
+                for name, horizon in (('A', 33), ('B', 64), ('C', 48), ('D', 64))]
+    runtime = _Runtime(torch)
+    list(execute_scheduled(runtime, spec, requests, 16, limits=limits, cost_for_shape=cost, fuse_horizons=True))
+    assert runtime.calls == [('batch', 4, 64)]
+
+
 def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
     from vtsfm.adapters import get_adapter
     from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, horizon_fusion_enabled
