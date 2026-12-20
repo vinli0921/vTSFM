@@ -1,5 +1,6 @@
 """Combine compatible requests after vLLM assigns the worker slots."""
 
+from dataclasses import replace
 from itertools import groupby
 import json
 from pathlib import Path
@@ -10,11 +11,30 @@ from vtsfm.batching import BatchKey, BatchRequest, plan_batches
 from vtsfm.execution import PreparedBatch, PreparedRequest
 
 
-def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None):
+# Adapters whose native forecast at horizon H equals the first H steps of a
+# longer forecast within the same output block (A100 native probe, FP32).
+HORIZON_FUSION_ENV = 'VTSFM_FUSE_HORIZONS'
+HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2')
+
+
+def horizon_fusion_enabled(spec, environment):
+    value = environment.get(HORIZON_FUSION_ENV, '0')
+    if value not in ('0', '1'):
+        raise ValueError(f'{HORIZON_FUSION_ENV} must be 0 or 1')
+    if value == '1' and (spec is None or spec.name not in HORIZON_FUSION_ADAPTERS):
+        raise ValueError(f'{HORIZON_FUSION_ENV}=1 supports only {", ".join(HORIZON_FUSION_ADAPTERS)}')
+    return value == '1'
+
+
+def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None,
+                      fuse_horizons=False):
     """Yield one [series, native quantiles, horizon] tensor per worker slot.
 
-    Only consecutive requests with full histories can share a call.
-    Keep a request separate if it exceeds the fusion limit.
+    With fuse_horizons, requests whose horizons end in the same output block
+    share one call at the longest horizon, and each output keeps only its own
+    steps. Requests with full histories and the same shape can share a call, even
+    when other shapes are scheduled between them. Keep a request separate if
+    it exceeds the fusion limit. Ragged requests run alone, in slot order.
     """
     capabilities = spec.execution_capabilities
 
@@ -23,17 +43,26 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         return (len(request.item_ids) <= max_rows
                 and all(length == width for length in request.context_lengths))
 
-    def trace(kind, members):
+    block = capabilities.output_block_size if fuse_horizons else None
+
+    def bucket(horizon):
+        # Horizons in one output block run the same model calls.
+        if block is None:
+            return horizon
+        return min(-(-horizon // block) * block, capabilities.max_horizon)
+
+    def trace(kind, members, horizon=None):
         if trace_path is None:
             return
         first = members[0]
-        work = sum(cost_for_shape(len(request.item_ids), request.context.shape[1], request.horizon).work_units
+        horizon = first.horizon if horizon is None else horizon
+        work = sum(cost_for_shape(len(request.item_ids), request.context.shape[1], horizon).work_units
                    for request in members) if cost_for_shape is not None else None
         with Path(trace_path).open('a') as stream:
             stream.write(json.dumps({
                 'kind': kind, 'request_ids': [request.request_id for request in members],
                 'rows': sum(len(request.item_ids) for request in members),
-                'horizon': first.horizon, 'context_length': first.context.shape[1],
+                'horizon': horizon, 'context_length': first.context.shape[1],
                 'execution_work': work,
             }) + '\n')
 
@@ -42,45 +71,59 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         trace('single', (request,))
         return values
 
-    for can_batch, run in groupby(requests, key=eligible):
-        if not can_batch:
-            for request in run:
-                yield single(request)
+    # Group compatible requests across the whole step, not only adjacent
+    # ones, so mixed traffic such as A B A B can share two calls instead of
+    # four. Each output still returns in worker slot order.
+    results = {}
+    by_id = {}
+    groups = {}
+    for request in requests:
+        if not eligible(request):
             continue
+        by_id[request.request_id] = request
+        # Use all native quantiles in the key. Each client can request a subset.
+        key = BatchKey(spec.name, spec.model_id, spec.model_revision,
+                       request.context.shape[1], bucket(request.horizon), capabilities.quantiles,
+                       execution_options=capabilities.execution_options)
+        groups.setdefault(key, []).append(
+            BatchRequest(request.request_id, key, (1,) * len(request.item_ids)))
 
-        by_id = {}
-        metadata = []
-        for request in run:
-            by_id[request.request_id] = request
-            # Use all native quantiles in the key. Each client can request a subset.
-            key = BatchKey(spec.name, spec.model_id, spec.model_revision,
-                           request.context.shape[1], request.horizon, capabilities.quantiles,
-                           execution_options=capabilities.execution_options)
-            metadata.append(BatchRequest(request.request_id, key, (1,) * len(request.item_ids)))
-
-        for key, compatible in groupby(metadata, key=lambda request: request.key):
-            row_cap = max_rows
-            if limits is not None:
-                cost = cost_for_shape(1, key.context_length, key.prediction_length)
-                row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))
-            for fits, group in groupby(compatible, key=lambda request: request.row_count <= row_cap):
-                if not fits:
-                    for request in group:
-                        yield single(by_id[request.request_id])
+    for key, compatible in groups.items():
+        row_cap = max_rows
+        if limits is not None:
+            cost = cost_for_shape(1, key.context_length, key.prediction_length)
+            row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))
+        for fits, group in groupby(compatible, key=lambda request: request.row_count <= row_cap):
+            if not fits:
+                for request in group:
+                    results[request.request_id] = single(by_id[request.request_id])
+                continue
+            # The scheduler already limits requests per step. A second cap would
+            # split batches that fit the row and work limits (#75).
+            for plan in plan_batches(group, max_rows=row_cap, max_requests=len(requests)):
+                members = tuple(by_id[part.request_id] for part in plan.request_slices)
+                if len(members) == 1:
+                    results[members[0].request_id] = single(members[0])
                     continue
-                # The scheduler already limits requests per step. A second cap would
-                # split batches that fit the row and work limits (#75).
-                for plan in plan_batches(group, max_rows=row_cap, max_requests=len(requests)):
-                    members = tuple(by_id[part.request_id] for part in plan.request_slices)
-                    if len(members) == 1:
-                        yield single(members[0])
-                        continue
-                    prepared = tuple(PreparedRequest(
-                        BatchRequest(request.request_id, plan.key, (1,) * len(request.item_ids)),
-                        request.context, request.context_lengths,
-                        torch.ones_like(request.context, dtype=torch.bool), request.item_ids, capabilities,
-                    ) for request in members)
-                    outputs = runtime.execute(PreparedBatch(plan, prepared)).split()
-                    trace('batch', members)
-                    for request in members:
-                        yield outputs[request.request_id].values
+                # Run at the longest member horizon, not the bucket ceiling.
+                horizon = max(request.horizon for request in members)
+                plan = replace(plan, key=replace(plan.key, prediction_length=horizon))
+                prepared = tuple(PreparedRequest(
+                    BatchRequest(request.request_id, plan.key, (1,) * len(request.item_ids)),
+                    request.context, request.context_lengths,
+                    torch.ones_like(request.context, dtype=torch.bool), request.item_ids, capabilities,
+                ) for request in members)
+                outputs = runtime.execute(PreparedBatch(plan, prepared)).split()
+                trace('batch', members, horizon)
+                for request in members:
+                    values = outputs[request.request_id].values
+                    if request.horizon != horizon:
+                        # Copy so the short forecast does not keep the longer tensor alive.
+                        values = values[..., :request.horizon].clone()
+                    results[request.request_id] = values
+
+    for request in requests:
+        if request.request_id in results:
+            yield results.pop(request.request_id)
+        else:
+            yield single(request)

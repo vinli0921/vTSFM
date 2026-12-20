@@ -137,6 +137,7 @@ def main():
                         nsys=None, diagnostic=False)
     args = parser.parse_args()
     args.precision = 'fp32'
+    args.fuse_horizons = False
     args.output = args.output.resolve()
     args.requests = 8 if args.smoke else 100
     args.rates = (80., 320.) if args.smoke else (10., 20., 40., 80., 160., 320.)

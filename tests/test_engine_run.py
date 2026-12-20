@@ -137,7 +137,7 @@ def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, en
     assert error in capsys.readouterr().err
 
 
-def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32'):
+def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False):
     """Run ``run_http`` against a fake server; return the command, environment and settings."""
     from benchmarks import run as benchmarks_run
 
@@ -173,7 +173,7 @@ def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32'):
 
     args = SimpleNamespace(
         adapter=adapter, gpu=0, precision=precision, payload_form='json', diagnostic=False, nsys=None,
-        startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+        fuse_horizons=fuse_horizons, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
     directory = tmp_path / f'round-1-{engine}'
@@ -201,6 +201,15 @@ def test_run_http_records_the_launched_model_policy(
     assert env[variable] == expected
     assert settings[setting] == expected
     assert settings['launch_environment'][variable] == expected
+
+
+@pytest.mark.parametrize('fuse,expected', [(False, '0'), (True, '1')])
+def test_run_http_passes_horizon_fusion_to_the_server(tmp_path, monkeypatch, fuse, expected):
+    # An inherited setting must not change either arm.
+    monkeypatch.setenv('VTSFM_FUSE_HORIZONS', '0' if fuse else '1')
+    _, env, settings = _launch(tmp_path, monkeypatch, 'toto2', 'vtsfm-whole', fuse_horizons=fuse)
+    assert env['VTSFM_FUSE_HORIZONS'] == expected
+    assert settings['launch_environment']['VTSFM_FUSE_HORIZONS'] == expected
 
 
 @pytest.mark.parametrize('engine,precision,slots,rows', [
