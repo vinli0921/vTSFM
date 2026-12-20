@@ -95,8 +95,11 @@ requests with unequal lengths. Shorter histories get masked NaN padding on
 the left up to the widest member, the same treatment a single ragged
 request already receives. Padding at most doubles a member's context, so
 short members pay more compute per call. Admission still charges each
-request at its own width. Every row must fill the context width. Clients can request
-different quantiles because the model computes all native channels.
+request at its own width. The padded inputs stay within `max_forward_bytes`,
+because startup requires room for a maximum-size request in every slot.
+
+Without `VTSFM_FUSE_CONTEXTS=1`, every row in a shared call must fill the
+context width. Clients can request different quantiles because the model computes all native channels.
 
 The fusion limit applies to the rows in a shared call. A request with
 unequal lengths or more rows than the fusion limit runs alone if it passes
