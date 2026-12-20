@@ -87,7 +87,15 @@ longer forecast equal to the shorter forecast for these two models in FP32
 on synthetic inputs at context widths 128, 512 and 2048
 (TimesFM exactly, Toto within 4e-5); Moirai did not hold at every horizon
 and is excluded. Served parity under load has to pass before this becomes a
-default. Every row must fill the context width. Clients can request
+default.
+
+Experimental: `VTSFM_FUSE_CONTEXTS=1` (Toto only) lets requests whose
+history widths round up to the same power of two share a call, including
+requests with unequal lengths. Shorter histories get masked NaN padding on
+the left up to the widest member, the same treatment a single ragged
+request already receives. Padding at most doubles a member's context, so
+short members pay more compute per call. Admission still charges each
+request at its own width. Every row must fill the context width. Clients can request
 different quantiles because the model computes all native channels.
 
 The fusion limit applies to the rows in a shared call. A request with

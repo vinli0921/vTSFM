@@ -202,3 +202,47 @@ def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
         horizon_fusion_enabled(get_adapter('moirai2'), {HORIZON_FUSION_ENV: '1'})
     with pytest.raises(ValueError, match='must be 0 or 1'):
         horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: 'yes'})
+
+
+def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
+    """Opt-in (Toto): widths in one power-of-two bucket share a call with masked left padding."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import (
+        CONTEXT_FUSION_ENV, context_fusion_enabled, execute_scheduled)
+    from vtsfm.admission import resolve_cost
+    from vtsfm.execution import ExecutionResult
+
+    spec = get_adapter('toto2')
+    cost = resolve_cost(spec)
+
+    class Runtime(_Runtime):
+        def execute(self, batch):
+            width = batch.plan.key.context_length
+            rows = []
+            for request in batch.requests:
+                assert request.context.shape[1] == width and request.capabilities.supports_ragged_batching
+                for row, mask, length in zip(request.context, request.observed_mask, request.context_lengths):
+                    assert mask.tolist() == [False] * (width - length) + [True] * length
+                    assert torch.isnan(row[~mask]).all() and torch.isfinite(row[mask]).all()
+                rows.append(request.context)
+            context = torch.cat(rows)
+            self.calls.append(('batch', len(context), width, batch.plan.key.prediction_length))
+            return ExecutionResult(batch, self._values(context, batch.plan.key.prediction_length))
+
+    requests = [_request(torch, 'A', rows=1, lengths=(100,)), _request(torch, 'B', rows=1, lengths=(128,)),
+                _request(torch, 'C', rows=2, lengths=(70, 90)),  # Ragged joins the same bucket.
+                _request(torch, 'D', rows=1, lengths=(129,))]  # Next power of two: separate.
+    runtime = Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 8, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=cost, fuse_contexts=True))
+    assert runtime.calls == [('batch', 4, 128, 129), ('single', 1, 129)]
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert events[0]['request_ids'] == ['A', 'B', 'C'] and events[0]['context_length'] == 128
+    assert events[0]['execution_work'] == cost(4, 128, 129).work_units
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+
+    assert context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1'}) and not context_fusion_enabled(spec, {})
+    with pytest.raises(ValueError, match='supports only'):
+        context_fusion_enabled(get_adapter('timesfm25'), {CONTEXT_FUSION_ENV: '1'})
