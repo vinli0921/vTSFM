@@ -202,3 +202,10 @@ def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
         horizon_fusion_enabled(get_adapter('moirai2'), {HORIZON_FUSION_ENV: '1'})
     with pytest.raises(ValueError, match='must be 0 or 1'):
         horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: 'yes'})
+    for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
+                    {'NVIDIA_TF32_OVERRIDE': '1'}):
+        with pytest.raises(ValueError, match='requires FP32'):
+            horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', **reduced})
+        assert not horizon_fusion_enabled(get_adapter('toto2'), reduced)
+    assert horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', 'VTSFM_PRECISION': 'fp32',
+                                                         'NVIDIA_TF32_OVERRIDE': '0'})
