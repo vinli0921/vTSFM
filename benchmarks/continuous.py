@@ -352,6 +352,13 @@ def main(argv=None):
     parser.add_argument('--saturated-interval', type=float, default=.001)
     parser.add_argument('--burst-size', type=int, default=16)
     parser.add_argument('--burst-interval', type=float, default=.25)
+    parser.add_argument('--whole-slots', type=int, default=4,
+                        help='Scheduled requests for whole and continuous modes')
+    parser.add_argument('--whole-batch-rows', type=int, default=8,
+                        help='Fusion row cap for whole and continuous modes')
+    parser.add_argument('--forecast-precision', choices=('fp32', 'tf32', 'bf16'), default='fp32')
+    parser.add_argument('--forecast-limits', type=Path,
+                        help='JSON admission limits passed to every server, e.g. the wider profile')
     args = parser.parse_args(argv)
     modes, scenarios = args.modes.split(','), args.scenarios.split(',')
     if not modes or set(modes) - {'single', 'whole', 'continuous'} or len(set(modes)) != len(modes):
@@ -401,8 +408,13 @@ def main(argv=None):
                 'arrival_offsets_s': offsets_by_scenario,
                 'arrival_case_indices': indices_by_scenario,
                 'input_kind': 'AssetOpsBench sensor histories with documented causal fills; repeated queries; no label scoring',
-                'settings': (f"{os.environ.get('VTSFM_FORECAST_EXECUTION', 'eager')} FP32, "
-                             'TF32 disabled, async scheduling disabled'),
+                'settings': (f"{os.environ.get('VTSFM_FORECAST_EXECUTION', 'eager')} "
+                             f"{args.forecast_precision.upper()}, TF32 "
+                             f"{'enabled' if args.forecast_precision == 'tf32' else 'disabled'}, "
+                             'async scheduling disabled'),
+                'whole_slots': args.whole_slots, 'whole_batch_rows': args.whole_batch_rows,
+                'forecast_limits': (json.loads(args.forecast_limits.read_text())
+                                    if args.forecast_limits else None),
                 'warmup_requests_per_scenario': args.warmup_requests,
                 'warmup_timeout_s': args.warmup_timeout,
                 'continuous_prefill_group_steps': (os.environ.get(PREFILL_GROUP_STEPS_ENV, '0')
@@ -439,9 +451,11 @@ def main(argv=None):
         trace = directory / 'steps.jsonl'
         command, environment = build_vllm_command(
             adapter=args.adapter, port=args.port, benchmark=True,
-            max_num_seqs=1 if mode == 'single' else 4,
-            forecast_batch_rows=None if mode == 'single' else 8,
-            continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit)
+            max_num_seqs=1 if mode == 'single' else args.whole_slots,
+            forecast_batch_rows=None if mode == 'single' else args.whole_batch_rows,
+            continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit,
+            forecast_precision=args.forecast_precision,
+            forecast_limits=str(args.forecast_limits) if args.forecast_limits else None)
         if args.adapter == 'timesfm25' and environment[FLIP_LAYOUT_ENV] != metadata['timesfm_flip_layout']:
             raise RuntimeError('TimesFM flip layout changed between scheduling modes')
         if '--no-async-scheduling' not in command:
@@ -452,7 +466,8 @@ def main(argv=None):
             environment['VTSFM_CONTINUOUS_TRACE'] = str(trace)
             if mode != 'continuous':
                 command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastTracingScheduler']
-        environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu), NVIDIA_TF32_OVERRIDE='0',
+        environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu),
+                           NVIDIA_TF32_OVERRIDE='1' if args.forecast_precision == 'tf32' else '0',
                            OMP_NUM_THREADS='4', PYTHONPATH=os.pathsep.join([str(ROOT / 'src'), str(ROOT)]))
         metadata['commands'][f'{mode}-{"diagnostic" if diagnostic else "primary"}'] = command
         with OwnedProcesses(directory) as owner, requests.Session() as control:
