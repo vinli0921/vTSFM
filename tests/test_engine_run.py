@@ -137,7 +137,7 @@ def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, en
     assert error in capsys.readouterr().err
 
 
-def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False):
+def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False, fuse_contexts=False):
     """Run ``run_http`` against a fake server; return the command, environment and settings."""
     from benchmarks import run as benchmarks_run
 
@@ -173,7 +173,7 @@ def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horiz
 
     args = SimpleNamespace(
         adapter=adapter, gpu=0, precision=precision, payload_form='json', diagnostic=False, nsys=None,
-        fuse_horizons=fuse_horizons, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+        fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
     directory = tmp_path / f'round-1-{engine}'
@@ -203,13 +203,16 @@ def test_run_http_records_the_launched_model_policy(
     assert settings['launch_environment'][variable] == expected
 
 
-@pytest.mark.parametrize('fuse,expected', [(False, '0'), (True, '1')])
-def test_run_http_passes_horizon_fusion_to_the_server(tmp_path, monkeypatch, fuse, expected):
-    # An inherited setting must not change either arm.
-    monkeypatch.setenv('VTSFM_FUSE_HORIZONS', '0' if fuse else '1')
-    _, env, settings = _launch(tmp_path, monkeypatch, 'toto2', 'vtsfm-whole', fuse_horizons=fuse)
-    assert env['VTSFM_FUSE_HORIZONS'] == expected
-    assert settings['launch_environment']['VTSFM_FUSE_HORIZONS'] == expected
+@pytest.mark.parametrize('horizons', [False, True])
+@pytest.mark.parametrize('contexts', [False, True])
+def test_run_http_passes_fusion_options_to_the_server(tmp_path, monkeypatch, horizons, contexts):
+    expected = {'VTSFM_FUSE_HORIZONS': str(int(horizons)), 'VTSFM_FUSE_CONTEXTS': str(int(contexts))}
+    for name, value in expected.items():  # Inherited settings must not change any arm.
+        monkeypatch.setenv(name, '0' if value == '1' else '1')
+    _, env, settings = _launch(tmp_path, monkeypatch, 'toto2', 'vtsfm-whole',
+                               fuse_horizons=horizons, fuse_contexts=contexts)
+    for name, value in expected.items():
+        assert env[name] == settings['launch_environment'][name] == value
 
 
 @pytest.mark.parametrize('engine,precision,slots,rows', [
