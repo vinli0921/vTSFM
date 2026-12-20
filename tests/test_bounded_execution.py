@@ -82,8 +82,9 @@ def test_live_planner_keeps_ragged_incompatible_and_above_fusion_cap_requests_is
     runtime = _Runtime(torch)
     outputs = list(execute_scheduled(runtime, spec, requests, 2,
                                     limits=spec.admission_limits, cost_for_shape=cost))
-    assert runtime.calls == [('single', 3, 129), ('single', 2, 129),
-                             ('single', 2, 128), ('single', 2, 129)]
+    # Fused groups run before deferred single requests; outputs keep slot order.
+    assert sorted(runtime.calls) == sorted([('single', 3, 129), ('single', 2, 129),
+                                            ('single', 2, 128), ('single', 2, 129)])
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
 
@@ -106,5 +107,29 @@ def test_live_planner_fuses_every_scheduled_request_within_row_and_work_limits(t
                                      limits=limits, cost_for_shape=cost))
     sizes = [len(json.loads(line)['request_ids']) for line in trace.read_text().splitlines()]
     assert sizes == [min(16, row_cap)] * (16 // min(16, row_cap))
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+
+
+@pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
+def test_live_planner_fuses_matching_shapes_that_are_not_adjacent(torch, adapter, tmp_path):
+    """Interleaved shapes A B A B share two calls and still return in slot order."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter(adapter)
+    cost = resolve_cost(spec)
+    requests = [_request(torch, 'A', rows=1, horizon=128), _request(torch, 'B', rows=1, horizon=129),
+                _request(torch, 'C', rows=1, horizon=128), _request(torch, 'D', rows=1, horizon=129),
+                _request(torch, 'E', rows=1, lengths=(31,), horizon=128)]  # Ragged stays alone.
+    runtime = _Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 4, str(trace),
+                                     limits=spec.admission_limits, cost_for_shape=cost))
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(event['kind'], event['request_ids']) for event in events] == [
+        ('batch', ['A', 'C']), ('batch', ['B', 'D']), ('single', ['E'])]
+    assert len(outputs) == len(requests)
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
