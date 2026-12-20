@@ -68,6 +68,14 @@ compare eligible compact FP32 inputs against the default JSON lists. Each
 form needs its own output directory and report. See the
 [Moirai W1 study](../../docs/baselines/2026-12-03-moirai-w1/README.md).
 
+To compare the default slots with an adapter's wider admission ceiling, run
+`--engines vtsfm-whole vtsfm-whole-wide`. Add `--precision tf32` to run vTSFM
+and the native reference with TF32 matmuls. The wide engine refuses a
+precision that the adapter has not measured. The cross-engine report accepts
+only FP32 runs without the wide engine, so summarize these runs separately.
+Build the case manifest with `--mixed-w3` to replay mixed request shapes instead
+of the W1 windows in W3.
+
 For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
 same GPU first. Add `triton-compiled` to the explicit `--engines` list and
 pass the resulting directory as `--export-directory`. Use the same workload
