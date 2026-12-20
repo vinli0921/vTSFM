@@ -15,7 +15,11 @@ from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 # Adapters whose native forecast at horizon H equals the first H steps of a
 # longer forecast within the same output block (A100 native probe, FP32).
 HORIZON_FUSION_ENV = 'VTSFM_FUSE_HORIZONS'
-HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2')
+HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2', 'moirai2')
+# Longest horizon a fused call may run. Moirai feeds nine quantile paths back in
+# every 64-step round, which multiplies the rounding difference between call
+# shapes. On short histories the native probe first left the 1e-4 gate at step 258.
+HORIZON_FUSION_LIMITS = {'moirai2': 256}
 
 
 def _require_fp32(name, environment):
@@ -65,7 +69,7 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
 
     With fuse_horizons, requests whose horizons end in the same output block
     share one call at the longest horizon, and each output keeps only its own
-    steps. Requests with full histories and the same shape can share a call, even
+    steps. Blocks that end past the adapter's HORIZON_FUSION_LIMITS entry do not fuse. Requests with full histories and the same shape can share a call, even
     when other shapes are scheduled between them. Keep a request separate if
     it exceeds the fusion limit. Ragged requests run alone, in slot order.
 
@@ -86,13 +90,16 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         return _width_bucket(width, capabilities.max_context) if fuse_contexts else width
 
     block = capabilities.output_block_size if fuse_horizons else None
+    fused_limit = HORIZON_FUSION_LIMITS.get(spec.name, capabilities.max_horizon)
 
     def bucket(horizon):
         # Horizons in one output block may share a call. For Toto the decoded patch
         # count still grows with the horizon, so short members pay for the longest.
         if block is None:
             return horizon
-        return min(-(-horizon // block) * block, capabilities.max_horizon)
+        ceiling = min(-(-horizon // block) * block, capabilities.max_horizon)
+        # Past the adapter's measured range, only equal horizons share a call.
+        return ceiling if ceiling <= fused_limit else horizon
 
     def trace(kind, members, horizon=None, width=None):
         if trace_path is None:

@@ -80,16 +80,22 @@ each output in slot order. Unless `VTSFM_FUSE_CONTEXTS=1` is set, every row
 must fill the context width. Clients
 can request different quantiles because the model computes all native channels.
 
-Experimental: `VTSFM_FUSE_HORIZONS=1` (TimesFM and Toto only) also lets
+Experimental: `VTSFM_FUSE_HORIZONS=1` also lets
 requests with the same context width but different horizons share a call
 when their horizons end in the same output block (128 steps for TimesFM,
-768 for Toto). The call runs at the longest horizon and each response keeps
-its own leading steps. A native A100 probe found the leading steps of a
-longer forecast equal to the shorter forecast for these two models in FP32
-on synthetic inputs at context widths 128, 512 and 2048
-(TimesFM exactly, Toto within 4e-5); Moirai did not hold at every horizon
-and is excluded. Served parity under load has to pass before this becomes a
-default. The option requires FP32 with TF32 disabled, because fused BF16
+768 for Toto, 64 for Moirai). The call runs at the longest horizon and each
+response keeps its own leading steps. A native A100 probe found the leading
+steps of a longer forecast equal to the shorter forecast for TimesFM and
+Toto in FP32 on synthetic inputs at context widths 128, 512 and 2048
+(TimesFM exactly, Toto within 4e-5). Moirai feeds nine quantile paths back
+in every 64-step round, so the difference between two call shapes grows by
+about 3 to 5 times per round: with 128 and 512 step histories no compared
+step left the `1e-4` gate before step 258, while 2048 and 7168 step
+histories matched up to 1024 steps. Moirai therefore fuses only blocks that
+end by step 256, and longer blocks share a call only at equal horizons. The
+Moirai limit rests on that synthetic native probe; served parity under load
+has not been run for Moirai yet. Served parity under load has to pass
+before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)).
 
