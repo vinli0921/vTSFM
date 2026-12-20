@@ -37,5 +37,3 @@ class AdapterSpec:
     # A CPU-only module:function path lets the launcher check limits before loading weights.
     admission_cost: str | None = None
     eager_fp32_admission_ceiling: ForecastLimits | None = None
-    # Precisions measured against the wider eager whole-forecast ceiling above.
-    wide_admission_precisions: tuple[str, ...] = ('fp32',)

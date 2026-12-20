@@ -35,7 +35,7 @@ from model_integration_support import QUANTILES, compare_response, wire_data  # 
 
 ENGINES = ('vtsfm-whole', 'vtsfm-continuous', 'fastapi', 'ray', 'triton')
 MOIRAI_UNIVARIATE_ENGINE = 'vtsfm-moirai-univariate'
-# Whole forecasts at the adapter's wider eager admission ceiling (more slots and rows).
+# Whole forecasts at the adapter's wider eager FP32 admission ceiling (more slots and rows).
 WIDE_ENGINE = 'vtsfm-whole-wide'
 VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE)
 BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
@@ -742,11 +742,10 @@ def main():
         parser.error('This comparison uses forecast-block scheduling only for TimesFM')
     if MOIRAI_UNIVARIATE_ENGINE in args.engines and args.adapter != 'moirai2':
         parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --adapter moirai2')
-    spec = get_adapter(args.adapter)
     if not args.native_worker and args.precision != 'fp32' and any(engine not in VTSFM_ENGINES for engine in args.engines):
         parser.error('Only vTSFM engines support --precision tf32')
-    if WIDE_ENGINE in args.engines and args.precision not in spec.wide_admission_precisions:
-        parser.error(f'{args.adapter} has no measured wider admission ceiling at {args.precision}')
+    if WIDE_ENGINE in args.engines and args.precision != 'fp32':
+        parser.error(f'{WIDE_ENGINE} requires --precision fp32; no other precision qualifies for the wider ceiling')
     if args.payload_form == 'base64' and any(engine not in BASE64_ENGINES for engine in args.engines):
         parser.error('base64 payloads require FastAPI or vTSFM')
     if not args.native_worker and any(engine.startswith('triton') for engine in args.engines):
@@ -775,6 +774,7 @@ def main():
     cases = {name: all_cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
     if len(set(args.rates)) != len(args.rates) or any(not 0 < rate < float('inf') for rate in args.rates):
         parser.error('Use unique positive finite W3 rates')
+    spec = get_adapter(args.adapter)
     if args.diagnostic and args.requests >= 100:
         parser.error('Diagnostic traces and primary benchmark timing must remain separate')
     args.output = args.output.resolve()

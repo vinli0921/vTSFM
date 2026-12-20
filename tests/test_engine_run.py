@@ -127,7 +127,7 @@ def test_experimental_arms_refuse_incompatible_configuration(monkeypatch, capsys
 
 @pytest.mark.parametrize('adapter,engines,error', [
     ('moirai2', ('vtsfm-whole', 'fastapi'), 'Only vTSFM engines support --precision tf32'),
-    ('toto2', ('vtsfm-whole-wide',), 'no measured wider admission ceiling at tf32'),
+    ('moirai2', ('vtsfm-whole-wide',), 'vtsfm-whole-wide requires --precision fp32'),
 ])
 def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, engines, error):
     monkeypatch.setattr('sys.argv', ['run', '--adapter', adapter, '--precision', 'tf32', '--cases', 'unused',
@@ -203,15 +203,17 @@ def test_run_http_records_the_launched_model_policy(
     assert settings['launch_environment'][variable] == expected
 
 
-@pytest.mark.parametrize('engine,slots,rows', [('vtsfm-whole', 4, 8), ('vtsfm-whole-wide', 16, 16)])
-def test_run_http_launches_the_requested_precision_and_slots(tmp_path, monkeypatch, engine, slots, rows):
+@pytest.mark.parametrize('engine,precision,slots,rows', [
+    ('vtsfm-whole', 'tf32', 4, 8), ('vtsfm-whole-wide', 'fp32', 16, 16),
+])
+def test_run_http_launches_the_requested_precision_and_slots(tmp_path, monkeypatch, engine, precision, slots, rows):
     monkeypatch.delenv('VTSFM_MOIRAI_ATTENTION', raising=False)
-    command, env, settings = _launch(tmp_path, monkeypatch, 'moirai2', engine, precision='tf32')
+    command, env, settings = _launch(tmp_path, monkeypatch, 'moirai2', engine, precision=precision)
     assert command[command.index('--max-num-seqs') + 1] == str(slots)
     assert (env['VTSFM_PRECISION'], env['NVIDIA_TF32_OVERRIDE'], env['VTSFM_FORECAST_BATCH_ROWS']) == (
-        'tf32', '1', str(rows))
+        precision, '1' if precision == 'tf32' else '0', str(rows))
     assert json.loads(env['VTSFM_FORECAST_LIMITS'])['max_scheduled_requests'] == slots
-    assert (settings['precision'], settings['max_active_slots']) == ('tf32', slots)
+    assert (settings['precision'], settings['max_active_slots']) == (precision, slots)
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])

@@ -151,8 +151,7 @@ def _unique_object(pairs):
 
 def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
                    ceiling: ForecastLimits | None = None,
-                   inactive_eager_fp32_ceiling: ForecastLimits | None = None,
-                   wide_precisions: tuple[str, ...] = ('fp32',)) -> ForecastLimits:
+                   inactive_eager_fp32_ceiling: ForecastLimits | None = None) -> ForecastLimits:
     """Apply JSON overrides up to the limits for the selected mode."""
     if encoded_json is None:
         return defaults
@@ -176,14 +175,8 @@ def resolve_limits(defaults: ForecastLimits, encoded_json: str | None, *,
             message = f'{name} {value} exceeds validated ceiling {maximum}'
             if (inactive_eager_fp32_ceiling is not None
                     and value <= getattr(inactive_eager_fp32_ceiling, name)):
-                if wide_precisions == ('fp32',):
-                    message += ('. Wider limits require eager FP32 whole forecasts with TF32 disabled. '
-                                'Use --forecast-precision fp32 --forecast-execution eager.')
-                else:
-                    choices = ', '.join(wide_precisions)
-                    message += (f'. Wider limits require eager whole forecasts at a measured precision '
-                                f'({choices}). Use --forecast-precision {wide_precisions[0]} '
-                                '--forecast-execution eager.')
+                message += ('. Wider limits require eager FP32 whole forecasts with TF32 disabled. '
+                            'Use --forecast-precision fp32 --forecast-execution eager.')
             raise ValueError(message)
     return replace(defaults, **overrides)
 
@@ -193,12 +186,9 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
     if spec is None or spec.admission_limits is None:
         return None
     ceiling = None
-    precision = environment.get(PRECISION_ENV)
-    # TF32 needs the override enabled; FP32 and BF16 need it disabled.
-    tf32_override = '1' if precision == 'tf32' else '0'
-    if (precision in spec.wide_admission_precisions
+    if (environment.get(PRECISION_ENV) == 'fp32'
             and environment.get(EXECUTION_ENV, 'eager') == 'eager'
-            and environment.get(TF32_OVERRIDE_ENV, tf32_override) == tf32_override
+            and environment.get(TF32_OVERRIDE_ENV, '0') == '0'
             and environment.get(CONTINUOUS_ENV) != '1'):
         ceiling = spec.eager_fp32_admission_ceiling
         if ceiling is not None and spec.name == 'timesfm25':
@@ -212,5 +202,4 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
                 ceiling = None
     inactive_ceiling = spec.eager_fp32_admission_ceiling if ceiling is None else None
     return resolve_limits(spec.admission_limits, environment.get(FORECAST_LIMITS_ENV),
-                          ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling,
-                          wide_precisions=spec.wide_admission_precisions)
+                          ceiling=ceiling, inactive_eager_fp32_ceiling=inactive_ceiling)
