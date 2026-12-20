@@ -133,3 +133,53 @@ def test_live_planner_fuses_matching_shapes_that_are_not_adjacent(torch, adapter
     assert len(outputs) == len(requests)
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
+
+
+@pytest.mark.parametrize('adapter', ['timesfm25', 'toto2'])
+def test_horizon_fusion_shares_one_call_within_an_output_block(torch, adapter, tmp_path):
+    """Opt-in: horizons in one output block run at the longest one; outputs are cropped copies."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter(adapter)
+    cost = resolve_cost(spec)
+    block = spec.execution_capabilities.output_block_size
+    requests = [_request(torch, 'A', rows=1, horizon=17), _request(torch, 'B', rows=1, horizon=block),
+                _request(torch, 'C', rows=1, horizon=block + 1),  # Next block: stays separate.
+                _request(torch, 'D', rows=1, horizon=96)]
+    runtime = _Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 4, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=cost, fuse_horizons=True))
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(event['kind'], event['request_ids'], event['horizon']) for event in events] == [
+        ('batch', ['A', 'B', 'D'], block), ('single', ['C'], block + 1)]
+    assert events[0]['execution_work'] == cost(3, 32, block).work_units
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+        assert result.shape[-1] == request.horizon and result.is_contiguous()
+
+    # The longest member, not the block ceiling, sets the executed horizon.
+    runtime = _Runtime(torch)
+    short = [_request(torch, 'A', rows=1, horizon=17), _request(torch, 'B', rows=1, horizon=33)]
+    list(execute_scheduled(runtime, spec, short, 4, limits=spec.admission_limits,
+                           cost_for_shape=cost, fuse_horizons=True))
+    assert runtime.calls == [('batch', 2, 33)]
+    # Default behaviour is unchanged.
+    runtime = _Runtime(torch)
+    list(execute_scheduled(runtime, spec, short, 4, limits=spec.admission_limits, cost_for_shape=cost))
+    assert sorted(runtime.calls) == [('single', 1, 17), ('single', 1, 33)]
+
+
+def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, horizon_fusion_enabled
+
+    assert not horizon_fusion_enabled(get_adapter('moirai2'), {})
+    assert horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1'})
+    assert horizon_fusion_enabled(get_adapter('timesfm25'), {HORIZON_FUSION_ENV: '1'})
+    with pytest.raises(ValueError, match='supports only'):
+        horizon_fusion_enabled(get_adapter('moirai2'), {HORIZON_FUSION_ENV: '1'})
+    with pytest.raises(ValueError, match='must be 0 or 1'):
+        horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: 'yes'})

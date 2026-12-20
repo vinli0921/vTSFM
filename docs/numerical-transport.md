@@ -76,7 +76,17 @@ up to eight rows, run this command.
 All three adapters support whole-forecast batching. The worker groups the
 scheduled requests that share a context width, horizon and execution
 settings, even when other shapes are scheduled between them, and returns
-each output in slot order. Every row must fill the context width. Clients can request
+each output in slot order.
+
+Experimental: `VTSFM_FUSE_HORIZONS=1` (TimesFM and Toto only) also lets
+requests with the same context width but different horizons share a call
+when their horizons end in the same output block (128 steps for TimesFM,
+768 for Toto). The call runs at the longest horizon and each response keeps
+its own leading steps. A native A100 probe found the leading steps of a
+longer forecast equal to the shorter forecast for these two models in FP32
+(TimesFM exactly, Toto within 4e-5); Moirai did not hold at every horizon
+and is excluded. Served parity under load has to pass before this becomes a
+default. Every row must fill the context width. Clients can request
 different quantiles because the model computes all native channels.
 
 The fusion limit applies to the rows in a shared call. A request with
