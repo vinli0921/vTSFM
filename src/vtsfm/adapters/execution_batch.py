@@ -18,8 +18,9 @@ HORIZON_FUSION_ENV = 'VTSFM_FUSE_HORIZONS'
 HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2', 'moirai2')
 # Longest horizon a fused call may run. Moirai feeds nine quantile paths back in
 # every 64-step round, which multiplies the rounding difference between call
-# shapes. On short histories the native probe first left the 1e-4 gate at step 258.
-HORIZON_FUSION_LIMITS = {'moirai2': 256}
+# shapes. Native calls with more equal-length rows first left the 1e-4 gate at step 197,
+# inside block 193-256. No compared step up to 192 did.
+HORIZON_FUSION_LIMITS = {'moirai2': 192}
 
 
 def _require_fp32(name, environment):
