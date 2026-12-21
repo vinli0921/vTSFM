@@ -172,6 +172,32 @@ def test_horizon_fusion_shares_one_call_within_an_output_block(torch, adapter, t
     assert sorted(runtime.calls) == [('single', 1, 17), ('single', 1, 33)]
 
 
+def test_moirai_horizon_fusion_stops_at_its_measured_limit(torch, tmp_path):
+    """Moirai blocks that end by step 192 fuse. Longer blocks share a call only at equal horizons."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_LIMITS, execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter('moirai2')
+    cost = resolve_cost(spec)
+    assert HORIZON_FUSION_LIMITS['moirai2'] == 192 and spec.execution_capabilities.output_block_size == 64
+    requests = [_request(torch, name, rows=1, horizon=horizon) for name, horizon in (
+        ('A', 129), ('B', 192),   # Block 129 to 192: fused at 192.
+        ('C', 193), ('D', 256),   # Block 193 to 256 ends past the limit: separate.
+        ('E', 256),               # Equal horizons still share a call.
+        ('F', 96), ('G', 65))]    # Block 65 to 128: fused at 96, not at the block ceiling.
+    runtime = _Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 8, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=cost, fuse_horizons=True))
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(event['kind'], event['request_ids'], event['horizon']) for event in events] == [
+        ('batch', ['A', 'B'], 192), ('single', ['C'], 193), ('batch', ['D', 'E'], 256), ('batch', ['F', 'G'], 96)]
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+        assert result.shape[-1] == request.horizon
+
+
 def test_horizon_fusion_charges_the_longest_scheduled_horizon(torch):
     """A tight work limit that fits the scheduled horizons must not be charged at the block ceiling."""
     from dataclasses import replace
@@ -195,13 +221,20 @@ def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
     from vtsfm.adapters import get_adapter
     from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, horizon_fusion_enabled
 
-    assert not horizon_fusion_enabled(get_adapter('moirai2'), {})
-    assert horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1'})
-    assert horizon_fusion_enabled(get_adapter('timesfm25'), {HORIZON_FUSION_ENV: '1'})
+    for adapter in ('timesfm25', 'toto2', 'moirai2'):
+        assert not horizon_fusion_enabled(get_adapter(adapter), {})
+        assert horizon_fusion_enabled(get_adapter(adapter), {HORIZON_FUSION_ENV: '1'})
     with pytest.raises(ValueError, match='supports only'):
-        horizon_fusion_enabled(get_adapter('moirai2'), {HORIZON_FUSION_ENV: '1'})
+        horizon_fusion_enabled(None, {HORIZON_FUSION_ENV: '1'})
     with pytest.raises(ValueError, match='must be 0 or 1'):
         horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: 'yes'})
+    for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
+                    {'NVIDIA_TF32_OVERRIDE': '1'}):
+        with pytest.raises(ValueError, match='requires FP32'):
+            horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', **reduced})
+        assert not horizon_fusion_enabled(get_adapter('toto2'), reduced)
+    assert horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', 'VTSFM_PRECISION': 'fp32',
+                                                         'NVIDIA_TF32_OVERRIDE': '0'})
 
 
 def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
@@ -246,3 +279,8 @@ def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
     assert context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1'}) and not context_fusion_enabled(spec, {})
     with pytest.raises(ValueError, match='supports only'):
         context_fusion_enabled(get_adapter('timesfm25'), {CONTEXT_FUSION_ENV: '1'})
+    for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
+                    {'NVIDIA_TF32_OVERRIDE': '1'}):
+        with pytest.raises(ValueError, match='requires FP32'):
+            context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1', **reduced})
+        assert not context_fusion_enabled(spec, reduced)

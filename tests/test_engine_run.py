@@ -137,7 +137,8 @@ def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, en
     assert error in capsys.readouterr().err
 
 
-def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False, fuse_contexts=False):
+def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False, fuse_contexts=False,
+            trace_calls=False):
     """Run ``run_http`` against a fake server; return the command, environment and settings."""
     from benchmarks import run as benchmarks_run
 
@@ -173,7 +174,7 @@ def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horiz
 
     args = SimpleNamespace(
         adapter=adapter, gpu=0, precision=precision, payload_form='json', diagnostic=False, nsys=None,
-        fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+        fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts, trace_calls=trace_calls, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
     directory = tmp_path / f'round-1-{engine}'
@@ -433,3 +434,21 @@ def test_ray_shape_policy_groups_equal_shapes_that_are_not_adjacent():
     # The row budget opens a new group for the same shape.
     assert groups(True, 4, mixed) == [[0, 2], [1, 3, 6], [4], [5]]
     assert run.RAY_WIDE_ENGINE in run.RAY_ENGINES and 'ray' in run.RAY_ENGINES
+
+
+def test_counterbalanced_engine_order_and_fused_engine():
+    engines = ['a', 'b', 'c', 'd', 'e']
+    orders = [run.engine_order(engines, number, True) for number in (1, 2, 3)]
+    assert orders == [engines, engines[::-1], ['c', 'd', 'e', 'a', 'b']]
+    assert run.engine_order(engines, 2) == ['b', 'c', 'd', 'e', 'a']
+    assert run.FUSED_ENGINE in run.VTSFM_ENGINES
+
+
+@pytest.mark.parametrize('adapter,horizons,contexts', [
+    ('toto2', '1', '1'), ('moirai2', '1', '0'), ('timesfm25', '1', '0'),
+])
+def test_fused_engine_enables_each_supported_option(tmp_path, monkeypatch, adapter, horizons, contexts):
+    command, env, settings = _launch(tmp_path, monkeypatch, adapter, run.FUSED_ENGINE, trace_calls=True)
+    assert (env['VTSFM_FUSE_HORIZONS'], env['VTSFM_FUSE_CONTEXTS']) == (horizons, contexts)
+    assert env['VTSFM_FORECAST_BATCH_TRACE'].endswith('calls.jsonl')
+    assert command[command.index('--max-num-seqs') + 1] == '16' and settings['max_active_slots'] == 16

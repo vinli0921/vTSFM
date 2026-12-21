@@ -37,13 +37,16 @@ ENGINES = ('vtsfm-whole', 'vtsfm-continuous', 'fastapi', 'ray', 'triton')
 MOIRAI_UNIVARIATE_ENGINE = 'vtsfm-moirai-univariate'
 # Whole forecasts at the adapter's wider eager FP32 admission ceiling (more slots and rows).
 WIDE_ENGINE = 'vtsfm-whole-wide'
+# The same ceiling with every fusion option the adapter supports, so both arms can share one session.
+FUSED_ENGINE = 'vtsfm-whole-wide-fused'
+FUSED_OPTIONS = {'toto2': ('horizons', 'contexts'), 'moirai2': ('horizons',), 'timesfm25': ('horizons',)}
 # Ray Serve tuned for mixed traffic: 16 requests per batch at the same wider row limit,
 # and equal shapes grouped anywhere in a batch instead of only neighbours.
 RAY_WIDE_ENGINE = 'ray-wide'
 RAY_ENGINES = ('ray', RAY_WIDE_ENGINE)
 # Triton with the same request, row and grouping policy as ray-wide.
 TRITON_WIDE_ENGINE = 'triton-wide'
-VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE)
+VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE, FUSED_ENGINE)
 BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
 COMPILED_ENGINE = 'triton-compiled'
 RATES = (5., 10., 20., 40., 80., 160.)
@@ -428,6 +431,17 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
     return {**point, 'directory': directory.name, 'status': result['status']}
 
 
+def engine_order(engines, number, counterbalance=False):
+    """Order engines for a round: rotate by one, or run each odd round's order backwards in the next."""
+    engines = list(engines)
+    if not counterbalance:
+        rotate = (number - 1) % len(engines)
+        return engines[rotate:] + engines[:rotate]
+    rotate = (number - 1) // 2 * (len(engines) // 2) % len(engines)
+    order = engines[rotate:] + engines[:rotate]
+    return order if number % 2 else order[::-1]
+
+
 def environment(args):
     env = os.environ.copy()
     # Import server modules as benchmarks.engines.* so triton.py cannot shadow
@@ -500,7 +514,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         workloads = {name: names for name, names in workloads.items() if name in ('w1', 'w3')}
         cases = {name: cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
     spec = get_adapter(args.adapter)
-    wide = engine == WIDE_ENGINE
+    wide = engine in (WIDE_ENGINE, FUSED_ENGINE)
     limits = spec.eager_fp32_admission_ceiling if wide else spec.admission_limits
     cap, slots = limits.max_execution_rows, limits.max_scheduled_requests
     settings = dict(precision=args.precision, execution='eager', TF32_override=env['NVIDIA_TF32_OVERRIDE'],
@@ -539,8 +553,11 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         for key in TRACE_VARIABLES:
             env.pop(key, None)
         # environment() drops inherited VTSFM options, so set these explicitly.
-        env['VTSFM_FUSE_HORIZONS'] = '1' if args.fuse_horizons else '0'
-        env['VTSFM_FUSE_CONTEXTS'] = '1' if args.fuse_contexts else '0'
+        fused = FUSED_OPTIONS[args.adapter] if engine == FUSED_ENGINE else ()
+        env['VTSFM_FUSE_HORIZONS'] = '1' if args.fuse_horizons or 'horizons' in fused else '0'
+        env['VTSFM_FUSE_CONTEXTS'] = '1' if args.fuse_contexts or 'contexts' in fused else '0'
+        if args.trace_calls and not continuous:
+            env['VTSFM_FORECAST_BATCH_TRACE'] = str((directory / 'calls.jsonl').resolve())
         if '--no-async-scheduling' not in command:
             command.append('--no-async-scheduling')
         command += ['--gpu-memory-utilization', '.35', '--mm-processor-cache-gb', '0']
@@ -752,13 +769,17 @@ def main():
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE,
-                                                         RAY_WIDE_ENGINE, TRITON_WIDE_ENGINE))
+                                                         RAY_WIDE_ENGINE, TRITON_WIDE_ENGINE, FUSED_ENGINE))
     parser.add_argument('--precision', choices=('fp32', 'tf32'), default='fp32',
                         help='Precision for vTSFM and the native reference; other engines support only fp32')
     parser.add_argument('--fuse-horizons', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_HORIZONS=1 (TimesFM and Toto whole forecasts)')
     parser.add_argument('--fuse-contexts', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_CONTEXTS=1 (Toto whole forecasts)')
+    parser.add_argument('--trace-calls', action='store_true',
+                        help='Log each vTSFM model call to calls.jsonl, as triton-wide always does')
+    parser.add_argument('--counterbalance', action='store_true',
+                        help='Reverse the engine order in even rounds instead of only rotating it')
     parser.add_argument('--payload-form', choices=('json', 'base64'), default='json',
                         help='Use compact FP32 input for eligible FastAPI and vTSFM requests')
     parser.add_argument('--ray-overlay', type=Path)
@@ -793,8 +814,9 @@ def main():
         parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --adapter moirai2')
     if not args.native_worker and args.precision != 'fp32' and any(engine not in VTSFM_ENGINES for engine in args.engines):
         parser.error('Only vTSFM engines support --precision tf32')
-    if WIDE_ENGINE in args.engines and args.precision != 'fp32':
-        parser.error(f'{WIDE_ENGINE} requires --precision fp32; no other precision qualifies for the wider ceiling')
+    wide_engines = [engine for engine in args.engines if engine in (WIDE_ENGINE, FUSED_ENGINE)]
+    if wide_engines and args.precision != 'fp32':
+        parser.error(f'{wide_engines[0]} requires --precision fp32; no other precision qualifies for the wider ceiling')
     if args.payload_form == 'base64' and any(engine not in BASE64_ENGINES for engine in args.engines):
         parser.error('base64 payloads require FastAPI or vTSFM')
     if not args.native_worker and any(engine.startswith('triton') for engine in args.engines):
@@ -853,7 +875,8 @@ def main():
         case_manifest_sha256=_sha(raw_cases), native_reference_sha256=None,
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
             rounds=args.rounds, requests=args.requests, payload_form=args.payload_form, precision=args.precision,
-            fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts, ray_batch_wait_ms=args.ray_batch_wait_ms,
+            fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts, trace_calls=args.trace_calls,
+            counterbalance=args.counterbalance, ray_batch_wait_ms=args.ray_batch_wait_ms,
             triton_batch_wait_ms=args.triton_batch_wait_ms,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
             expected_points=list(configurations(workloads, rates=args.rates)),
@@ -897,8 +920,7 @@ def main():
         reference = json.loads(reference_raw)['forecasts']
         save()
         for number in range(1, args.rounds + 1):
-            rotate = (number - 1) % len(args.engines)
-            for engine in args.engines[rotate:] + args.engines[:rotate]:
+            for engine in engine_order(args.engines, number, args.counterbalance):
                 directory = args.output / f'round-{number}-{engine}'
                 print(f'Starting {args.adapter} {engine} round {number}', flush=True)
                 try:

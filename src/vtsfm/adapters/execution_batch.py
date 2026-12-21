@@ -9,12 +9,25 @@ import torch
 
 from vtsfm.batching import BatchKey, BatchRequest, plan_batches
 from vtsfm.execution import PreparedBatch, PreparedRequest
+from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 
 
 # Adapters whose native forecast at horizon H equals the first H steps of a
 # longer forecast within the same output block (A100 native probe, FP32).
 HORIZON_FUSION_ENV = 'VTSFM_FUSE_HORIZONS'
-HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2')
+HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2', 'moirai2')
+# Longest horizon a fused call may run. Moirai feeds nine quantile paths back in
+# every 64-step round, which multiplies the rounding difference between call
+# shapes. Native calls with more equal-length rows first left the 1e-4 gate at step 197,
+# inside block 193-256. No compared step up to 192 did.
+HORIZON_FUSION_LIMITS = {'moirai2': 192}
+
+
+def _require_fp32(name, environment):
+    # Fused BF16 and TF32 forecasts drift from the same requests served alone (#145),
+    # and the native probes behind these options ran in FP32 with TF32 disabled.
+    if environment.get(PRECISION_ENV, 'fp32') != 'fp32' or environment.get(TF32_OVERRIDE_ENV, '0') != '0':
+        raise ValueError(f'{name}=1 requires FP32 with TF32 disabled')
 
 
 def horizon_fusion_enabled(spec, environment):
@@ -23,6 +36,8 @@ def horizon_fusion_enabled(spec, environment):
         raise ValueError(f'{HORIZON_FUSION_ENV} must be 0 or 1')
     if value == '1' and (spec is None or spec.name not in HORIZON_FUSION_ADAPTERS):
         raise ValueError(f'{HORIZON_FUSION_ENV}=1 supports only {", ".join(HORIZON_FUSION_ADAPTERS)}')
+    if value == '1':
+        _require_fp32(HORIZON_FUSION_ENV, environment)
     return value == '1'
 
 
@@ -38,6 +53,8 @@ def context_fusion_enabled(spec, environment):
         raise ValueError(f'{CONTEXT_FUSION_ENV} must be 0 or 1')
     if value == '1' and (spec is None or spec.name not in CONTEXT_FUSION_ADAPTERS):
         raise ValueError(f'{CONTEXT_FUSION_ENV}=1 supports only {", ".join(CONTEXT_FUSION_ADAPTERS)}')
+    if value == '1':
+        _require_fp32(CONTEXT_FUSION_ENV, environment)
     return value == '1'
 
 
@@ -53,7 +70,7 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
 
     With fuse_horizons, requests whose horizons end in the same output block
     share one call at the longest horizon, and each output keeps only its own
-    steps. Requests with full histories and the same shape can share a call, even
+    steps. Blocks that end past the adapter's HORIZON_FUSION_LIMITS entry do not fuse. Requests with full histories and the same shape can share a call, even
     when other shapes are scheduled between them. Keep a request separate if
     it exceeds the fusion limit. Ragged requests run alone, in slot order.
 
@@ -74,13 +91,16 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         return _width_bucket(width, capabilities.max_context) if fuse_contexts else width
 
     block = capabilities.output_block_size if fuse_horizons else None
+    fused_limit = HORIZON_FUSION_LIMITS.get(spec.name, capabilities.max_horizon)
 
     def bucket(horizon):
         # Horizons in one output block may share a call. For Toto the decoded patch
         # count still grows with the horizon, so short members pay for the longest.
         if block is None:
             return horizon
-        return min(-(-horizon // block) * block, capabilities.max_horizon)
+        ceiling = min(-(-horizon // block) * block, capabilities.max_horizon)
+        # Past the adapter's measured range, only equal horizons share a call.
+        return ceiling if ceiling <= fused_limit else horizon
 
     def trace(kind, members, horizon=None, width=None):
         if trace_path is None:
