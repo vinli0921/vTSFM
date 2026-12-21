@@ -214,9 +214,7 @@ def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
                                                          'NVIDIA_TF32_OVERRIDE': '0'})
 
 
-def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32():
-    import torch
-
+def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32(torch):
     from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, enforce_fp32_for_fusion
 
     saved = (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
