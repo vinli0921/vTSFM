@@ -30,6 +30,23 @@ def _require_fp32(name, environment):
         raise ValueError(f'{name}=1 requires FP32 with TF32 disabled')
 
 
+def enforce_fp32_for_fusion(runtime, name):
+    """Pin strict FP32 matmuls in a worker that fuses requests.
+
+    configure_precision() leaves PyTorch's process settings alone when no
+    precision is requested, so a worker can inherit TF32 even though the
+    environment checks above pass. Fused calls must match the same requests run
+    alone, so set strict FP32 explicitly, and refuse a runtime built for another
+    precision.
+    """
+    precision = getattr(runtime, 'precision', 'fp32')
+    if precision != 'fp32':
+        raise ValueError(f'{name}=1 requires FP32 with TF32 disabled; the runtime uses {precision}')
+    torch.set_float32_matmul_precision('highest')
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+
 def horizon_fusion_enabled(spec, environment):
     value = environment.get(HORIZON_FUSION_ENV, '0')
     if value not in ('0', '1'):
@@ -60,8 +77,8 @@ def context_fusion_enabled(spec, environment):
 
 def _width_bucket(width, maximum):
     # Histories up to the same power of two share a call, so masked padding
-    # at most doubles a member's context.
-    return min(max(64, 1 << (width - 1).bit_length()), maximum)
+    # at most doubles a member's context, for short histories too.
+    return min(1 << (width - 1).bit_length(), maximum)
 
 
 def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None,

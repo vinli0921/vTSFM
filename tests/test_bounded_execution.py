@@ -120,16 +120,19 @@ def test_live_planner_fuses_matching_shapes_that_are_not_adjacent(torch, adapter
 
     spec = get_adapter(adapter)
     cost = resolve_cost(spec)
+    # E is ragged: rows of 31 and 32 points padded to width 32, at A and C's horizon.
+    # A, E and C would fill exactly four rows, so a planner that stopped excluding
+    # ragged requests would put E into A and C's call.
     requests = [_request(torch, 'A', rows=1, horizon=128), _request(torch, 'B', rows=1, horizon=129),
-                _request(torch, 'C', rows=1, horizon=128), _request(torch, 'D', rows=1, horizon=129),
-                _request(torch, 'E', rows=1, lengths=(31,), horizon=128)]  # Ragged stays alone.
+                _request(torch, 'E', rows=2, lengths=(31, 32), horizon=128),
+                _request(torch, 'C', rows=1, horizon=128), _request(torch, 'D', rows=1, horizon=129)]
     runtime = _Runtime(torch)
     trace = tmp_path / 'calls.jsonl'
     outputs = list(execute_scheduled(runtime, spec, requests, 4, str(trace),
                                      limits=spec.admission_limits, cost_for_shape=cost))
     events = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert [(event['kind'], event['request_ids']) for event in events] == [
-        ('batch', ['A', 'C']), ('batch', ['B', 'D']), ('single', ['E'])]
+    calls = [(event['kind'], event['request_ids']) for event in events]
+    assert sorted(calls) == [('batch', ['A', 'C']), ('batch', ['B', 'D']), ('single', ['E'])]
     assert len(outputs) == len(requests)
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
@@ -284,3 +287,37 @@ def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
         with pytest.raises(ValueError, match='requires FP32'):
             context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1', **reduced})
         assert not context_fusion_enabled(spec, reduced)
+
+
+def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32():
+    import torch
+
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, enforce_fp32_for_fusion
+
+    saved = (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
+             torch.backends.cudnn.allow_tf32)
+    try:
+        # Both precision variables unset: configure_precision() keeps these inherited settings.
+        torch.set_float32_matmul_precision('high')
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        enforce_fp32_for_fusion(SimpleNamespace(precision='fp32'), HORIZON_FUSION_ENV)
+        assert torch.get_float32_matmul_precision() == 'highest'
+        assert not torch.backends.cuda.matmul.allow_tf32 and not torch.backends.cudnn.allow_tf32
+        for precision in ('tf32', 'bf16'):
+            with pytest.raises(ValueError, match='requires FP32'):
+                enforce_fp32_for_fusion(SimpleNamespace(precision=precision), HORIZON_FUSION_ENV)
+    finally:
+        torch.set_float32_matmul_precision(saved[0])
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved[1:]
+
+
+def test_context_buckets_keep_short_histories_within_twice_their_width():
+    from vtsfm.adapters.execution_batch import _width_bucket
+
+    # 16 and 17 sit on opposite sides of a power of two, so they never share a call.
+    assert _width_bucket(16, 8192) == 16 and _width_bucket(17, 8192) == 32
+    assert [_width_bucket(width, 8192) for width in (1, 2, 3, 5, 9, 33, 64, 65)] == [1, 2, 4, 8, 16, 64, 64, 128]
+    for width in range(1, 8193):
+        assert width <= _width_bucket(width, 8192) < 2 * width or width == 1
+    assert _width_bucket(5000, 7168) == 7168
