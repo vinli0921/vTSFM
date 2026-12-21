@@ -72,8 +72,8 @@ def context_fusion_enabled(spec, environment):
 
 def _width_bucket(width, maximum):
     # Histories up to the same power of two share a call, so masked padding
-    # at most doubles a member's context.
-    return min(max(64, 1 << (width - 1).bit_length()), maximum)
+    # at most doubles a member's context, for short histories too.
+    return min(1 << (width - 1).bit_length(), maximum)
 
 
 def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None,

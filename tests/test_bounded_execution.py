@@ -285,3 +285,13 @@ def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32():
         torch.set_float32_matmul_precision(saved[0])
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved[1:]
 
+
+def test_context_buckets_keep_short_histories_within_twice_their_width():
+    from vtsfm.adapters.execution_batch import _width_bucket
+
+    # 16 and 17 sit on opposite sides of a power of two, so they never share a call.
+    assert _width_bucket(16, 8192) == 16 and _width_bucket(17, 8192) == 32
+    assert [_width_bucket(width, 8192) for width in (1, 2, 3, 5, 9, 33, 64, 65)] == [1, 2, 4, 8, 16, 64, 64, 128]
+    for width in range(1, 8193):
+        assert width <= _width_bucket(width, 8192) < 2 * width or width == 1
+    assert _width_bucket(5000, 7168) == 7168
