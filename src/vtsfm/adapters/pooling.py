@@ -15,7 +15,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vtsfm.config import FORECAST_BATCH_ROWS_ENV, MAX_FORECAST_BATCH_ROWS
 from vtsfm.admission import forward_resident_bytes, resolve_adapter_limits
 
-from .execution_batch import execute_scheduled, horizon_fusion_enabled
+from .execution_batch import HORIZON_FUSION_ENV, enforce_fp32_for_fusion, execute_scheduled, horizon_fusion_enabled
 from .forecast import ForecastSettings, format_predictions, parse_request
 from .multimodal import MODALITY
 from .result_transport import encode_result_metadata, pack_result, unpack_result
@@ -94,6 +94,8 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
             raise ValueError('Unsupported adapter or row cap for experimental forecast batching')
         self.forecast_batch_trace = os.environ.get('VTSFM_FORECAST_BATCH_TRACE')
         self.fuse_horizons = horizon_fusion_enabled(self.batch_spec, os.environ)
+        if self.fuse_horizons:
+            enforce_fp32_for_fusion(self.runtime, HORIZON_FUSION_ENV)
 
     def set_request_order(self, callback):
         self.request_order = callback

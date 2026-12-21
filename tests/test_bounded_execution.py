@@ -209,3 +209,26 @@ def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
         assert not horizon_fusion_enabled(get_adapter('toto2'), reduced)
     assert horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', 'VTSFM_PRECISION': 'fp32',
                                                          'NVIDIA_TF32_OVERRIDE': '0'})
+
+
+def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32():
+    import torch
+
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, enforce_fp32_for_fusion
+
+    saved = (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
+             torch.backends.cudnn.allow_tf32)
+    try:
+        # Both precision variables unset: configure_precision() keeps these inherited settings.
+        torch.set_float32_matmul_precision('high')
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        enforce_fp32_for_fusion(SimpleNamespace(precision='fp32'), HORIZON_FUSION_ENV)
+        assert torch.get_float32_matmul_precision() == 'highest'
+        assert not torch.backends.cuda.matmul.allow_tf32 and not torch.backends.cudnn.allow_tf32
+        for precision in ('tf32', 'bf16'):
+            with pytest.raises(ValueError, match='requires FP32'):
+                enforce_fp32_for_fusion(SimpleNamespace(precision=precision), HORIZON_FUSION_ENV)
+    finally:
+        torch.set_float32_matmul_precision(saved[0])
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved[1:]
