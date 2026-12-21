@@ -37,6 +37,10 @@ ENGINES = ('vtsfm-whole', 'vtsfm-continuous', 'fastapi', 'ray', 'triton')
 MOIRAI_UNIVARIATE_ENGINE = 'vtsfm-moirai-univariate'
 # Whole forecasts at the adapter's wider eager FP32 admission ceiling (more slots and rows).
 WIDE_ENGINE = 'vtsfm-whole-wide'
+# Ray Serve tuned for mixed traffic: 16 requests per batch at the same wider row limit,
+# and equal shapes grouped anywhere in a batch instead of only neighbours.
+RAY_WIDE_ENGINE = 'ray-wide'
+RAY_ENGINES = ('ray', RAY_WIDE_ENGINE)
 VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE)
 BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
 COMPILED_ENGINE = 'triton-compiled'
@@ -554,7 +558,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         command = [sys.executable, '-m', 'uvicorn', 'benchmarks.engines.run:fastapi_app', '--factory', '--host', '127.0.0.1',
                    '--port', str(port), '--workers', '1', '--no-access-log', '--log-level', 'warning']
         settings.update(transport='forecast JSON /pooling', batching='independent requests, native call lock')
-    elif engine == 'ray':
+    elif engine in RAY_ENGINES:
         if not args.ray_overlay:
             raise ValueError('Ray engine requires --ray-overlay')
         env['PYTHONPATH'] += os.pathsep + str(args.ray_overlay)
@@ -564,6 +568,12 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                    '--port', str(port), '--ray-temp-dir', str(ray_runtime)]
         settings.update(max_active_slots=4, batch_wait_ms=2, ray='2.60.0', batching='Ray Serve @serve.batch',
                         ray_run_dir=str(ray_runtime))
+        if engine == RAY_WIDE_ENGINE:
+            ceiling = spec.eager_fp32_admission_ceiling
+            command += ['--max-requests', str(ceiling.max_scheduled_requests),
+                        '--row-cap', str(ceiling.max_execution_rows), '--group-policy', 'shape']
+            settings.update(max_active_slots=ceiling.max_scheduled_requests, max_model_rows=ceiling.max_execution_rows,
+                            batching='Ray Serve @serve.batch, equal shapes grouped anywhere in a batch')
     else:
         model_repo = directory / 'model-repository'
         export_directory = args.export_directory if engine == COMPILED_ENGINE else None
@@ -614,7 +624,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             record['loaded_resident_gpu_bytes'] = guarded.used()
 
             def stats(reset):
-                if engine in (*VTSFM_ENGINES, 'ray'):
+                if engine in (*VTSFM_ENGINES, *RAY_ENGINES):
                     counters = memory(control, url, 'vllm', 'reset' if reset else 'stats')
                     if toto_forecast_graph is not None:
                         from benchmarks.toto_graph_http import _route
@@ -632,7 +642,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                 ensure_worker_gpu(record['metadata'], monitor.uuid, require_uuid=True)
                 if record['metadata']['cuda_matmul_allow_tf32'] != (args.precision == 'tf32'):
                     raise ValueError(f'vTSFM CUDA matmul TF32 setting does not match {args.precision}')
-            elif engine in ('fastapi', 'ray'):
+            elif engine in ('fastapi', *RAY_ENGINES):
                 response = control.get(url + '/metadata', timeout=20)
                 response.raise_for_status()
                 record['metadata'] = response.json()
@@ -724,7 +734,8 @@ def main():
     parser.add_argument('--adapter', choices=ADAPTERS, required=True)
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE))
+    parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE,
+                                                         RAY_WIDE_ENGINE))
     parser.add_argument('--precision', choices=('fp32', 'tf32'), default='fp32',
                         help='Precision for vTSFM and the native reference; other engines support only fp32')
     parser.add_argument('--fuse-horizons', action='store_true',
@@ -772,7 +783,7 @@ def main():
         args.export_directory is None or not {'w1', 'w3'}.intersection(args.workloads or ('w1', 'w3'))
     ):
         parser.error('Compiled Triton requires --export-directory and at least one of W1 and W3')
-    if not args.native_worker and 'ray' in args.engines and args.ray_overlay is None:
+    if not args.native_worker and set(RAY_ENGINES) & set(args.engines) and args.ray_overlay is None:
         parser.error('Ray requires --ray-overlay')
     if args.rounds < 1 or args.requests < 1 or len(set(args.engines)) != len(args.engines):
         parser.error('Use positive repeat/request counts and unique engines')

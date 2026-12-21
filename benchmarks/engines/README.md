@@ -78,6 +78,12 @@ only FP32 runs without the wide engine, so summarize these runs separately.
 Build the case manifest with `--mixed-w3` to replay mixed request shapes instead
 of the W1 windows in W3.
 
+`ray-wide` is a Ray Serve arm tuned for mixed traffic: 16 requests per batch at
+the adapter's wider row limit, with equal shapes grouped anywhere in a batch.
+The default `ray` arm batches four requests and only neighbours of the same
+shape, so interleaved shapes run one call at a time. Compare `vtsfm-whole-wide`
+with `ray-wide`, and `vtsfm-whole` with `ray`.
+
 For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
 same GPU first. Add `triton-compiled` to the explicit `--engines` list and
 pass the resulting directory as `--export-directory`. Use the same workload

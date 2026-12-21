@@ -377,3 +377,25 @@ def test_manifest_adds_w6_for_every_model_and_explains_a_missing_fixture(monkeyp
     without = workloads.build_manifest(adapter, None)
     assert 'w6' not in without['workloads']
     assert without['omitted_workloads']['w6'] == 'Prepared MetroPT fixture not supplied'
+
+
+def test_ray_shape_policy_groups_equal_shapes_that_are_not_adjacent():
+    from benchmarks.engines.ray_forecast import ForecastBatchCore
+
+    def groups(by_shape, cap, requests):
+        core = ForecastBatchCore.__new__(ForecastBatchCore)
+        core.row_cap, core.group_by_shape = cap, by_shape
+        return list(core.groups(requests))
+
+    def request(key, rows=1, ragged=False):
+        return {'key': key, 'rows': rows, 'ragged': ragged}
+
+    short, long = (128, 96), (512, 96)
+    mixed = [request(long, 2), request(short), request(long, 2), request(short),
+             request(short, ragged=True), request(long, 2), request(short)]
+    # The default policy batches only neighbours, so interleaved shapes run one by one.
+    assert groups(False, 16, mixed) == [[index] for index in range(7)]
+    assert groups(True, 16, mixed) == [[0, 2, 5], [1, 3, 6], [4]]
+    # The row budget opens a new group for the same shape.
+    assert groups(True, 4, mixed) == [[0, 2], [1, 3, 6], [4], [5]]
+    assert run.RAY_WIDE_ENGINE in run.RAY_ENGINES and 'ray' in run.RAY_ENGINES
