@@ -16,19 +16,21 @@ FRAME_SHAPE = (1, 1)
 MAX_REQUESTS = 4
 QUEUE_DELAY_US = 2000
 EXPORT_DIRECTORY = 'VTSFM_EXPORT_DIRECTORY'
+ROW_CAP = 'VTSFM_ROW_CAP'
+GROUP_POLICY = 'VTSFM_GROUP_POLICY'
 
 
-def _config(adapter):
+def _config(adapter, max_requests=MAX_REQUESTS, queue_delay_us=QUEUE_DELAY_US):
     if adapter not in ADAPTERS:
         raise ValueError(f'Unsupported Triton adapter {adapter!r}')
     return f'''name: "{adapter}"
 backend: "python"
-max_batch_size: {MAX_REQUESTS}
+max_batch_size: {max_requests}
 input [{{name: "{INPUT_NAME}" data_type: TYPE_STRING dims: [1]}}]
 output [{{name: "{OUTPUT_NAME}" data_type: TYPE_STRING dims: [1]}}]
 instance_group [{{count: 1 kind: KIND_GPU gpus: [0]}}]
 dynamic_batching {{
-  max_queue_delay_microseconds: {QUEUE_DELAY_US}
+  max_queue_delay_microseconds: {queue_delay_us}
   preserve_ordering: true
   default_queue_policy {{max_queue_size: 128}}
 }}
@@ -44,10 +46,15 @@ def _config_parameter(name, path):
     return f'parameters {{ key: "{name}" value {{ string_value: {value} }} }}\n'
 
 
-def build_model_repository(path, python_backend_stub=None, execution_env_path=None, *, adapter, export_directory=None):
+def build_model_repository(path, python_backend_stub=None, execution_env_path=None, *, adapter, export_directory=None,
+                           max_requests=MAX_REQUESTS, queue_delay_us=QUEUE_DELAY_US, row_cap=None, group_by_shape=False):
     """Create a fresh model repository without importing any serving runtime."""
     root = Path(path).resolve()
-    config = _config(adapter)
+    config = _config(adapter, max_requests, queue_delay_us)
+    if row_cap is not None:
+        config += f'parameters {{ key: "{ROW_CAP}" value {{ string_value: "{row_cap}" }} }}\n'
+    if group_by_shape:
+        config += f'parameters {{ key: "{GROUP_POLICY}" value {{ string_value: "shape" }} }}\n'
     if execution_env_path is not None:
         config += _config_parameter('EXECUTION_ENV_PATH', execution_env_path)
     if export_directory is not None:
@@ -166,6 +173,27 @@ def send(session, url, identity, case, timeout, *, adapter, prepared=None):
     return 200, {'request_id': 'pooling-' + identity, 'native_request_id': body['id'], 'data': result}
 
 
+def _shape_groups(parsed, max_rows):
+    """Group equal shapes anywhere in the batch, in order of first arrival.
+
+    This matches the shape policy of the tuned Ray Serve engine. Ragged requests stay separate.
+    """
+    groups, open_groups = [], {}
+    for current in parsed:
+        if current is None:
+            continue
+        key = current['key']
+        if key is None:
+            groups.append([current])
+            continue
+        group = open_groups.get(key)
+        if group is None or sum(r['rows'] for r in group) + current['rows'] > max_rows:
+            group = open_groups[key] = []
+            groups.append(group)
+        group.append(current)
+    return groups
+
+
 def _groups(parsed, max_rows):
     """Group adjacent requests with the same context length and horizon.
 
@@ -193,6 +221,8 @@ def _groups(parsed, max_rows):
 
 class TritonPythonModel:
     """Serve one native model or one TorchScript export per Triton Python instance."""
+
+    plan = staticmethod(_groups)
 
     def initialize(self, args):
         import numpy as np
@@ -232,6 +262,10 @@ class TritonPythonModel:
             self.max_execution_rows = 1
         else:
             self.forecaster = NativeForecaster(adapter)
+            row_cap = parameters.get(ROW_CAP, {}).get('string_value')
+            if row_cap:
+                self.max_execution_rows = int(row_cap)
+        self.plan = (_shape_groups if parameters.get(GROUP_POLICY, {}).get('string_value') == 'shape' else _groups)
         self.trace = os.environ.get('VTSFM_ISSUE51_TRITON_TRACE')
         print('ISSUE51_TRITON_RUNTIME ' + _json(self.forecaster.metadata()), flush=True)
 
@@ -279,7 +313,7 @@ class TritonPythonModel:
                 results[index] = self.pb.InferenceResponse(
                     error=self.pb.TritonError(str(error), self.pb.TritonError.INVALID_ARG))
                 parsed.append(None)
-        groups = list(_groups(parsed, self.max_execution_rows))
+        groups = list(self.plan(parsed, self.max_execution_rows))
         for group in groups:
             try:
                 for request, response in zip(group, self._execute(group), strict=True):

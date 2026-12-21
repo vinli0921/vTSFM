@@ -41,6 +41,8 @@ WIDE_ENGINE = 'vtsfm-whole-wide'
 # and equal shapes grouped anywhere in a batch instead of only neighbours.
 RAY_WIDE_ENGINE = 'ray-wide'
 RAY_ENGINES = ('ray', RAY_WIDE_ENGINE)
+# Triton with the same request, row and grouping policy as ray-wide.
+TRITON_WIDE_ENGINE = 'triton-wide'
 VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE)
 BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
 COMPILED_ENGINE = 'triton-compiled'
@@ -577,8 +579,14 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
     else:
         model_repo = directory / 'model-repository'
         export_directory = args.export_directory if engine == COMPILED_ENGINE else None
+        batching = {}
+        if engine == TRITON_WIDE_ENGINE:
+            ceiling = spec.eager_fp32_admission_ceiling
+            batching = dict(max_requests=ceiling.max_scheduled_requests, row_cap=ceiling.max_execution_rows,
+                            queue_delay_us=round(args.triton_batch_wait_ms * 1000), group_by_shape=True)
+            env['VTSFM_ISSUE51_TRITON_TRACE'] = str((directory / 'calls.jsonl').resolve())
         triton.build_model_repository(model_repo, adapter=args.adapter, python_backend_stub=args.triton_stub,
-                                      export_directory=export_directory)
+                                      export_directory=export_directory, **batching)
         import_info = subprocess.check_output([str(args.triton_python), '-c',
             'import sys,sysconfig,json; print(json.dumps([sys.base_prefix,sys.prefix,sysconfig.get_path("purelib")]))'],
             text=True)
@@ -595,6 +603,10 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         settings.update(max_active_slots=4, batch_wait_ms=2, batching='Triton dynamic batcher',
                         transport='Triton V2 HTTP JSON BYTES', triton_binary=str(args.triton_binary),
                         triton_python=str(args.triton_python))
+        if batching:
+            settings.update(max_active_slots=batching['max_requests'], max_model_rows=batching['row_cap'],
+                            batch_wait_ms=args.triton_batch_wait_ms,
+                            batching='Triton dynamic batcher, equal shapes grouped anywhere in a batch')
         if export_directory:
             from benchmarks.engines.exports import MANIFEST_FILE
 
@@ -740,7 +752,7 @@ def main():
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE,
-                                                         RAY_WIDE_ENGINE))
+                                                         RAY_WIDE_ENGINE, TRITON_WIDE_ENGINE))
     parser.add_argument('--precision', choices=('fp32', 'tf32'), default='fp32',
                         help='Precision for vTSFM and the native reference; other engines support only fp32')
     parser.add_argument('--fuse-horizons', action='store_true',
@@ -750,6 +762,8 @@ def main():
     parser.add_argument('--payload-form', choices=('json', 'base64'), default='json',
                         help='Use compact FP32 input for eligible FastAPI and vTSFM requests')
     parser.add_argument('--ray-overlay', type=Path)
+    parser.add_argument('--triton-batch-wait-ms', type=float, default=2,
+                        help='Triton queue delay for triton-wide (default: 2)')
     parser.add_argument('--ray-batch-wait-ms', type=float, default=2.,
                         help='How long Ray Serve holds a batch open after its first request, even while the GPU is busy')
     parser.add_argument('--triton-binary', type=Path)
@@ -792,8 +806,8 @@ def main():
         parser.error('Compiled Triton requires --export-directory and at least one of W1 and W3')
     if not args.native_worker and set(RAY_ENGINES) & set(args.engines) and args.ray_overlay is None:
         parser.error('Ray requires --ray-overlay')
-    if args.ray_batch_wait_ms < 0:
-        parser.error('Use a nonnegative Ray batch wait')
+    if args.ray_batch_wait_ms < 0 or args.triton_batch_wait_ms < 0:
+        parser.error('Use a nonnegative batch wait')
     if args.rounds < 1 or args.requests < 1 or len(set(args.engines)) != len(args.engines):
         parser.error('Use positive repeat/request counts and unique engines')
     if args.nsys and not args.diagnostic:
@@ -840,6 +854,7 @@ def main():
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
             rounds=args.rounds, requests=args.requests, payload_form=args.payload_form, precision=args.precision,
             fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts, ray_batch_wait_ms=args.ray_batch_wait_ms,
+            triton_batch_wait_ms=args.triton_batch_wait_ms,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
             expected_points=list(configurations(workloads, rates=args.rates)),
             native_expected_points=list(configurations(workloads, native=True, rates=args.rates))), servers=[])
