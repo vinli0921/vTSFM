@@ -120,10 +120,13 @@ def _point(directory, entry, engine, cases):
     if entry["workload"] == "W6":
         names = entry["names"]
         _require(entry["load"] == ("sequential" if native else "mixed-burst"), "W6 load differs from mixed bursts")
+        # Check the row count before indexing, then every history: a ragged row can
+        # change batching and so the workload being compared.
         _require(len(names) == len(W6_SHAPES) and all(
-            (len(inputs := cases[name]["data"]["inputs"]), len(inputs[0]["target"]),
-             cases[name]["data"]["parameters"]["prediction_length"]) == shape
-            for name, shape in zip(names, W6_SHAPES)), "W6 cases differ from the pinned mixed sizes")
+            len(inputs := cases[name]["data"]["inputs"]) == rows
+            and all(len(item["target"]) == context for item in inputs)
+            and cases[name]["data"]["parameters"]["prediction_length"] == horizon
+            for name, (rows, context, horizon) in zip(names, W6_SHAPES)), "W6 cases differ from the pinned mixed sizes")
         _require([item["case"] for item in plan] == [names[W6_PATTERN[index % len(W6_PATTERN)]]
                                                      for index in range(len(plan))],
                  "W6 case order differs from the fixed mixed sequence")
@@ -153,6 +156,10 @@ def _point(directory, entry, engine, cases):
             _require(series == 1 and len(case["data"]["inputs"][0]["target"]) == 2048
                      and case["data"]["parameters"]["prediction_length"] == 96,
                      "Optional export was measured outside B1/C2048/H96")
+        if entry["workload"] == "W6" and not sequential:
+            # Sojourn times count from the recorded offer, so it must follow the W6 plan.
+            _require(_finite(sample.get("offset_s")) and math.isclose(sample["offset_s"], item["offset_s"], abs_tol=1e-9),
+                     "W6 recorded offers differ from the planned bursts")
         status = sample["status"]
         counts[status] += 1
         if status == "rejected":
@@ -194,7 +201,7 @@ def _point(directory, entry, engine, cases):
         "wall_s": elapsed, "request_s": counts["passed"] / elapsed, "series_s": served_series / elapsed,
         "realized_offer_s": None if sequential or offsets[-1] == offsets[0]
         else (len(plan) - 1) / (offsets[-1] - offsets[0]),
-        "_latencies_by_case": dict(by_case),
+        "_latencies_by_case": dict(by_case), "_offered_by_case": Counter(item["case"] for item in plan),
         "slo_met": None if native or entry["workload"] != "W3" else
         counts["passed"] == len(plan) and metrics["p99_ms"] <= SLO_MS,
         "max_abs_error": max(errors, default=None), "_latencies": latencies, "_service_latencies": service_latencies,
@@ -314,11 +321,15 @@ def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
         row["series_s"] = sum(repeat["served_series"] for repeat in accepted) / elapsed
         if workload == "W6":
             # Short and long requests share each burst. Report each size on its own.
-            pooled = defaultdict(list)
+            # Start from every offered size so a size whose requests were all rejected
+            # stays visible with zero completions and no percentiles.
+            pooled = {name: [] for repeat in accepted for name in repeat["_offered_by_case"]}
+            offered = Counter()
             for repeat in accepted:
+                offered.update(repeat["_offered_by_case"])
                 for name, values in repeat["_latencies_by_case"].items():
                     pooled[name].extend(values)
-            row["by_case"] = {name: {"completed": len(values), **_quantiles(values)}
+            row["by_case"] = {name: {"offered": offered[name], "completed": len(values), **_quantiles(values)}
                               for name, values in sorted(pooled.items())}
         row["slo_met"] = complete and all(repeat["slo_met"] for repeat in accepted) if workload == "W3" and not native_fifo else None
         if native_fifo:
@@ -549,10 +560,10 @@ def markdown(report):
     if mixed:
         lines += ["## W6 by request size", "",
                   "Native rows time one model call at a time. HTTP rows time the scheduled offer through the reply.", "",
-                  "| Model | Engine | Case | Done | p50 / p95 / p99 ms |", "| --- | --- | --- | --- | --- |"]
+                  "| Model | Engine | Case | Done / offered | p50 / p95 / p99 ms |", "| --- | --- | --- | --- | --- |"]
         for row in mixed:
             for name, shape in row.get("by_case", {}).items():
-                lines.append(f"| {row['adapter']} | {row['engine']} | {name} | {shape['completed']} | "
+                lines.append(f"| {row['adapter']} | {row['engine']} | {name} | {shape['completed']} / {shape['offered']} | "
                              + " / ".join(_value(shape.get(f"p{cut}_ms")) for cut in (50, 95, 99)) + " |")
         lines.append("")
     lines += ["## W3 highest tested passing offer", "",

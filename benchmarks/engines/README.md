@@ -111,9 +111,12 @@ cases `3, 0, 3, 1, 2, 1, 2, 0` twice and a final partial burst is kept, so a
 Every HTTP engine replays the same cases, item IDs and offsets, and warms each
 size once before timing. The independent native arm runs the same case order
 one call at a time, so its W6 rows are model-call times, not queueing latency.
-The report adds W6 only for source runs that schedule it. It checks the equal
-offsets inside each burst and the exact case order, then reports requests/s,
-series/s and scheduled-offer-to-reply p50/p95/p99 overall and for each size.
+The report adds W6 only for source runs that schedule it. It checks every
+history against the pinned sizes, the equal offsets inside each burst, the
+offer each HTTP sample recorded, and the exact case order. It then reports
+requests/s, series/s and scheduled-offer-to-reply p50/p95/p99 overall and for
+each size. A size whose offers were all rejected stays listed with zero
+completions.
 Select it with `--workloads w6`. Fixed-shape Triton exports do not apply.
 
 For attribution, use a separate matched run with `--diagnostic` and
