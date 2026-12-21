@@ -110,3 +110,25 @@ def test_performance_histories_do_not_require_observed_future_labels(monkeypatch
     assert len(cases[-1]['data']['inputs'][0]['target']) == 512
     assert all(case['provenance']['observed_future_labels_scored'] is False for case in cases)
     assert all(900 in case['provenance']['past_imputed_positions'] for case in cases)
+
+
+def test_every_mode_is_checked_before_output_or_servers(monkeypatch, tmp_path, capsys):
+    import benchmarks.continuous as continuous
+
+    checked = []
+
+    def launch(args, mode):
+        checked.append(mode)
+        if mode == 'continuous':
+            raise ValueError('max_scheduled_requests 16 exceeds validated ceiling 4')
+        return ['vllm'], {}
+
+    monkeypatch.setattr(continuous, '_launch_command', launch)
+    monkeypatch.setattr(continuous, '_cases', lambda *args: pytest.fail('cases built before validation'))
+    output = tmp_path / 'out'
+    with pytest.raises(SystemExit):
+        continuous.main(['--adapter', 'toto2', '--data-dir', str(tmp_path), '--output', str(output),
+                         '--whole-slots', '16'])
+    assert checked == ['single', 'whole', 'continuous']
+    assert 'continuous mode rejects these settings' in capsys.readouterr().err
+    assert not output.exists()
