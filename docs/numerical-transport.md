@@ -91,7 +91,9 @@ on synthetic inputs at context widths 128, 512 and 2048
 and is excluded. Served parity under load has to pass before this becomes a
 default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
-([#145](https://github.com/vinli0921/vTSFM/issues/145)).
+([#145](https://github.com/vinli0921/vTSFM/issues/145)). With the option on,
+the worker also sets strict FP32 matmuls itself after loading the model, so it
+cannot inherit TF32 from the process.
 
 Experimental: `VTSFM_FUSE_CONTEXTS=1` (Toto only) lets requests whose
 history widths round up to the same power of two share a call, including
