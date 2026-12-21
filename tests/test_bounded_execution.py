@@ -120,16 +120,19 @@ def test_live_planner_fuses_matching_shapes_that_are_not_adjacent(torch, adapter
 
     spec = get_adapter(adapter)
     cost = resolve_cost(spec)
+    # E is ragged: rows of 31 and 32 points padded to width 32, at A and C's horizon.
+    # A, E and C would fill exactly four rows, so a planner that stopped excluding
+    # ragged requests would put E into A and C's call.
     requests = [_request(torch, 'A', rows=1, horizon=128), _request(torch, 'B', rows=1, horizon=129),
-                _request(torch, 'C', rows=1, horizon=128), _request(torch, 'D', rows=1, horizon=129),
-                _request(torch, 'E', rows=1, lengths=(31,), horizon=128)]  # Ragged stays alone.
+                _request(torch, 'E', rows=2, lengths=(31, 32), horizon=128),
+                _request(torch, 'C', rows=1, horizon=128), _request(torch, 'D', rows=1, horizon=129)]
     runtime = _Runtime(torch)
     trace = tmp_path / 'calls.jsonl'
     outputs = list(execute_scheduled(runtime, spec, requests, 4, str(trace),
                                      limits=spec.admission_limits, cost_for_shape=cost))
     events = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert [(event['kind'], event['request_ids']) for event in events] == [
-        ('batch', ['A', 'C']), ('batch', ['B', 'D']), ('single', ['E'])]
+    calls = [(event['kind'], event['request_ids']) for event in events]
+    assert sorted(calls) == [('batch', ['A', 'C']), ('batch', ['B', 'D']), ('single', ['E'])]
     assert len(outputs) == len(requests)
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
