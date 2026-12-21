@@ -128,6 +128,7 @@ def test_experimental_arms_refuse_incompatible_configuration(monkeypatch, capsys
 @pytest.mark.parametrize('adapter,engines,error', [
     ('moirai2', ('vtsfm-whole', 'fastapi'), 'Only vTSFM engines support --precision tf32'),
     ('moirai2', ('vtsfm-whole-wide',), 'vtsfm-whole-wide requires --precision fp32'),
+    ('moirai2', ('vtsfm-moirai-univariate',), 'vtsfm-moirai-univariate requires --precision fp32'),
 ])
 def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, engines, error):
     monkeypatch.setattr('sys.argv', ['run', '--adapter', adapter, '--precision', 'tf32', '--cases', 'unused',

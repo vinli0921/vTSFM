@@ -744,6 +744,9 @@ def main():
         parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --adapter moirai2')
     if not args.native_worker and args.precision != 'fp32' and any(engine not in VTSFM_ENGINES for engine in args.engines):
         parser.error('Only vTSFM engines support --precision tf32')
+    if MOIRAI_UNIVARIATE_ENGINE in args.engines and args.precision != 'fp32':
+        # The server rejects univariate attention outside FP32; fail before any native round runs.
+        parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --precision fp32')
     if WIDE_ENGINE in args.engines and args.precision != 'fp32':
         parser.error(f'{WIDE_ENGINE} requires --precision fp32; no other precision qualifies for the wider ceiling')
     if args.payload_form == 'base64' and any(engine not in BASE64_ENGINES for engine in args.engines):
