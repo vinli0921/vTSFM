@@ -93,7 +93,10 @@ by equal shape finds almost nothing to share.
 the adapter's wider row limit, with equal shapes grouped anywhere in a batch.
 The default `ray` arm batches four requests and only neighbours of the same
 shape, so interleaved shapes run one call at a time. Compare `vtsfm-whole-wide`
-with `ray-wide`, and `vtsfm-whole` with `ray`.
+with `ray-wide`, and `vtsfm-whole` with `ray`. Ray Serve closes a batch
+`--ray-batch-wait-ms` (default 2) after its first request, even while the GPU is
+busy, so a short wait keeps batches small at any cap. Sweep the wait before you
+call the arm tuned.
 
 For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
 same GPU first. Add `triton-compiled` to the explicit `--engines` list and

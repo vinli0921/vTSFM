@@ -565,8 +565,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         # Leave room for the Ray session suffix in the Unix socket path.
         ray_runtime = Path(tempfile.mkdtemp(prefix='v51r-', dir='/tmp')) / 'runtime'
         command = [sys.executable, '-m', 'benchmarks.engines.ray_forecast', '--adapter', args.adapter,
-                   '--port', str(port), '--ray-temp-dir', str(ray_runtime)]
-        settings.update(max_active_slots=4, batch_wait_ms=2, ray='2.60.0', batching='Ray Serve @serve.batch',
+                   '--port', str(port), '--ray-temp-dir', str(ray_runtime), '--batch-wait-ms', str(args.ray_batch_wait_ms)]
+        settings.update(max_active_slots=4, batch_wait_ms=args.ray_batch_wait_ms, ray='2.60.0', batching='Ray Serve @serve.batch',
                         ray_run_dir=str(ray_runtime))
         if engine == RAY_WIDE_ENGINE:
             ceiling = spec.eager_fp32_admission_ceiling
@@ -630,6 +630,11 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                         from benchmarks.toto_graph_http import _route
 
                         counters['graph'] = _route(control, url)
+                    if engine in RAY_ENGINES:
+                        # Model-call counters before and after each point give its requests and rows per call.
+                        response = control.get(url + '/metadata', timeout=20)
+                        response.raise_for_status()
+                        counters['diagnostics'] = response.json()['diagnostics']
                     return counters
                 if engine == 'fastapi':
                     response = control.get(url + '/issue51/memory', params={'reset': str(reset).lower()}, timeout=15)
@@ -745,6 +750,8 @@ def main():
     parser.add_argument('--payload-form', choices=('json', 'base64'), default='json',
                         help='Use compact FP32 input for eligible FastAPI and vTSFM requests')
     parser.add_argument('--ray-overlay', type=Path)
+    parser.add_argument('--ray-batch-wait-ms', type=float, default=2.,
+                        help='How long Ray Serve holds a batch open after its first request, even while the GPU is busy')
     parser.add_argument('--triton-binary', type=Path)
     parser.add_argument('--triton-python', type=Path)
     parser.add_argument('--triton-overlay', type=Path, action='append', default=[])
@@ -785,6 +792,8 @@ def main():
         parser.error('Compiled Triton requires --export-directory and at least one of W1 and W3')
     if not args.native_worker and set(RAY_ENGINES) & set(args.engines) and args.ray_overlay is None:
         parser.error('Ray requires --ray-overlay')
+    if args.ray_batch_wait_ms < 0:
+        parser.error('Use a nonnegative Ray batch wait')
     if args.rounds < 1 or args.requests < 1 or len(set(args.engines)) != len(args.engines):
         parser.error('Use positive repeat/request counts and unique engines')
     if args.nsys and not args.diagnostic:
@@ -830,7 +839,7 @@ def main():
         case_manifest_sha256=_sha(raw_cases), native_reference_sha256=None,
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
             rounds=args.rounds, requests=args.requests, payload_form=args.payload_form, precision=args.precision,
-            fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts,
+            fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts, ray_batch_wait_ms=args.ray_batch_wait_ms,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
             expected_points=list(configurations(workloads, rates=args.rates)),
             native_expected_points=list(configurations(workloads, native=True, rates=args.rates))), servers=[])
