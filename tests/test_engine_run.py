@@ -138,7 +138,7 @@ def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, en
 
 
 def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False, fuse_contexts=False,
-            trace_calls=False):
+            trace_calls=False, baseline_fast_scaling=False, toto_unit_scaling=None):
     """Run ``run_http`` against a fake server; return the command, environment and settings."""
     from benchmarks import run as benchmarks_run
 
@@ -174,7 +174,8 @@ def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horiz
 
     args = SimpleNamespace(
         adapter=adapter, gpu=0, precision=precision, payload_form='json', diagnostic=False, nsys=None,
-        fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts, trace_calls=trace_calls, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+        fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts, trace_calls=trace_calls,
+        baseline_fast_scaling=baseline_fast_scaling, toto_unit_scaling=toto_unit_scaling, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
     directory = tmp_path / f'round-1-{engine}'
@@ -452,3 +453,24 @@ def test_fused_engine_enables_each_supported_option(tmp_path, monkeypatch, adapt
     assert (env['VTSFM_FUSE_HORIZONS'], env['VTSFM_FUSE_CONTEXTS']) == (horizons, contexts)
     assert env['VTSFM_FORECAST_BATCH_TRACE'].endswith('calls.jsonl')
     assert command[command.index('--max-num-seqs') + 1] == '16' and settings['max_active_slots'] == 16
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_scaling_options_change_only_their_own_arms(tmp_path, monkeypatch, shared):
+    for name in 'fv':
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv('VTSFM_BENCH_NATIVE_FAST_SCALING', '1')  # Inherited settings must not change any arm.
+    import requests
+    from vtsfm.adapters import get_adapter
+
+    monkeypatch.setattr(requests.Session, 'get', lambda *args, **kwargs: SimpleNamespace(
+        status_code=200, raise_for_status=lambda: None, json=lambda: {
+            'model_revision': get_adapter('toto2').model_revision,
+            'runtime': {'uuid': 'GPU-test', 'torch_allow_tf32': False,
+                        'fast_unit_scaling': 'stride-aware' if shared else '0'}}))
+    _, env, settings = _launch(tmp_path / 'f', monkeypatch, 'toto2', 'fastapi', baseline_fast_scaling=shared)
+    assert env.get('VTSFM_BENCH_NATIVE_FAST_SCALING') == settings.get('native_fast_scaling') == ('1' if shared else None)
+    _, env, settings = _launch(tmp_path / 'v', monkeypatch, 'toto2', 'vtsfm-whole', baseline_fast_scaling=shared,
+                               toto_unit_scaling='0' if shared else None)
+    assert 'VTSFM_BENCH_NATIVE_FAST_SCALING' not in env and 'native_fast_scaling' not in settings
+    assert env.get('VTSFM_TOTO_FAST_UNIT_SCALING') == ('0' if shared else None)

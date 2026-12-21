@@ -523,6 +523,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
     if engine in BASE64_ENGINES:
         settings['payload_form'] = args.payload_form
     ray_runtime = None
+    if engine not in VTSFM_ENGINES and args.baseline_fast_scaling:
+        env['VTSFM_BENCH_NATIVE_FAST_SCALING'] = settings['native_fast_scaling'] = '1'
     if engine in VTSFM_ENGINES:
         continuous = engine == 'vtsfm-continuous'
         limits_file = None
@@ -556,6 +558,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         fused = FUSED_OPTIONS[args.adapter] if engine == FUSED_ENGINE else ()
         env['VTSFM_FUSE_HORIZONS'] = '1' if args.fuse_horizons or 'horizons' in fused else '0'
         env['VTSFM_FUSE_CONTEXTS'] = '1' if args.fuse_contexts or 'contexts' in fused else '0'
+        if args.toto_unit_scaling is not None:
+            env['VTSFM_TOTO_FAST_UNIT_SCALING'] = args.toto_unit_scaling
         if args.trace_calls and not continuous:
             env['VTSFM_FORECAST_BATCH_TRACE'] = str((directory / 'calls.jsonl').resolve())
         if '--no-async-scheduling' not in command:
@@ -565,7 +569,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
                        'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
                        'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'VTSFM_FUSE_HORIZONS',
-                       'VTSFM_FUSE_CONTEXTS')
+                       'VTSFM_FUSE_CONTEXTS', 'VTSFM_TOTO_FAST_UNIT_SCALING')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
@@ -683,6 +687,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                 actual = record['metadata'].get('native', record['metadata'])
                 runtime = actual['runtime']
                 ensure_worker_gpu({'gpu': {'uuid': runtime['uuid']}}, monitor.uuid, require_uuid=True)
+                if runtime['fast_unit_scaling'] != ('stride-aware' if args.baseline_fast_scaling else '0'):
+                    raise ValueError('Baseline unit scaling did not match the requested setting')
                 if runtime['torch_allow_tf32'] or actual['model_revision'] != get_adapter(args.adapter).model_revision:
                     raise ValueError('Alternate engine precision or checkpoint did not match')
             else:
@@ -693,6 +699,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                 record['metadata']['native'] = actual
                 runtime = actual['runtime']
                 ensure_worker_gpu({'gpu': {'uuid': runtime['uuid']}}, monitor.uuid, require_uuid=True)
+                if runtime['fast_unit_scaling'] != ('stride-aware' if args.baseline_fast_scaling else '0'):
+                    raise ValueError('Baseline unit scaling did not match the requested setting')
                 if runtime['torch_allow_tf32'] or actual['model_revision'] != get_adapter(args.adapter).model_revision:
                     raise ValueError('Triton backend precision or checkpoint did not match')
             parity = {}
@@ -776,6 +784,10 @@ def main():
                         help='Start vTSFM with VTSFM_FUSE_HORIZONS=1 (TimesFM and Toto whole forecasts)')
     parser.add_argument('--fuse-contexts', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_CONTEXTS=1 (Toto whole forecasts)')
+    parser.add_argument('--baseline-fast-scaling', action='store_true',
+                        help="Run the FastAPI, Ray and Triton Toto model with vTSFM's inference scaling shim (#74)")
+    parser.add_argument('--toto-unit-scaling', choices=('0', '1', 'native-layout', 'stride-aware'),
+                        help='Set VTSFM_TOTO_FAST_UNIT_SCALING for vTSFM (default: the server default, stride-aware)')
     parser.add_argument('--trace-calls', action='store_true',
                         help='Log each vTSFM model call to calls.jsonl, as triton-wide always does')
     parser.add_argument('--counterbalance', action='store_true',
@@ -828,6 +840,8 @@ def main():
         parser.error('Compiled Triton requires --export-directory and at least one of W1 and W3')
     if not args.native_worker and set(RAY_ENGINES) & set(args.engines) and args.ray_overlay is None:
         parser.error('Ray requires --ray-overlay')
+    if args.adapter != 'toto2' and (args.baseline_fast_scaling or args.toto_unit_scaling is not None):
+        parser.error('Unit scaling options require Toto')
     if args.ray_batch_wait_ms < 0 or args.triton_batch_wait_ms < 0:
         parser.error('Use a nonnegative batch wait')
     if args.rounds < 1 or args.requests < 1 or len(set(args.engines)) != len(args.engines):
@@ -876,6 +890,7 @@ def main():
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
             rounds=args.rounds, requests=args.requests, payload_form=args.payload_form, precision=args.precision,
             fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts, trace_calls=args.trace_calls,
+            baseline_fast_scaling=args.baseline_fast_scaling, toto_unit_scaling=args.toto_unit_scaling,
             counterbalance=args.counterbalance, ray_batch_wait_ms=args.ray_batch_wait_ms,
             triton_batch_wait_ms=args.triton_batch_wait_ms,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
