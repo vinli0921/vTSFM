@@ -173,18 +173,18 @@ def test_horizon_fusion_shares_one_call_within_an_output_block(torch, adapter, t
 
 
 def test_moirai_horizon_fusion_stops_at_its_measured_limit(torch, tmp_path):
-    """Moirai blocks that end by step 256 fuse. Longer blocks share a call only at equal horizons."""
+    """Moirai blocks that end by step 192 fuse. Longer blocks share a call only at equal horizons."""
     from vtsfm.adapters import get_adapter
     from vtsfm.adapters.execution_batch import HORIZON_FUSION_LIMITS, execute_scheduled
     from vtsfm.admission import resolve_cost
 
     spec = get_adapter('moirai2')
     cost = resolve_cost(spec)
-    assert HORIZON_FUSION_LIMITS['moirai2'] == 256 and spec.execution_capabilities.output_block_size == 64
+    assert HORIZON_FUSION_LIMITS['moirai2'] == 192 and spec.execution_capabilities.output_block_size == 64
     requests = [_request(torch, name, rows=1, horizon=horizon) for name, horizon in (
-        ('A', 200), ('B', 256),   # Block 193 to 256: fused at 256.
-        ('C', 257), ('D', 320),   # Block 257 to 320 ends past the limit: separate.
-        ('E', 320),               # Equal horizons still share a call.
+        ('A', 129), ('B', 192),   # Block 129 to 192: fused at 192.
+        ('C', 193), ('D', 256),   # Block 193 to 256 ends past the limit: separate.
+        ('E', 256),               # Equal horizons still share a call.
         ('F', 96), ('G', 65))]    # Block 65 to 128: fused at 96, not at the block ceiling.
     runtime = _Runtime(torch)
     trace = tmp_path / 'calls.jsonl'
@@ -192,7 +192,7 @@ def test_moirai_horizon_fusion_stops_at_its_measured_limit(torch, tmp_path):
                                      cost_for_shape=cost, fuse_horizons=True))
     events = [json.loads(line) for line in trace.read_text().splitlines()]
     assert [(event['kind'], event['request_ids'], event['horizon']) for event in events] == [
-        ('batch', ['A', 'B'], 256), ('single', ['C'], 257), ('batch', ['D', 'E'], 320), ('batch', ['F', 'G'], 96)]
+        ('batch', ['A', 'B'], 192), ('single', ['C'], 193), ('batch', ['D', 'E'], 256), ('batch', ['F', 'G'], 96)]
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
         assert result.shape[-1] == request.horizon

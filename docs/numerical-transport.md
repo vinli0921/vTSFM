@@ -89,12 +89,13 @@ steps of a longer forecast equal to the shorter forecast for TimesFM and
 Toto in FP32 on synthetic inputs at context widths 128, 512 and 2048
 (TimesFM exactly, Toto within 4e-5). Moirai feeds nine quantile paths back
 in every 64-step round, so the difference between two call shapes grows by
-about 3 to 5 times per round: with 128 and 512 step histories no compared
-step left the `1e-4` gate before step 258, while 2048 and 7168 step
-histories matched up to 1024 steps. Moirai therefore fuses only blocks that
-end by step 256, and longer blocks share a call only at equal horizons. The
-Moirai limit rests on that synthetic native probe; served parity under load
-has not been run for Moirai yet. Served parity under load has to pass
+about 3 to 5 times per round. In a native A100 check of single rows against
+the same rows in calls of 2, 4 and 8, the first step outside the `1e-4`
+gate was 219 on MetroPT windows and 197 on synthetic inputs. No step up to
+192 left the gate. Moirai therefore fuses only blocks that end by step 192,
+and longer blocks share a call only at equal horizons. Equal horizons past
+step 192 can also leave the gate, with or without this option, whenever
+requests share a call. Served parity under load has to pass
 before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)).
