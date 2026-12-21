@@ -284,6 +284,40 @@ def test_mixed_w3_replaces_only_the_offered_load_cases(monkeypatch):
     assert len({case['name'] for case in cases}) == 5 and provenance == {'dataset': 'test'}
 
 
+def test_trace_w3_sizes_requests_from_trace_rows_in_order(monkeypatch, tmp_path):
+    import numpy as np
+
+    from benchmarks import model_evaluation
+    from benchmarks.engines import workloads
+
+    histories = np.arange(7 * 5000, dtype=np.float32).reshape(7, 5000)
+    monkeypatch.setattr(model_evaluation, '_assetops_data',
+                        lambda path: (histories, None, [str(i) for i in range(5000)], {'dataset': 'test'}))
+    trace = tmp_path / 'trace.csv'
+    trace.write_text('TIMESTAMP,ContextTokens,GeneratedTokens\n'
+                     't0,7,3\nt1,374,44\nt2,14050,1899\nt3,374,44\nt4,1020,129\n')
+    cases, provenance, source = workloads.metropt_trace_cases('unused', trace, 4, offset=1)
+    shapes = [(len(case['data']['inputs'][0]['target']), case['data']['parameters']['prediction_length'])
+              for case in cases]
+    assert shapes == [(374, 44), (4096, 1024), (374, 44), (1020, 129)]
+    assert all(len(case['data']['inputs']) == 1 for case in cases) and len({case['name'] for case in cases}) == 4
+    # Equal sizes still carry different windows, and every window is real data inside the prepared series.
+    assert cases[0]['data']['inputs'][0]['target'] != cases[2]['data']['inputs'][0]['target']
+    assert all(0 < case['provenance']['origin'] <= 5000 for case in cases)
+    assert (source['first_row'], source['clamped_rows'], source['distinct_shapes']) == (1, 1, 3)
+    assert (source['first_timestamp'], source['last_timestamp']) == ('t1', 't4') and provenance == {'dataset': 'test'}
+    assert workloads.trace_shapes(trace, 1)[0] == [(64, 3)]
+    with pytest.raises(ValueError, match='cannot take 5 from row 1'):
+        workloads.trace_shapes(trace, 5, 1)
+    trace.write_text('TIMESTAMP,ContextTokens\nt0,7\n')
+    with pytest.raises(ValueError, match='Trace needs the columns'):
+        workloads.trace_shapes(trace, 1)
+    pinned = tmp_path / 'AzureLLMInferenceTrace_conv.csv'
+    pinned.write_text('TIMESTAMP,ContextTokens,GeneratedTokens\nt0,7,3\n')
+    with pytest.raises(ValueError, match='Unexpected AzureLLMInferenceTrace_conv.csv SHA256'):
+        workloads.trace_shapes(pinned, 1)
+
+
 W6_NAMES = ['metropt-b1-c128-h128', 'metropt-b2-c128-h513', 'metropt-b1-c512-h129', 'metropt-b2-c512-h1024']
 W6_ORDER = [W6_NAMES[index] for index in (3, 0, 3, 1, 2, 1, 2, 0)]
 

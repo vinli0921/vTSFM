@@ -78,6 +78,17 @@ only FP32 runs without the wide engine, so summarize these runs separately.
 Build the case manifest with `--mixed-w3` to replay mixed request shapes instead
 of the W1 windows in W3.
 
+`--trace-w3 AzureLLMInferenceTrace_conv.csv` sizes the W3 requests from
+consecutive rows of the [Azure LLM inference trace 2023](https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md)
+(CC-BY; cite Splitwise, ISCA 2024). Download the CSV outside Git. One context
+token becomes one history step (64 to 4096) and one generated token one forecast
+step (1 to 1024), on real MetroPT windows, one series per request, in trace
+order. `--trace-requests` (default 100) and `--trace-offset` pick the rows; run
+with the same `--requests` so each round offers every row once. No public trace
+of forecast requests exists: the sizes come from LLM requests, and arrival times
+stay the seeded W3 schedule. Nearly every request has its own shape, so batching
+by equal shape finds almost nothing to share.
+
 `ray-wide` is a Ray Serve arm tuned for mixed traffic: 16 requests per batch at
 the adapter's wider row limit, with equal shapes grouped anywhere in a batch.
 The default `ray` arm batches four requests and only neighbours of the same

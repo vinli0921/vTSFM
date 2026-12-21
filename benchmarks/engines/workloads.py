@@ -18,6 +18,17 @@ CONTEXT = 2048
 # W6 replays the mixed bursts of benchmarks.continuous: 16 offers every 250 ms.
 W6_BURST_SIZE = 16
 W6_BURST_INTERVAL_S = .25
+# Trace W3 takes request sizes from the Azure LLM inference trace 2023 (CC-BY, Splitwise, ISCA 2024):
+# https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md
+# No public trace of forecast requests exists, so one context token stands for one history step
+# and one generated token for one forecast step. Arrival times stay the seeded W3 schedule.
+TRACE_COLUMNS = ('TIMESTAMP', 'ContextTokens', 'GeneratedTokens')
+TRACE_CONTEXT_RANGE = (64, 4096)
+TRACE_HORIZON_RANGE = (1, 1024)
+TRACE_SHA256 = {
+    'AzureLLMInferenceTrace_conv.csv': '2f1e5b666d4e3055fdbba98598ce2ec307767b9064e03e2fa46676dbcc7d0bf8',
+    'AzureLLMInferenceTrace_code.csv': '54e9a6d2a4bd06ba1e060304b900abbc74cbea53de96506e60fe5bb4f2277fb6',
+}
 
 
 def _geometry(case, policy):
@@ -156,6 +167,69 @@ def metropt_mixed_cases(data_dir):
     return cases, provenance
 
 
+def trace_shapes(path, count, offset=0):
+    """Return (history steps, forecast steps) of `count` consecutive trace rows, clamped to the tested range."""
+    import csv
+
+    content = Path(path).read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    expected = TRACE_SHA256.get(Path(path).name)
+    if expected is not None and digest != expected:
+        raise ValueError(f'Unexpected {Path(path).name} SHA256 {digest}; expected {expected}')
+    rows = list(csv.DictReader(content.decode('utf-8-sig').splitlines()))
+    if not rows or any(column not in rows[0] for column in TRACE_COLUMNS):
+        raise ValueError(f'Trace needs the columns {", ".join(TRACE_COLUMNS)}')
+    if count < 1 or offset < 0 or offset + count > len(rows):
+        raise ValueError(f'Trace has {len(rows)} rows; cannot take {count} from row {offset}')
+    shapes, clamped = [], 0
+    for row in rows[offset:offset + count]:
+        raw = int(row['ContextTokens']), int(row['GeneratedTokens'])
+        shape = tuple(min(max(value, low), high)
+                      for value, (low, high) in zip(raw, (TRACE_CONTEXT_RANGE, TRACE_HORIZON_RANGE)))
+        clamped += shape != raw
+        shapes.append(shape)
+    return shapes, {
+        'file': Path(path).name, 'sha256': digest, 'bytes': len(content), 'rows': len(rows),
+        'known_release_file': expected is not None, 'first_row': offset, 'row_count': count,
+        'first_timestamp': rows[offset]['TIMESTAMP'], 'last_timestamp': rows[offset + count - 1]['TIMESTAMP'],
+        'context_range': list(TRACE_CONTEXT_RANGE), 'horizon_range': list(TRACE_HORIZON_RANGE),
+        'clamped_rows': clamped, 'distinct_shapes': len(set(shapes)),
+        'size_policy': 'ContextTokens -> history steps and GeneratedTokens -> forecast steps, clamped to the '
+                       'ranges above. Sizes come from LLM requests, not from forecast requests.',
+        'arrival_policy': 'Trace timestamps are not replayed. W3 keeps its seeded open-loop schedule.',
+    }
+
+
+def metropt_trace_cases(data_dir, trace_path, count, offset=0):
+    """One single-series request per trace row, in trace order, on real MetroPT windows."""
+    from benchmarks.model_evaluation import _assetops_data
+    from benchmarks.prepare_data import COLUMNS
+
+    histories, _, timestamps, provenance = _assetops_data(data_dir)
+    shapes, trace = trace_shapes(trace_path, count, offset)
+    channels, length = histories.shape
+    if length < TRACE_CONTEXT_RANGE[1]:
+        raise ValueError(f'Prepared histories have {length} steps; trace W3 needs {TRACE_CONTEXT_RANGE[1]}')
+    cases = []
+    for index, (context, horizon) in enumerate(shapes):
+        channel = index % channels
+        # Move the window with the row index so equal sizes do not repeat one payload.
+        start = (67 * index) % (length - context + 1)
+        origin = start + context
+        name = f'metropt-trace-{offset + index}-b1-c{context}-h{horizon}'
+        cases.append({
+            'name': name, 'source': 'metropt',
+            'provenance': {'trace_row': offset + index, 'channel': channel, 'origin': origin,
+                           'last_history_time': timestamps[origin - 1],
+                           'uses_tiled_source': False, 'observed_future_labels_scored': False},
+            'data': {'inputs': [{'item_id': f'mp_1/{COLUMNS[channel][0]}/{name}/row-0',
+                                 'target': histories[channel, start:origin].tolist()}],
+                     'parameters': {'prediction_length': horizon,
+                                    'quantile_levels': [level / 10 for level in range(1, 10)]}},
+        })
+    return cases, provenance, trace
+
+
 def _timesfm_launch_policies(cases, limits):
     """Check launch limits for both modes and verify block admission for each case alone."""
     from vtsfm.cli import build_vllm_command
@@ -196,7 +270,8 @@ def _timesfm_launch_policies(cases, limits):
     return modes
 
 
-def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False):
+def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False, trace_w3=None, trace_requests=100,
+                   trace_offset=0):
     if adapter not in ADAPTERS:
         raise ValueError(f'Unknown issue #51 adapter {adapter!r}')
     policy = importlib.import_module(f'vtsfm.adapters.{adapter}.admission')
@@ -234,6 +309,13 @@ def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False):
         mixed, sources['metropt'] = metropt_mixed_cases(data_dir)
         cases.extend(mixed)
         workloads['w3'] = [case['name'] for case in mixed]
+    if trace_w3 is not None:
+        if data_dir is None or mixed_w3:
+            raise ValueError('Trace W3 requires the prepared MetroPT fixture and excludes mixed-shape W3')
+        traced, sources['metropt'], sources['size_trace'] = metropt_trace_cases(
+            data_dir, trace_w3, trace_requests, trace_offset)
+        cases.extend(traced)
+        workloads['w3'] = [case['name'] for case in traced]
 
     for case in cases:
         case['geometry'] = _geometry(case, policy)
@@ -246,7 +328,9 @@ def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False):
         'notes': {
             'w1': 'One outstanding HTTP request. Cycle the four cases in order.',
             'w2': f'One request with {batch_cap} rows at the measured adapter cap for all engines, including native.',
-            'w3': ('Five mixed request shapes with a common seeded open-loop arrival schedule.' if mixed_w3 else
+            'w3': ('Single-series requests sized by consecutive rows of an LLM inference trace, in trace order, '
+                   'with a common seeded open-loop arrival schedule.' if trace_w3 is not None else
+                   'Five mixed request shapes with a common seeded open-loop arrival schedule.' if mixed_w3 else
                    'Use the same four input cases as W1 with a common seeded open-loop arrival schedule.'),
             'w4': 'Long-horizon HTTP comparison. B2/C512/H1024 as in the TimesFM continuous benchmark.',
             'w5': f'Memory sweep at admitted {batch_cap} rows per request. C7168 inputs reuse the prepared timeline.',
@@ -270,11 +354,19 @@ def main():
                         help='Prepared MetroPT fixture for W6 and the TimesFM/Moirai W4/W5 cases')
     parser.add_argument('--mixed-w3', action='store_true',
                         help='Replace the W3 cases with five mixed MetroPT request shapes (needs --data-dir)')
+    parser.add_argument('--trace-w3', type=Path,
+                        help='Replace the W3 cases with requests sized by rows of this Azure LLM inference '
+                             'trace CSV (needs --data-dir)')
+    parser.add_argument('--trace-requests', type=int, default=100, help='Trace rows to use, one case each')
+    parser.add_argument('--trace-offset', type=int, default=0, help='First trace row to use')
     args = parser.parse_args()
     if args.mixed_w3 and args.data_dir is None:
         parser.error('--mixed-w3 requires --data-dir')
+    if args.trace_w3 is not None and (args.data_dir is None or args.mixed_w3):
+        parser.error('--trace-w3 requires --data-dir and excludes --mixed-w3')
     path = args.chiller_file or (args.assetops_root / CHILLER_PATH if args.assetops_root else workload.data_path())
-    manifest = build_manifest(args.adapter, path, args.data_dir, mixed_w3=args.mixed_w3)
+    manifest = build_manifest(args.adapter, path, args.data_dir, mixed_w3=args.mixed_w3, trace_w3=args.trace_w3,
+                              trace_requests=args.trace_requests, trace_offset=args.trace_offset)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open('x') as output:
         output.write(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
