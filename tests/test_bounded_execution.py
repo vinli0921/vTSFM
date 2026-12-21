@@ -289,9 +289,7 @@ def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
         assert not context_fusion_enabled(spec, reduced)
 
 
-def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32():
-    import torch
-
+def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32(torch):
     from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, enforce_fp32_for_fusion
 
     saved = (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
@@ -312,7 +310,7 @@ def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32():
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved[1:]
 
 
-def test_context_buckets_keep_short_histories_within_twice_their_width():
+def test_context_buckets_keep_short_histories_within_twice_their_width(torch):
     from vtsfm.adapters.execution_batch import _width_bucket
 
     # 16 and 17 sit on opposite sides of a power of two, so they never share a call.
