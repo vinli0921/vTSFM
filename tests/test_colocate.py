@@ -47,13 +47,19 @@ def test_peer_monitor_accepts_only_processes_under_the_coordinator(monkeypatch):
 
     pids = [11, 12]
     nvml = SimpleNamespace(NVMLError_NotSupported=Error,
-                           nvmlDeviceGetComputeRunningProcesses=lambda gpu: [SimpleNamespace(pid=p) for p in pids],
+                           nvmlDeviceGetComputeRunningProcesses=lambda gpu: [
+                               SimpleNamespace(pid=p, usedGpuMemory=p * 1000) for p in pids],
                            nvmlDeviceGetGraphicsRunningProcesses=lambda gpu: [])
     base = SimpleNamespace(nvml=nvml, gpu='gpu', uuid='GPU-1', index=0, used=lambda: 7)
     tree = {11: 100, 12: 100, 13: 999}  # pid -> ancestor
     monkeypatch.setattr(run, '_owned', lambda pid, root: tree.get(pid) == root or pid == root)
     peers = run.PeerMonitor(base, 100)
     peers.assert_idle()
+    # Memory counts only this runner's processes (11 here), not its peer's (12).
+    monkeypatch.setattr(run.os, 'getpid', lambda: 100)
+    tree[12] = 200
+    assert peers.used() == 11_000
+    tree[12] = 100
     guarded = run.ServingMonitor(peers, SimpleNamespace(pid=555))
     guarded.verify()
     pids.append(13)

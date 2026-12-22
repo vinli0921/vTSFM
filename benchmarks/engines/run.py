@@ -136,10 +136,20 @@ class PeerMonitor:
             time.sleep(.25)
 
     def used(self):
-        return self.monitor.used()
+        """GPU memory of this runner's own processes, so a peer's memory is not counted twice.
+
+        Falls back to the whole device when NVML cannot attribute memory to a process.
+        """
+        nvml, total = self.nvml, 0
+        for process in nvml.nvmlDeviceGetComputeRunningProcesses(self.gpu):
+            if _owned(process.pid, os.getpid()):
+                if process.usedGpuMemory is None:
+                    return self.monitor.used()
+                total += process.usedGpuMemory
+        return total
 
     def metadata(self):
-        return self.monitor.metadata()
+        return {**self.monitor.metadata(), 'memory_scope': 'this runner\'s processes'}
 
     def close(self):
         self.monitor.close()
