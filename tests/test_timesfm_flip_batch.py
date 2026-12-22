@@ -1,5 +1,6 @@
 """One stacked normal+flipped decode matches the original two-call flip invariance."""
 
+from dataclasses import replace
 from itertools import pairwise
 from types import SimpleNamespace
 
@@ -363,3 +364,66 @@ def test_fixed_export_batches_both_signs_and_keeps_b1_projections(runtime, monke
         actual = module(inputs)
     assert calls == [2] and sizes == [1, 1]
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def ragged_batch(groups, horizon):
+    """One prepared request per tuple of lengths, left-padded with NaN to the widest history."""
+    width = max(max(lengths) for lengths in groups)
+    capabilities = TIMESFM25.execution_capabilities
+    ragged = replace(capabilities, supports_ragged_batching=True)
+    key = BatchKey(TIMESFM25.name, TIMESFM25.model_id, TIMESFM25.model_revision, width, horizon,
+                   (0.1, 0.5, 0.9), execution_options=capabilities.execution_options)
+    requests, originals = [], []
+    for index, lengths in enumerate(groups):
+        values = context(lengths, offset=index - 0.5)
+        originals.append(values)
+        padded = F.pad(values, (width - values.shape[1], 0), value=float('nan'))
+        requests.append(PreparedRequest(BatchRequest(str(index), key, (1,) * len(lengths)), padded, lengths,
+                                        torch.isfinite(padded), tuple(f'{index}-{j}' for j in range(len(lengths))),
+                                        ragged))
+    plan, = plan_batches([request.metadata for request in requests], max_rows=8, max_requests=len(requests))
+    return PreparedBatch(plan, tuple(requests)), originals
+
+
+def test_histories_with_the_same_patch_count_share_one_call_exactly(runtime, monkeypatch):
+    monkeypatch.setattr(timesfm_runtime, '_supports_split_linear', lambda *_: True)
+    batch, originals = ragged_batch([(40,), (33, 64), (50,)], 130)
+    decode, decode_rows = runtime.model.decode, []
+
+    def counted(horizon, inputs, masks):
+        decode_rows.append(inputs.shape[0])
+        return decode(horizon, inputs, masks)
+
+    monkeypatch.setattr(runtime.model, 'decode', counted)
+    results = runtime.execute(batch).split()
+    # Four rows and both signs in one decode, as in an equal-length fused call.
+    assert decode_rows == [8]
+    monkeypatch.setattr(runtime.model, 'decode', decode)
+    with torch.inference_mode():
+        for index, values in enumerate(originals):
+            alone = torch.cat([runtime.forecast(row[torch.isfinite(row)][None], 130) for row in values])
+            torch.testing.assert_close(results[str(index)].values, alone[:, [0, 4, 8]], rtol=1e-5, atol=1e-5)
+
+
+def test_unequal_histories_must_pad_to_the_same_patch_count(runtime):
+    batch, _ = ragged_batch([(31,), (40,)], 64)
+    with pytest.raises(ValueError, match='same patch count'):
+        runtime.execute(batch)
+    batch, _ = ragged_batch([(40,), (50,)], 64)
+    request = batch.requests[0]
+    observed = request.observed_mask.clone()
+    observed[0, -1] = False  # A gap inside the history is not left padding.
+    batch = PreparedBatch(batch.plan, (replace(request, observed_mask=observed), batch.requests[1]))
+    with pytest.raises(ValueError, match='only after left padding'):
+        runtime.execute(batch)
+
+
+def test_any_shape_split_linear_applies_only_to_fused_requests_on_the_a100(monkeypatch):
+    supports = timesfm_runtime._supports_fused_any_shape
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: device)
+    inputs = SimpleNamespace(shape=torch.Size((2, 389)), device=(8, 0), is_cuda=True, dtype=torch.float32)
+    assert not timesfm_runtime._supports_split_linear(inputs, None, 84, (1, 1))
+    assert supports(inputs, (1, 1))
+    assert not supports(inputs, None) and not supports(inputs, (2,))
+    for change in (dict(device=(8, 6)), dict(is_cuda=False), dict(dtype=torch.bfloat16)):
+        assert not supports(SimpleNamespace(**(vars(inputs) | change)), (1, 1))

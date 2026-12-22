@@ -98,9 +98,11 @@ step 192 can also leave the gate, with or without this option, whenever
 requests share a call. Served parity under load has to pass
 before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
-([#145](https://github.com/vinli0921/vTSFM/issues/145)).
+([#145](https://github.com/vinli0921/vTSFM/issues/145)). With the option on,
+the worker also sets strict FP32 matmuls itself after loading the model, so it
+cannot inherit TF32 from the process.
 
-Experimental: `VTSFM_FUSE_CONTEXTS=1` (Toto only) lets requests whose
+Experimental: `VTSFM_FUSE_CONTEXTS=1` (Toto and TimesFM) lets requests whose
 history widths round up to the same power of two share a call, including
 requests with unequal lengths. Shorter histories get masked NaN padding on
 the left up to the widest member, the same treatment a single ragged
@@ -109,6 +111,24 @@ short members pay more compute per call. Admission still charges each
 request at its own width. The padded inputs stay within `max_forward_bytes`,
 because startup requires room for a maximum-size request in every slot.
 Like horizon fusion, this option requires FP32 with TF32 disabled.
+
+TimesFM (experimental, A100 parity probe pending) shares a call only between
+histories that pad to the same number of 32-point input patches. TimesFM
+normalizes each history after left-padding it with masked zeros to the next
+patch, so a shorter member padded to the widest member gets the same values,
+mask and statistics as it would alone; wider buckets would change them. With
+this option, fused TimesFM requests use the split-linear layout at any
+geometry on the A100, not only the shapes listed in the runtime, so requests
+with different trace-sized shapes can share one decode.
+
+Experimental: `--max-step-calls K` (whole-forecast vTSFM serving,
+[#153](https://github.com/vinli0921/vTSFM/issues/153)) selects a scheduler
+that stops admitting waiting requests, in queue order, once a step would
+need more than `K` separate model calls. A step returns its results only
+after its last call, so a step of many distinct shapes otherwise delays its
+first request by every other call. Requests that share a call under the
+grouping and fusion rules above still join. The count is an estimate, since a
+group larger than its row cap can still split.
 
 The fusion limit applies to the rows in a shared call. A request with
 unequal lengths or more rows than the fusion limit runs alone if it passes
