@@ -136,6 +136,8 @@ def main():
     parser.set_defaults(adapter='toto2', payload_form='json', seed=SEED, timeout=180, startup_timeout=180,
                         nsys=None, diagnostic=False)
     args = parser.parse_args()
+    args.precision = 'fp32'
+    args.fuse_horizons = args.fuse_contexts = False
     args.output = args.output.resolve()
     args.requests = 8 if args.smoke else 100
     args.rates = (80., 320.) if args.smoke else (10., 20., 40., 80., 160., 320.)

@@ -125,21 +125,23 @@ def test_experimental_arms_refuse_incompatible_configuration(monkeypatch, capsys
     assert error in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('adapter,engine,setting,variable,expected', [
-    ('moirai2', 'vtsfm-whole', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'upstream'),
-    ('moirai2', 'vtsfm-moirai-univariate', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'univariate'),
-    ('timesfm25', 'vtsfm-whole', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
-    ('timesfm25', 'vtsfm-continuous', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+@pytest.mark.parametrize('adapter,engines,error', [
+    ('moirai2', ('vtsfm-whole', 'fastapi'), 'Only vTSFM engines support --precision tf32'),
+    ('moirai2', ('vtsfm-whole-wide',), 'vtsfm-whole-wide requires --precision fp32'),
 ])
-def test_run_http_records_the_launched_model_policy(
-    tmp_path, monkeypatch, adapter, engine, setting, variable, expected,
-):
+def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, engines, error):
+    monkeypatch.setattr('sys.argv', ['run', '--adapter', adapter, '--precision', 'tf32', '--cases', 'unused',
+                                     '--output', 'unused', '--engines', *engines])
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    assert error in capsys.readouterr().err
+
+
+def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32', fuse_horizons=False, fuse_contexts=False,
+            trace_calls=False, baseline_fast_scaling=False, toto_unit_scaling=None):
+    """Run ``run_http`` against a fake server; return the command, environment and settings."""
     from benchmarks import run as benchmarks_run
 
-    # Ambient Moirai attention must not leak into the opposite arm.
-    ambient = 'univariate' if expected == 'upstream' else 'upstream'
-    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
-    monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
     captured = {}
 
     class FakeOwner:
@@ -166,24 +168,66 @@ def test_run_http_records_the_launched_model_policy(
     monkeypatch.setattr(run, 'wait_ready', lambda *args, **kwargs: None)
     monkeypatch.setattr(run, 'ensure_port_free', lambda *args, **kwargs: None)
     monkeypatch.setattr(benchmarks_run, 'memory', lambda *args, **kwargs: {
-        'cuda_matmul_allow_tf32': False, 'gpu': {'uuid': 'GPU-test'},
+        'cuda_matmul_allow_tf32': precision == 'tf32', 'gpu': {'uuid': 'GPU-test'},
     })
     monkeypatch.setattr(benchmarks_run, 'ensure_worker_gpu', lambda *args, **kwargs: None)
 
     args = SimpleNamespace(
-        adapter=adapter, gpu=0, payload_form='json', diagnostic=False, nsys=None,
-        startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+        adapter=adapter, gpu=0, precision=precision, payload_form='json', diagnostic=False, nsys=None,
+        fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts, trace_calls=trace_calls,
+        baseline_fast_scaling=baseline_fast_scaling, toto_unit_scaling=toto_unit_scaling, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
     directory = tmp_path / f'round-1-{engine}'
     record = run.run_http(args, engine, directory, monitor, cases={}, workloads={}, model='model',
                           reference={}, number=1)
 
-    assert record['status'] == 'passed'
-    assert captured['env'][variable] == expected
-    server_json = json.loads((directory / 'server.json').read_text())
-    assert server_json['settings'][setting] == expected
-    assert server_json['settings']['launch_environment'][variable] == expected
+    assert record['status'] == 'passed', record.get('error')
+    return captured['command'], captured['env'], json.loads((directory / 'server.json').read_text())['settings']
+
+
+@pytest.mark.parametrize('adapter,engine,setting,variable,expected', [
+    ('moirai2', 'vtsfm-whole', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'upstream'),
+    ('moirai2', 'vtsfm-moirai-univariate', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'univariate'),
+    ('timesfm25', 'vtsfm-whole', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+    ('timesfm25', 'vtsfm-continuous', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+])
+def test_run_http_records_the_launched_model_policy(
+    tmp_path, monkeypatch, adapter, engine, setting, variable, expected,
+):
+    # Ambient Moirai attention must not leak into the opposite arm.
+    ambient = 'univariate' if expected == 'upstream' else 'upstream'
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
+    monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
+    _, env, settings = _launch(tmp_path, monkeypatch, adapter, engine)
+    assert env[variable] == expected
+    assert settings[setting] == expected
+    assert settings['launch_environment'][variable] == expected
+
+
+@pytest.mark.parametrize('horizons', [False, True])
+@pytest.mark.parametrize('contexts', [False, True])
+def test_run_http_passes_fusion_options_to_the_server(tmp_path, monkeypatch, horizons, contexts):
+    expected = {'VTSFM_FUSE_HORIZONS': str(int(horizons)), 'VTSFM_FUSE_CONTEXTS': str(int(contexts))}
+    for name, value in expected.items():  # Inherited settings must not change any arm.
+        monkeypatch.setenv(name, '0' if value == '1' else '1')
+    _, env, settings = _launch(tmp_path, monkeypatch, 'toto2', 'vtsfm-whole',
+                               fuse_horizons=horizons, fuse_contexts=contexts)
+    for name, value in expected.items():
+        assert env[name] == settings['launch_environment'][name] == value
+
+
+@pytest.mark.parametrize('engine,precision,slots,rows', [
+    ('vtsfm-whole', 'tf32', 4, 8), ('vtsfm-whole-wide', 'fp32', 16, 16),
+])
+def test_run_http_launches_the_requested_precision_and_slots(tmp_path, monkeypatch, engine, precision, slots, rows):
+    monkeypatch.delenv('VTSFM_MOIRAI_ATTENTION', raising=False)
+    command, env, settings = _launch(tmp_path, monkeypatch, 'moirai2', engine, precision=precision)
+    assert command[command.index('--max-num-seqs') + 1] == str(slots)
+    assert (env['VTSFM_PRECISION'], env['NVIDIA_TF32_OVERRIDE'], env['VTSFM_FORECAST_BATCH_ROWS']) == (
+        precision, '1' if precision == 'tf32' else '0', str(rows))
+    assert json.loads(env['VTSFM_FORECAST_LIMITS'])['max_scheduled_requests'] == slots
+    assert (settings['precision'], settings['max_active_slots']) == (precision, slots)
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])
@@ -225,3 +269,208 @@ def test_sequential_interrupt_keeps_finished_samples(tmp_path, monkeypatch, engi
     assert all(sample["latency_s"] >= 0 for sample in result["samples"])
     assert result["peak_resident_gpu_bytes"] == 2048
     assert result["nvml_samples"]
+
+
+def test_mixed_w3_replaces_only_the_offered_load_cases(monkeypatch):
+    import numpy as np
+
+    from benchmarks import model_evaluation
+    from benchmarks.engines import workloads
+
+    histories = np.arange(7 * 5000, dtype=np.float32).reshape(7, 5000)
+    monkeypatch.setattr(model_evaluation, '_assetops_data',
+                        lambda path: (histories, None, [str(i) for i in range(5000)], {'dataset': 'test'}))
+    cases, provenance = workloads.metropt_mixed_cases('unused')
+    lengths = [[len(item['target']) for item in case['data']['inputs']] for case in cases]
+    assert lengths == [[512], [512, 512], [1024] * 4, [2048], [384, 512]]
+    assert len({case['name'] for case in cases}) == 5 and provenance == {'dataset': 'test'}
+
+
+def test_trace_w3_sizes_requests_from_trace_rows_in_order(monkeypatch, tmp_path):
+    import numpy as np
+
+    from benchmarks import model_evaluation
+    from benchmarks.engines import workloads
+
+    histories = np.arange(7 * 5000, dtype=np.float32).reshape(7, 5000)
+    monkeypatch.setattr(model_evaluation, '_assetops_data',
+                        lambda path: (histories, None, [str(i) for i in range(5000)], {'dataset': 'test'}))
+    trace = tmp_path / 'trace.csv'
+    trace.write_text('TIMESTAMP,ContextTokens,GeneratedTokens\n'
+                     't0,7,3\nt1,374,44\nt2,14050,1899\nt3,374,44\nt4,1020,129\n')
+    cases, provenance, source = workloads.metropt_trace_cases('unused', trace, 4, offset=1)
+    shapes = [(len(case['data']['inputs'][0]['target']), case['data']['parameters']['prediction_length'])
+              for case in cases]
+    assert shapes == [(374, 44), (4096, 1024), (374, 44), (1020, 129)]
+    assert all(len(case['data']['inputs']) == 1 for case in cases) and len({case['name'] for case in cases}) == 4
+    # Equal sizes still carry different windows, and every window is real data inside the prepared series.
+    assert cases[0]['data']['inputs'][0]['target'] != cases[2]['data']['inputs'][0]['target']
+    assert all(0 < case['provenance']['origin'] <= 5000 for case in cases)
+    assert (source['first_row'], source['clamped_rows'], source['distinct_shapes']) == (1, 1, 3)
+    assert (source['first_timestamp'], source['last_timestamp']) == ('t1', 't4') and provenance == {'dataset': 'test'}
+    assert workloads.trace_shapes(trace, 1)[0] == [(64, 3)]
+    with pytest.raises(ValueError, match='cannot take 5 from row 1'):
+        workloads.trace_shapes(trace, 5, 1)
+    trace.write_text('TIMESTAMP,ContextTokens\nt0,7\n')
+    with pytest.raises(ValueError, match='Trace needs the columns'):
+        workloads.trace_shapes(trace, 1)
+    pinned = tmp_path / 'AzureLLMInferenceTrace_conv.csv'
+    pinned.write_text('TIMESTAMP,ContextTokens,GeneratedTokens\nt0,7,3\n')
+    with pytest.raises(ValueError, match='Unexpected AzureLLMInferenceTrace_conv.csv SHA256'):
+        workloads.trace_shapes(pinned, 1)
+
+
+W6_NAMES = ['metropt-b1-c128-h128', 'metropt-b2-c128-h513', 'metropt-b1-c512-h129', 'metropt-b2-c512-h1024']
+W6_ORDER = [W6_NAMES[index] for index in (3, 0, 3, 1, 2, 1, 2, 0)]
+
+
+def _w6_cases():
+    return {name: {'name': name, 'data': {
+        'inputs': [{'item_id': f'{name}/row-{row}', 'target': [1.0, 2.0]} for row in range(rows)],
+        'parameters': {'prediction_length': 4, 'quantile_levels': [0.5]},
+    }} for name, rows in zip(W6_NAMES, (1, 2, 1, 2))}
+
+
+def test_w6_trace_offers_fixed_mixed_bursts_and_keeps_a_partial_burst():
+    http, native = (next(run.configurations({'w6': W6_NAMES}, native=flag)) for flag in (False, True))
+    assert (http['load'], native['load']) == ('mixed-burst', 'sequential')
+    arrivals, _ = run.trace(http, _w6_cases(), 'model', 36, 1, 0)
+    # Two full bursts of 16 and four requests in the last one.
+    assert [arrival['offset_s'] for arrival in arrivals] == [0.] * 16 + [.25] * 16 + [.5] * 4
+    assert [arrival['case'] for arrival in arrivals] == (W6_ORDER * 5)[:36]
+    assert [arrival['series'] for arrival in arrivals[:4]] == [2, 1, 2, 2]
+    item_ids = [item for arrival in arrivals for item in arrival['item_ids']]
+    assert len(set(item_ids)) == len(item_ids)
+    # The independent native arm runs the same cases without an offer schedule.
+    direct, _ = run.trace(native, _w6_cases(), 'model', 36, 1, 0)
+    assert [arrival['case'] for arrival in direct] == [arrival['case'] for arrival in arrivals]
+    assert all(arrival['offset_s'] is None for arrival in direct)
+
+
+@pytest.mark.parametrize('names', [W6_NAMES[:3], [*W6_NAMES[:3], W6_NAMES[0]]])
+def test_w6_trace_rejects_a_malformed_case_list(names):
+    point = next(run.configurations({'w6': names}))
+    with pytest.raises(ValueError, match='four distinct'):
+        run.trace(point, _w6_cases(), 'model', 16, 1, 0)
+
+
+def test_w6_warms_every_size_before_timing(tmp_path, monkeypatch):
+    seen = []
+
+    def forecast(data):
+        seen.append(data['inputs'][0]['item_id'].split('/')[0])
+
+    monkeypatch.setattr(run, 'native_comparison', lambda *args: None)
+    monitor = SimpleNamespace(verify=lambda: None, used=lambda: 2048, conflicts=[])
+    args = SimpleNamespace(requests=8, seed=0, nsys=None, timeout=1, payload_form='json')
+    point = next(run.configurations({'w6': W6_NAMES}, native=True))
+    run.measure(tmp_path / 'W6', point, _w6_cases(), 'model', args, 1, monitor, lambda _: {},
+                engine='native', native=SimpleNamespace(predict_array=forecast),
+                reference=dict.fromkeys(W6_NAMES))
+    # The first three requests cover only two sizes. One warmup per size comes first.
+    assert sorted(seen[:4]) == sorted(W6_NAMES)
+    assert seen[4:] == W6_ORDER
+    result = json.loads((tmp_path / 'W6' / 'point.json').read_text())
+    assert result['status'] == 'passed' and result['completed'] == 8
+    assert [sample['case'] for sample in result['samples']] == W6_ORDER
+
+
+@pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
+def test_manifest_adds_w6_for_every_model_and_explains_a_missing_fixture(monkeypatch, adapter):
+    import numpy as np
+
+    from benchmarks import model_evaluation
+    from benchmarks.engines import workloads
+    from benchmarks.prepare_data import COLUMNS
+
+    steps = 9000
+    series = np.sin(np.arange(len(COLUMNS) * steps).reshape(len(COLUMNS), steps) / 50).astype(np.float32)
+    monkeypatch.setattr(model_evaluation, '_assetops_data', lambda _: (
+        series, np.ones(steps, dtype=bool), [str(step) for step in range(steps)], {'source': 'synthetic'}))
+
+    def chiller(_, path, rows):
+        def one(name, count):
+            inputs = [{'item_id': f'{name}/{row}', 'target': [0.] * 2048} for row in range(count)]
+            return {'name': name, 'source': 'chiller6', 'provenance': {}, 'data': {
+                'inputs': inputs, 'parameters': {'prediction_length': 96, 'quantile_levels': [.1, .5, .9]}}}
+        return [one(f'b1-{index}', 1) for index in range(4)], one('large', rows), {}
+
+    monkeypatch.setattr(workloads, 'chiller_cases', chiller)
+    manifest = workloads.build_manifest(adapter, None, 'fixture')
+    assert manifest['workloads']['w6'] == W6_NAMES and 'w6' not in manifest['omitted_workloads']
+    names = [case['name'] for case in manifest['cases']]
+    # W4 and W6 share one B2/C512/H1024 case.
+    assert len(set(names)) == len(names) and set(W6_NAMES) <= set(names)
+    cases = {case['name']: case for case in manifest['cases']}
+    assert [(cases[name]['geometry']['rows'], cases[name]['geometry']['context'], cases[name]['geometry']['horizon'])
+            for name in W6_NAMES] == [(1, 128, 128), (2, 128, 513), (1, 512, 129), (2, 512, 1024)]
+    if adapter != 'toto2':
+        assert manifest['workloads']['w4'] == [W6_NAMES[3]]
+    point = next(run.configurations({'w6': manifest['workloads']['w6']}))
+    arrivals, _ = run.trace(point, cases, 'model', 16, 1, 0)
+    assert [arrival['case'] for arrival in arrivals] == W6_ORDER * 2
+
+    without = workloads.build_manifest(adapter, None)
+    assert 'w6' not in without['workloads']
+    assert without['omitted_workloads']['w6'] == 'Prepared MetroPT fixture not supplied'
+
+
+def test_ray_shape_policy_groups_equal_shapes_that_are_not_adjacent():
+    from benchmarks.engines.ray_forecast import ForecastBatchCore
+
+    def groups(by_shape, cap, requests):
+        core = ForecastBatchCore.__new__(ForecastBatchCore)
+        core.row_cap, core.group_by_shape = cap, by_shape
+        return list(core.groups(requests))
+
+    def request(key, rows=1, ragged=False):
+        return {'key': key, 'rows': rows, 'ragged': ragged}
+
+    short, long = (128, 96), (512, 96)
+    mixed = [request(long, 2), request(short), request(long, 2), request(short),
+             request(short, ragged=True), request(long, 2), request(short)]
+    # The default policy batches only neighbours, so interleaved shapes run one by one.
+    assert groups(False, 16, mixed) == [[index] for index in range(7)]
+    assert groups(True, 16, mixed) == [[0, 2, 5], [1, 3, 6], [4]]
+    # The row budget opens a new group for the same shape.
+    assert groups(True, 4, mixed) == [[0, 2], [1, 3, 6], [4], [5]]
+    assert run.RAY_WIDE_ENGINE in run.RAY_ENGINES and 'ray' in run.RAY_ENGINES
+
+
+def test_counterbalanced_engine_order_and_fused_engine():
+    engines = ['a', 'b', 'c', 'd', 'e']
+    orders = [run.engine_order(engines, number, True) for number in (1, 2, 3)]
+    assert orders == [engines, engines[::-1], ['c', 'd', 'e', 'a', 'b']]
+    assert run.engine_order(engines, 2) == ['b', 'c', 'd', 'e', 'a']
+    assert run.FUSED_ENGINE in run.VTSFM_ENGINES
+
+
+@pytest.mark.parametrize('adapter,horizons,contexts', [
+    ('toto2', '1', '1'), ('moirai2', '1', '0'), ('timesfm25', '1', '0'),
+])
+def test_fused_engine_enables_each_supported_option(tmp_path, monkeypatch, adapter, horizons, contexts):
+    command, env, settings = _launch(tmp_path, monkeypatch, adapter, run.FUSED_ENGINE, trace_calls=True)
+    assert (env['VTSFM_FUSE_HORIZONS'], env['VTSFM_FUSE_CONTEXTS']) == (horizons, contexts)
+    assert env['VTSFM_FORECAST_BATCH_TRACE'].endswith('calls.jsonl')
+    assert command[command.index('--max-num-seqs') + 1] == '16' and settings['max_active_slots'] == 16
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_scaling_options_change_only_their_own_arms(tmp_path, monkeypatch, shared):
+    for name in 'fv':
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv('VTSFM_BENCH_NATIVE_FAST_SCALING', '1')  # Inherited settings must not change any arm.
+    import requests
+    from vtsfm.adapters import get_adapter
+
+    monkeypatch.setattr(requests.Session, 'get', lambda *args, **kwargs: SimpleNamespace(
+        status_code=200, raise_for_status=lambda: None, json=lambda: {
+            'model_revision': get_adapter('toto2').model_revision,
+            'runtime': {'uuid': 'GPU-test', 'torch_allow_tf32': False,
+                        'fast_unit_scaling': 'stride-aware' if shared else '0'}}))
+    _, env, settings = _launch(tmp_path / 'f', monkeypatch, 'toto2', 'fastapi', baseline_fast_scaling=shared)
+    assert env.get('VTSFM_BENCH_NATIVE_FAST_SCALING') == settings.get('native_fast_scaling') == ('1' if shared else None)
+    _, env, settings = _launch(tmp_path / 'v', monkeypatch, 'toto2', 'vtsfm-whole', baseline_fast_scaling=shared,
+                               toto_unit_scaling='0' if shared else None)
+    assert 'VTSFM_BENCH_NATIVE_FAST_SCALING' not in env and 'native_fast_scaling' not in settings
+    assert env.get('VTSFM_TOTO_FAST_UNIT_SCALING') == ('0' if shared else None)
