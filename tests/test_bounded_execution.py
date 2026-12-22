@@ -281,12 +281,47 @@ def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
 
     assert context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1'}) and not context_fusion_enabled(spec, {})
     with pytest.raises(ValueError, match='supports only'):
-        context_fusion_enabled(get_adapter('timesfm25'), {CONTEXT_FUSION_ENV: '1'})
+        context_fusion_enabled(get_adapter('moirai2'), {CONTEXT_FUSION_ENV: '1'})
     for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
                     {'NVIDIA_TF32_OVERRIDE': '1'}):
         with pytest.raises(ValueError, match='requires FP32'):
             context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1', **reduced})
         assert not context_fusion_enabled(spec, reduced)
+
+
+def test_timesfm_context_fusion_shares_calls_only_within_one_input_patch(torch, tmp_path):
+    """TimesFM pads each history to whole 32-point patches, so only the patch count may match."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import CONTEXT_FUSION_ENV, context_fusion_enabled, execute_scheduled
+    from vtsfm.admission import resolve_cost
+    from vtsfm.execution import ExecutionResult
+
+    spec = get_adapter('timesfm25')
+    assert context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1'})
+
+    class Runtime(_Runtime):
+        def execute(self, batch):
+            width = batch.plan.key.context_length
+            for request in batch.requests:
+                for mask, length in zip(request.observed_mask, request.context_lengths):
+                    assert mask.tolist() == [False] * (width - length) + [True] * length
+            context = torch.cat([request.context for request in batch.requests])
+            self.calls.append(('batch', len(context), width, batch.plan.key.prediction_length))
+            return ExecutionResult(batch, self._values(context, batch.plan.key.prediction_length))
+
+    requests = [_request(torch, 'A', rows=1, lengths=(389,), horizon=84),
+                _request(torch, 'B', rows=1, lengths=(400,), horizon=124),
+                _request(torch, 'C', rows=1, lengths=(415,), horizon=60),  # Next patch: 416 is 13 patches, 415 too.
+                _request(torch, 'D', rows=1, lengths=(417,), horizon=84),  # 14 patches: separate.
+                _request(torch, 'E', rows=1, lengths=(390,), horizon=129)]  # Next output block: separate.
+    runtime = Runtime(torch)
+    outputs = list(execute_scheduled(runtime, spec, requests, 8, str(tmp_path / 'calls.jsonl'),
+                                     limits=spec.admission_limits, cost_for_shape=resolve_cost(spec),
+                                     fuse_horizons=True, fuse_contexts=True))
+    assert sorted(runtime.calls, key=str) == sorted([('batch', 3, 415, 124), ('single', 1, 84), ('single', 1, 129)],
+                                                    key=str)
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
 
 
 def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32(torch):
