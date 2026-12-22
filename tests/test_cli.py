@@ -1019,3 +1019,17 @@ def test_moirai_fused_graph_admits_singletons_and_checks_full_call(monkeypatch, 
         policy.write_text(json.dumps(limits | reduction))
         with pytest.raises(ValueError, match=reason):
             build_vllm_command(adapter='moirai2', forecast_limits=policy)
+
+
+def test_max_step_calls_selects_the_call_cap_scheduler():
+    from vtsfm.cli import build_vllm_command
+
+    command, environment = build_vllm_command(adapter='toto2', max_num_seqs=4, max_step_calls=2)
+    assert command[command.index('--scheduler-cls') + 1] == 'vtsfm.continuous_scheduler.ForecastCallCapScheduler'
+    assert environment['VTSFM_MAX_STEP_CALLS'] == '2'
+    _, default = build_vllm_command(adapter='toto2', max_num_seqs=4)
+    assert 'VTSFM_MAX_STEP_CALLS' not in default
+    for bad in (dict(max_step_calls=0), dict(max_step_calls=2, continuous_batching=True),
+                dict(max_step_calls=2, backend='chronos2')):
+        with pytest.raises(ValueError):
+            build_vllm_command(adapter='toto2', **bad)
