@@ -151,6 +151,29 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
                 limits.validate_request(cost)
             if len(requests) > limits.max_scheduled_requests or forward_resident_bytes(costs) > limits.max_forward_bytes:
                 raise ValueError('Scheduled forecast inputs exceed the configured resident envelope')
+        lease = self._gpu_lease()
+        if lease is None:
+            return self._forecast_step(requests, length, limits)
+        lease.acquire()
+        try:
+            packed = self._forecast_step(requests, length, limits)
+            if packed.is_cuda:
+                # Release only after this step's kernels finish, so the next
+                # holder does not share the GPU with them.
+                torch.cuda.synchronize(packed.device)
+            return packed
+        finally:
+            lease.release()
+
+    def _gpu_lease(self):
+        # Experimental (vtsfm.gpu_lease): one connection per worker, opened on first use.
+        if not hasattr(self, '_lease_client'):
+            from vtsfm.gpu_lease import client_from_environment
+
+            self._lease_client = client_from_environment(name=os.environ.get('VTSFM_ADAPTER'))
+        return self._lease_client
+
+    def _forecast_step(self, requests, length, limits):
         if self.forecast_batch_rows and len(requests) > 1:
             forecasts = execute_scheduled(self.runtime, self.batch_spec, requests,
                                           self.forecast_batch_rows, self.forecast_batch_trace,
