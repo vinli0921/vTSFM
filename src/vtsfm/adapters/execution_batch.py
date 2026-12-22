@@ -1,11 +1,13 @@
-"""Combine compatible requests after vLLM assigns the worker slots."""
+"""Combine compatible requests after vLLM assigns the worker slots.
+
+Torch is imported inside the functions that run forecasts, so the scheduler
+can count model calls with shape_key in a process without Torch.
+"""
 
 from dataclasses import replace
 from itertools import groupby
 import json
 from pathlib import Path
-
-import torch
 
 from vtsfm.batching import BatchKey, BatchRequest, plan_batches
 from vtsfm.execution import PreparedBatch, PreparedRequest
@@ -39,6 +41,8 @@ def enforce_fp32_for_fusion(runtime, name):
     alone, so set strict FP32 explicitly, and refuse a runtime built for another
     precision.
     """
+    import torch
+
     precision = getattr(runtime, 'precision', 'fp32')
     if precision != 'fp32':
         raise ValueError(f'{name}=1 requires FP32 with TF32 disabled; the runtime uses {precision}')
@@ -125,6 +129,8 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
     power of two (TimesFM: the same number of 32-point patches) share a call. Shorter histories, including ragged requests,
     get masked NaN padding on the left up to the widest member.
     """
+    import torch
+
     capabilities = spec.execution_capabilities
     prepared_capabilities = (replace(capabilities, supports_ragged_batching=True)
                              if fuse_contexts else capabilities)
