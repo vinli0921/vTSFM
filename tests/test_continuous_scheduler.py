@@ -390,3 +390,56 @@ def test_toto_reserves_its_decode_block_capacity(monkeypatch, scheduler_module):
     monkeypatch.setenv('VTSFM_PREFILL_GROUP_STEPS', '1')
     with pytest.raises(ValueError, match='only for TimesFM'):
         scheduler_module.ForecastBlockScheduler(_config())
+
+
+def _call_cap(scheduler_module, monkeypatch, cap, rows='16', **env):
+    monkeypatch.setenv('VTSFM_MAX_STEP_CALLS', str(cap))
+    monkeypatch.setenv('VTSFM_ADAPTER', 'toto2')
+    monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', rows)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    base = scheduler_module.ForecastCallCapScheduler.__mro__[2]
+    # vLLM's own hook only shortens multi-module MTP prefills; keep the request's tokens.
+    monkeypatch.setattr(base, '_reserve_prefill_lookahead', lambda self, request, computed, new: new,
+                        raising=False)
+    return scheduler_module.ForecastCallCapScheduler(_config())
+
+
+def test_call_cap_admits_shared_shapes_and_keeps_queue_order(scheduler_module, monkeypatch):
+    scheduler = _call_cap(scheduler_module, monkeypatch, 2)
+    a, b = _request('a', context=512, horizon=96), _request('b', context=512, horizon=96)
+    c, d = _request('c', context=2048, horizon=96), _request('d', context=128, horizon=96)
+    e = _request('e', context=512, horizon=96)
+    scheduler.schedule()
+    # Two calls: A and B share one; C needs the second; D would need a third.
+    assert [scheduler._reserve_prefill_lookahead(r, 0, 8) for r in (a, b, c, d, e)] == [8, 8, 8, 0, 0]
+    scheduler.schedule()  # A new step starts with no calls.
+    assert [scheduler._reserve_prefill_lookahead(r, 0, 8) for r in (d, e)] == [8, 8]
+
+
+def test_call_cap_counts_fused_horizons_as_one_call(scheduler_module, monkeypatch):
+    shapes = [(512, 96), (512, 700), (512, 768)]
+    plain = _call_cap(scheduler_module, monkeypatch, 1)
+    plain.schedule()
+    assert [plain._reserve_prefill_lookahead(_request(f'p{i}', context=c, horizon=h), 0, 8)
+            for i, (c, h) in enumerate(shapes)] == [8, 0, 0]
+    fused = _call_cap(scheduler_module, monkeypatch, 1, VTSFM_FUSE_HORIZONS='1')
+    fused.schedule()
+    # Toto's output block is 768 steps, so all three horizons share one call.
+    assert [fused._reserve_prefill_lookahead(_request(f'f{i}', context=c, horizon=h), 0, 8)
+            for i, (c, h) in enumerate(shapes)] == [8, 8, 8]
+
+
+def test_call_cap_without_batching_counts_every_request(scheduler_module, monkeypatch):
+    scheduler = _call_cap(scheduler_module, monkeypatch, 2, rows='0')
+    scheduler.schedule()
+    requests = [_request(name, context=512, horizon=96) for name in 'abc']
+    assert [scheduler._reserve_prefill_lookahead(r, 0, 8) for r in requests] == [8, 8, 0]
+    assert scheduler._reserve_prefill_lookahead(requests[0], 0, 0) == 0
+
+
+@pytest.mark.parametrize('value', ['0', '-1', 'two', ''])
+def test_call_cap_requires_a_positive_integer(scheduler_module, monkeypatch, value):
+    monkeypatch.setenv('VTSFM_MAX_STEP_CALLS', value)
+    with pytest.raises(ValueError, match='positive integer'):
+        scheduler_module.ForecastCallCapScheduler(_config())

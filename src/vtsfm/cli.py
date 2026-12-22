@@ -40,7 +40,7 @@ from vtsfm.adapters.toto2.graph_config import (
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
 from vtsfm.stepping import (
-    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, TOTO_BLOCKS_ENV,
+    BLOCK_ADAPTERS, CONTINUOUS_ENV, MOIRAI_BLOCKS_ENV, PREFILL_GROUP_STEPS_ENV, STEP_CALLS_ENV, TOTO_BLOCKS_ENV,
     block_graph_enabled, require_block_opt_in,
 )
 from vtsfm.precision import PRECISION_ENV, PRECISIONS, TF32_OVERRIDE_ENV, validate_precision
@@ -83,6 +83,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                        timesfm_forecast_shape: tuple[int, int, int] | None = None,
                        timesfm_eager_patch_stats: bool = False,
                        toto_forecast_graph: tuple[int, int, int] | str | None = None,
+                       max_step_calls: int | None = None,
                        ) -> tuple[list[str], dict[str, str]]:
     selected = get_adapter(adapter)
     if selected.name == 'moirai2' and not moirai_forecast_graph:
@@ -298,6 +299,13 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if selected.admission_limits is None or type(forecast_queue_limit) is not int or forecast_queue_limit < 1:
             raise ValueError('--forecast-queue-limit requires a numerical admission policy and a positive integer')
         command += ['--max-num-queued-reqs', str(forecast_queue_limit)]
+    environment.pop(STEP_CALLS_ENV, None)
+    if max_step_calls is not None:
+        if (type(max_step_calls) is not int or max_step_calls < 1 or backend != 'vtsfm'
+                or selected.admission_limits is None or continuous_batching):
+            raise ValueError('--max-step-calls requires a positive integer and whole-forecast vTSFM serving')
+        environment[STEP_CALLS_ENV] = str(max_step_calls)
+        command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastCallCapScheduler']
     if benchmark:
         environment['VLLM_SERVER_DEV_MODE'] = '1'
         command += ['--worker-extension-cls', 'vtsfm.benchmark_memory.MemoryMetrics']
@@ -371,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
                        help='Set numerical limits within the qualified ceiling using a JSON file')
     serve.add_argument('--continuous-batching', action='store_true',
                        help='Enable forecast-block scheduling for TimesFM, Toto or Moirai (default: 4 slots)')
+    serve.add_argument('--max-step-calls', type=int,
+                       help='Experimental (#153): most separate model calls in one whole-forecast step')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
     serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed', 'fused'),
@@ -423,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
             kwargs['timesfm_forecast_shape'] = args.timesfm_forecast_shape
             kwargs['timesfm_eager_patch_stats'] = args.timesfm_eager_patch_stats
             kwargs['toto_forecast_graph'] = args.toto_forecast_graph
+            if args.max_step_calls is not None:
+                kwargs['max_step_calls'] = args.max_step_calls
             kwargs['moirai_forecast_graph'] = args.moirai_forecast_graph
             kwargs['forecast_precision'] = args.forecast_precision
             kwargs['forecast_execution'] = args.forecast_execution
@@ -446,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError('Forecast-block and queue settings apply to the vLLM backend')
         elif args.forecast_precision is not None:
             raise ValueError('--forecast-precision applies to the vTSFM backend')
+        elif args.max_step_calls is not None:
+            raise ValueError('--max-step-calls applies to the vTSFM backend')
         elif args.forecast_execution == 'compile':
             raise ValueError('--forecast-execution compile applies to the vLLM backend')
         command, environment = builder(**kwargs)
@@ -454,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         keys = ('VTSFM_ADAPTER', 'VLLM_PLUGINS', 'VLLM_USE_V2_MODEL_RUNNER', 'VLLM_SERVER_DEV_MODE',
                 'OMP_NUM_THREADS', 'HF_HUB_DISABLE_TELEMETRY', FORECAST_BATCH_ROWS_ENV, FORECAST_LIMITS_ENV,
-                CONTINUOUS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, EAGER_PATCH_STATS_ENV,
+                CONTINUOUS_ENV, STEP_CALLS_ENV, FORECAST_MODE_ENV, FORECAST_SHAPE_ENV, EAGER_PATCH_STATS_ENV,
                 GRAPH_SHAPE_ENV, MOIRAI_FORECAST_GRAPH_ENV, UNIT_SCALING_ENV, PRECISION_ENV, TF32_OVERRIDE_ENV,
                 EXECUTION_ENV, MOIRAI_ATTENTION_ENV, TIMESFM_COMPILE_SCOPE_ENV, TIMESFM_FLIP_LAYOUT_ENV,
                 'TRITON_F32_DEFAULT', 'TRITON_DEFAULT_FP_FUSION')
