@@ -534,7 +534,11 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
             max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
-            toto_forecast_graph=toto_forecast_graph)
+            toto_forecast_graph=toto_forecast_graph,
+            max_step_calls=None if continuous else args.max_step_calls)
+        if args.max_step_calls is not None and not continuous:
+            env['VTSFM_MAX_STEP_CALLS'] = plugin['VTSFM_MAX_STEP_CALLS']
+            settings['max_step_calls'] = args.max_step_calls
         if toto_forecast_graph is not None:
             from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
             from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
@@ -782,6 +786,8 @@ def main():
                         help='Precision for vTSFM and the native reference; other engines support only fp32')
     parser.add_argument('--fuse-horizons', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_HORIZONS=1 (TimesFM and Toto whole forecasts)')
+    parser.add_argument('--max-step-calls', type=int,
+                        help='Start whole-forecast vTSFM with --max-step-calls K (#153)')
     parser.add_argument('--fuse-contexts', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_CONTEXTS=1 (Toto whole forecasts)')
     parser.add_argument('--baseline-fast-scaling', action='store_true',
