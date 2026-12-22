@@ -535,8 +535,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
             toto_forecast_graph=toto_forecast_graph,
-            max_step_calls=None if continuous else args.max_step_calls)
-        if args.max_step_calls is not None and not continuous:
+            max_step_calls=None if continuous else getattr(args, 'max_step_calls', None))
+        if getattr(args, 'max_step_calls', None) is not None and not continuous:
             env['VTSFM_MAX_STEP_CALLS'] = plugin['VTSFM_MAX_STEP_CALLS']
             settings['max_step_calls'] = args.max_step_calls
         if toto_forecast_graph is not None:
