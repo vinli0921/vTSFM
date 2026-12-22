@@ -50,6 +50,7 @@ VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE, FUSED_ENGI
 BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
 COMPILED_ENGINE = 'triton-compiled'
 RATES = (5., 10., 20., 40., 80., 160.)
+COLOCATE_ROOT_ENV = 'VTSFM_BENCH_COLOCATE_ROOT'
 TRACE_VARIABLES = ('VTSFM_FORECAST_BATCH_TRACE', 'VTSFM_CONTINUOUS_TRACE', 'VTSFM_ROUTING_TRACE', 'VTSFM_NVTX')
 
 
@@ -96,6 +97,99 @@ def _owned(pid, root_pid):
     return False
 
 
+def _gpu_pids(nvml, gpu):
+    processes = list(nvml.nvmlDeviceGetComputeRunningProcesses(gpu))
+    try:
+        processes.extend(nvml.nvmlDeviceGetGraphicsRunningProcesses(gpu))
+    except nvml.NVMLError_NotSupported:
+        pass
+    return sorted({p.pid for p in processes})
+
+
+class PeerMonitor:
+    """View of a GPU monitor for co-located runs: processes under the coordinator are peers, not conflicts.
+
+    Any other process on the GPU is still refused, and nothing is ever signalled.
+    """
+
+    def __init__(self, monitor, root):
+        self.monitor, self.root = monitor, root
+        self.nvml, self.gpu, self.uuid, self.index = monitor.nvml, monitor.gpu, monitor.uuid, monitor.index
+
+    def foreign(self):
+        return [pid for pid in _gpu_pids(self.nvml, self.gpu) if not _owned(pid, self.root)]
+
+    def assert_idle(self):
+        foreign = self.foreign()
+        if foreign:
+            raise RuntimeError(f'Selected GPU is occupied by processes {foreign} outside the co-located run')
+
+    def wait_idle(self, timeout=30):
+        """Wait until this runner's own GPU processes exit; peers may keep running."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self.assert_idle()
+            if not [pid for pid in _gpu_pids(self.nvml, self.gpu) if _owned(pid, os.getpid())]:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError('This runner still holds GPU processes')
+            time.sleep(.25)
+
+    def used(self):
+        return self.monitor.used()
+
+    def metadata(self):
+        return self.monitor.metadata()
+
+    def close(self):
+        self.monitor.close()
+
+
+class Barrier:
+    """File barrier shared by co-located runners, one party per model.
+
+    Every party marks itself ready. The first party to see all of them writes a
+    common wall-clock start, and every party sleeps until it. A coordinator can
+    write `abort` to release everyone with an error.
+    """
+
+    def __init__(self, directory, parties, name, timeout=1800., lead_s=1.):
+        self.directory, self.parties, self.name = Path(directory), parties, name
+        self.timeout, self.lead_s = timeout, lead_s
+
+    def wait(self, key):
+        directory = self.directory / key
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f'{self.name}.ready').write_text(f'{time.time()}\n')
+        deadline = time.monotonic() + self.timeout
+        while len(list(directory.glob('*.ready'))) < self.parties:
+            if (self.directory / 'abort').exists():
+                raise RuntimeError(f'Co-located run aborted at {key}')
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Co-located peers did not reach {key}')
+            time.sleep(.02)
+        start = directory / 'start'
+        if not start.exists():
+            draft = directory / f'start.{self.name}'
+            draft.write_text(f'{time.time() + self.lead_s!r}\n')
+            # A hard link is atomic and fails if another party already wrote the start.
+            with suppress(FileExistsError):
+                os.link(draft, start)
+        when = float(start.read_text())
+        remaining = when - time.time()
+        if remaining > 0:
+            time.sleep(remaining)
+        return when
+
+
+def point_requests(point, args):
+    """Requests in a point: a fixed window at the point's rate when co-located, else --requests."""
+    duration = getattr(args, 'colocate_duration_s', None)
+    if duration and point['load'] == 'poisson':
+        return max(1, round(duration * point['rate']))
+    return args.requests
+
+
 class ServingMonitor:
     """Record GPU conflicts without sending a signal to another workload."""
 
@@ -108,12 +202,9 @@ class ServingMonitor:
     def used(self):
         self.checks += 1
         nvml, gpu = self.monitor.nvml, self.monitor.gpu
-        processes = list(nvml.nvmlDeviceGetComputeRunningProcesses(gpu))
-        try:
-            processes.extend(nvml.nvmlDeviceGetGraphicsRunningProcesses(gpu))
-        except nvml.NVMLError_NotSupported:
-            pass
-        foreign = sorted({p.pid for p in processes if not _owned(p.pid, self.child.pid)})
+        root = getattr(self.monitor, 'root', None)
+        foreign = [pid for pid in _gpu_pids(nvml, gpu)
+                   if not _owned(pid, self.child.pid) and not (root is not None and _owned(pid, root))]
         if foreign:
             evidence = {'time': time.time(), 'foreign_pids': foreign}
             if not self.conflicts or self.conflicts[-1]['foreign_pids'] != foreign:
@@ -246,7 +337,7 @@ def point_directory(point):
 
 
 def measure(directory, point, cases, model, args, round_index, monitor, memory, *,
-            native=None, url=None, control=None, engine=None, stop=None, reference=None):
+            native=None, url=None, control=None, engine=None, stop=None, reference=None, sync=None, key=None):
     """Time one workload and check each completed forecast against the native reference.
 
     Encode requests and warm up the model before timing. Stop the timer before
@@ -254,11 +345,22 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
     """
     directory.mkdir()
     payload_form = args.payload_form if engine in BASE64_ENGINES else 'json'
-    arrivals, payloads = trace(point, cases, model, args.requests, round_index, args.seed,
+    count = point_requests(point, args)
+    arrivals, payloads = trace(point, cases, model, count, round_index, args.seed,
                                payload_form=payload_form)
+    # Co-located runners meet before and after the timed window. Release peers even if this point fails.
+    pending = ['start', 'end'] if sync is not None else []
+
+    def meet(phase):
+        while pending and pending[0] != phase:
+            sync(pending.pop(0))
+        if pending:
+            sync(pending.pop(0))
     plan = [{key: value for key, value in a.items() if key != 'encoded'} for a in arrivals]
     _write(directory / 'plan.json', plan)
     result = {'status': 'failed', 'plan_sha256': _sha(_bytes(plan)), **point}
+    if key is not None:
+        result['colocate_key'] = key
     responses, raw_ids = {}, {}
     prefix = f"i51-r{round_index}-{point_directory(point)}"
     triton_frames = None
@@ -309,6 +411,8 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
         monitor.verify()
         result['worker_before'] = memory(True)
         result['warmed_resident_gpu_bytes'] = monitor.used()
+        meet('start')
+        result['window_started_unix_s'] = time.time()
         cpu_before = monitor.cpu_ticks() if args.nsys else None
         if point['load'] == 'sequential' or native is not None:
             samples = result['samples'] = []
@@ -378,6 +482,7 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
             result.update(replay(url, arrivals, model=model, request_prefix=prefix, send=submit,
                                  monitor=monitor, timeout=args.timeout, cancel=stop,
                                  record_path=directory / 'interrupted.json'))
+        meet('end')
         if cpu_before:
             cpu_after = monitor.cpu_ticks()
             shared = cpu_before.keys() & cpu_after.keys()
@@ -390,7 +495,7 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
         result['worker_after'] = memory(False)
         if point['load'] == 'poisson':
             times = [sample['sojourn_s'] for sample in result['samples'] if sample['status'] == 'passed']
-            result['slo_met'] = len(times) == args.requests and percentile(times, .99) <= .5
+            result['slo_met'] = len(times) == count and percentile(times, .99) <= .5
         parity_fail = 0
         for sample, case in zip(result['samples'], payloads, strict=True):
             if sample['status'] != 'passed':
@@ -423,7 +528,11 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
         if monitor.conflicts:
             raise
     finally:
-        _write(directory / 'point.json', result)
+        try:
+            for phase in tuple(pending):
+                meet(phase)
+        finally:
+            _write(directory / 'point.json', result)
     print(json.dumps(dict(engine=engine, round=round_index, workload=point['case_group'],
                           rate=point['rate'], status=result['status'], completed=result.get('completed'),
                           req_s=result.get('request_per_s'), slo=result.get('slo_met'), error=result.get('error'))),
@@ -479,6 +588,10 @@ def native_pass(args, output, workloads, cases, model, monitor):
         except Exception as error:
             errors[name] = repr(error)
     _write(output / 'native-reference.json', {'metadata': metadata, 'forecasts': reference, 'errors': errors})
+    if args.reference_only:
+        if errors:
+            raise RuntimeError(f'Native reference failed for {sorted(errors)}')
+        return
     arrays = {name: np.asarray(values, dtype=np.float32) for name, values in reference.items()}
     for number in range(1, args.rounds + 1):
         directory = output / f'round-{number}-native'
@@ -564,7 +677,9 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             env['VTSFM_FORECAST_BATCH_TRACE'] = str((directory / 'calls.jsonl').resolve())
         if '--no-async-scheduling' not in command:
             command.append('--no-async-scheduling')
-        command += ['--gpu-memory-utilization', '.35', '--mm-processor-cache-gb', '0']
+        share = getattr(args, 'vtsfm_gpu_memory_utilization', .35)
+        command += ['--gpu-memory-utilization', f'{share:g}', '--mm-processor-cache-gb', '0']
+        settings['gpu_memory_utilization'] = share
         launch_keys = ('VTSFM_CONTINUOUS_BATCHING', 'VTSFM_FORECAST_EXECUTION', 'VTSFM_PRECISION',
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
                        'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
@@ -729,11 +844,20 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                                 '--force-overwrite=false', '--sample=none', '--cpuctxsw=none'],
                                check=True, timeout=60, stdout=subprocess.DEVNULL)
             try:
-                for point in configurations(workloads, rates=args.rates):
+                for index, point in enumerate(configurations(workloads, rates=args.rates)):
+                    # Peers match points by position, since their rates can differ.
+                    key = f'r{number}-{engine}-p{index}'
+                    barrier = getattr(args, 'barrier', None)
+                    sync = (lambda phase, key=key, barrier=barrier: barrier.wait(f'{key}-{phase}')) if barrier else None
                     if all(parity.get(name, {}).get('status') == 'passed' for name in point['names']):
                         record['points'].append(measure(directory / point_directory(point), point, cases, model,
                             args, number, guarded, stats, url=url, control=control, engine=engine,
-                            stop=lambda: owner.stop(child), reference=reference))
+                            stop=lambda: owner.stop(child), reference=reference, sync=sync,
+                            key=key if sync else None))
+                    elif sync is not None:
+                        # Keep peers in step through a point this runner cannot measure.
+                        sync('start')
+                        sync('end')
             finally:
                 if session:
                     subprocess.run([str(args.nsys), 'stop', f'--session={session}'],
@@ -815,8 +939,19 @@ def main():
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--startup-timeout', type=float, default=180)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--vtsfm-gpu-memory-utilization', type=float, default=.35,
+                        help='vLLM --gpu-memory-utilization for vTSFM servers (lower it when models share a GPU)')
+    parser.add_argument('--reference-only', action='store_true',
+                        help='Write the native reference forecasts and stop, without timing any engine')
+    colocate = parser.add_argument_group('co-located runs (started by benchmarks.engines.colocate)')
+    colocate.add_argument('--colocate-dir', type=Path, help='Barrier directory shared with the other models')
+    colocate.add_argument('--colocate-parties', type=int, help='Number of co-located models, this one included')
+    colocate.add_argument('--colocate-duration-s', type=float,
+                          help='Length of each W3 window; each model sends duration x its rate requests')
+    colocate.add_argument('--colocate-timeout', type=float, default=1800., help=argparse.SUPPRESS)
     parser.add_argument('--native-worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.barrier = None
     if args.engines is None:
         args.engines = [engine for engine in ENGINES
                         if engine != 'vtsfm-continuous' or args.adapter == 'timesfm25']
@@ -848,6 +983,18 @@ def main():
         parser.error('Use positive repeat/request counts and unique engines')
     if args.nsys and not args.diagnostic:
         parser.error('--nsys requires --diagnostic')
+    if not 0 < args.vtsfm_gpu_memory_utilization <= 1:
+        parser.error('--vtsfm-gpu-memory-utilization must be in (0, 1]')
+    colocated = args.colocate_dir is not None
+    if colocated != (args.colocate_parties is not None) or colocated and args.colocate_parties < 2:
+        parser.error('Co-located runs need --colocate-dir and --colocate-parties of at least 2')
+    if colocated and (args.reference_dir is None or args.nsys or args.diagnostic or args.reference_only):
+        parser.error('Co-located runs reuse a --reference-dir and take no diagnostic or reference-only options')
+    if args.colocate_duration_s is not None and (not colocated or not 0 < args.colocate_duration_s < float('inf')):
+        parser.error('--colocate-duration-s needs a co-located run and a positive duration')
+    root = os.environ.get(COLOCATE_ROOT_ENV)
+    if colocated and not (root or '').isdecimal():
+        parser.error(f'Co-located runs must be started by benchmarks.engines.colocate ({COLOCATE_ROOT_ENV} is unset)')
     raw_cases = args.cases.read_bytes()
     case_doc = json.loads(raw_cases)
     all_cases = {case['name']: case for case in case_doc['cases']}
@@ -866,6 +1013,9 @@ def main():
         parser.error('Diagnostic traces and primary benchmark timing must remain separate')
     args.output = args.output.resolve()
     monitor = GpuMonitor(args.gpu)
+    if colocated:
+        monitor = PeerMonitor(monitor, int(root))
+        args.barrier = Barrier(args.colocate_dir, args.colocate_parties, args.adapter, args.colocate_timeout)
     if args.native_worker:
         try:
             native_pass(args, args.output, workloads, cases, spec.model_id, monitor)
@@ -894,6 +1044,8 @@ def main():
             counterbalance=args.counterbalance, ray_batch_wait_ms=args.ray_batch_wait_ms,
             triton_batch_wait_ms=args.triton_batch_wait_ms,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
+            vtsfm_gpu_memory_utilization=args.vtsfm_gpu_memory_utilization,
+            colocated=dict(parties=args.colocate_parties, duration_s=args.colocate_duration_s) if colocated else None,
             expected_points=list(configurations(workloads, rates=args.rates)),
             native_expected_points=list(configurations(workloads, native=True, rates=args.rates))), servers=[])
     save = lambda: _write(args.output / 'manifest.json', manifest)
@@ -910,6 +1062,8 @@ def main():
                 if args.workloads:
                     command.extend(['--workloads', *args.workloads])
                 command.extend(['--rates', *map(str, args.rates)])
+                if args.reference_only:
+                    command.append('--reference-only')
                 child = owner.spawn(command, environment(args), 'native')
                 guard = ServingMonitor(monitor, child)
                 while child.poll() is None:
@@ -919,6 +1073,9 @@ def main():
                     raise RuntimeError(f'Native reference process exited {child.returncode}')
             cleanup = (directory / 'cleanup.json').read_bytes()
             monitor.wait_idle()
+            if args.reference_only:
+                manifest['status'] = 'passed'
+                return 0
             for number in range(1, args.rounds + 1):
                 native_dir = args.output / f'round-{number}-native'
                 (native_dir / 'cleanup.json').write_bytes(cleanup)
@@ -942,6 +1099,11 @@ def main():
                     server = run_http(args, engine, directory, monitor, cases, workloads,
                                       spec.model_id, reference, number)
                 except Exception as error:
+                    if args.barrier is not None:
+                        # Let peers pass every point this engine did not reach. Met barriers return at once.
+                        for index, _ in enumerate(configurations(workloads, rates=args.rates)):
+                            for phase in ('start', 'end'):
+                                args.barrier.wait(f'r{number}-{engine}-p{index}-{phase}')
                     monitor.assert_idle()
                     server = dict(engine=engine, round=number, directory=directory.name, status='failed',
                                   settings={}, points=[], error=repr(error),
