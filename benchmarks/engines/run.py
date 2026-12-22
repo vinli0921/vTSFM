@@ -659,6 +659,10 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
             toto_forecast_graph=toto_forecast_graph,
             max_step_calls=None if continuous else getattr(args, 'max_step_calls', None))
+        if getattr(args, 'gpu_lease', None):
+            env['VTSFM_GPU_LEASE'] = settings['gpu_lease'] = args.gpu_lease
+            env['VTSFM_GPU_LEASE_TARGET_MS'] = str(args.gpu_lease_target_ms)
+            settings['gpu_lease_target_ms'] = args.gpu_lease_target_ms
         if getattr(args, 'max_step_calls', None) is not None and not continuous:
             env['VTSFM_MAX_STEP_CALLS'] = plugin['VTSFM_MAX_STEP_CALLS']
             settings['max_step_calls'] = args.max_step_calls
@@ -965,6 +969,8 @@ def main():
     colocate.add_argument('--colocate-duration-s', type=float,
                           help='Length of each W3 window; each model sends duration x its rate requests')
     colocate.add_argument('--colocate-timeout', type=float, default=1800., help=argparse.SUPPRESS)
+    colocate.add_argument('--gpu-lease', help='Experimental: VTSFM_GPU_LEASE socket for vTSFM engines')
+    colocate.add_argument('--gpu-lease-target-ms', type=float, help='This model\'s VTSFM_GPU_LEASE_TARGET_MS')
     parser.add_argument('--native-worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.barrier = None
@@ -1001,6 +1007,8 @@ def main():
         parser.error('--nsys requires --diagnostic')
     if not 0 < args.vtsfm_gpu_memory_utilization <= 1:
         parser.error('--vtsfm-gpu-memory-utilization must be in (0, 1]')
+    if (args.gpu_lease is None) != (args.gpu_lease_target_ms is None):
+        parser.error('--gpu-lease needs --gpu-lease-target-ms')
     colocated = args.colocate_dir is not None
     if colocated != (args.colocate_parties is not None) or colocated and args.colocate_parties < 2:
         parser.error('Co-located runs need --colocate-dir and --colocate-parties of at least 2')

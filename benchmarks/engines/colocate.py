@@ -21,6 +21,10 @@ The config is JSON:
 
 A model without a `reference_dir` first gets native references, made one model
 at a time on the idle GPU.
+
+Experimental: `"gpu_lease": {"targets_ms": {"toto2": 67, "moirai2": 39}, "holders": 1}`
+starts a vtsfm.gpu_lease coordinator for the run, so the vTSFM engines take
+turns on the GPU earliest deadline first. Baseline engines ignore it.
 """
 
 import argparse
@@ -49,6 +53,11 @@ def load_config(path):
     if 'w3' in config.get('workloads', ['w3']) and (not rates or len(set(rates)) != len(rates)
                                                      or any(rate <= 0 for rate in rates)):
         raise ValueError('W3 needs unique positive total_rates')
+    lease = config.get('gpu_lease')
+    if lease is not None:
+        targets = lease.get('targets_ms') or {}
+        if set(targets) != set(models) or any(not float(target) > 0 for target in targets.values()):
+            raise ValueError('gpu_lease.targets_ms needs a positive target for every model')
     if not 0 < float(config.get('duration_s', 30)):
         raise ValueError('duration_s must be positive')
     return config
@@ -79,6 +88,9 @@ def runner_command(config, name, model, output, *, reference_only=False):
                 '--reference-dir', str(model['reference_dir']),
                 '--colocate-dir', str(output / 'barrier'), '--colocate-parties', str(len(config['models'])),
                 '--colocate-duration-s', str(config.get('duration_s', 30))]
+    if config.get('gpu_lease'):
+        command += ['--gpu-lease', str(output / 'gpu-lease.sock'),
+                    '--gpu-lease-target-ms', str(config['gpu_lease']['targets_ms'][name])]
     for key in ('ray_overlay', 'triton_binary', 'triton_python', 'triton_stub'):
         if model.get(key):
             command += [f'--{key.replace("_", "-")}', str(model[key])]
@@ -137,6 +149,13 @@ def main(argv=None):
         model['reference_dir'] = str(output / 'references' / name)
     (output / 'barrier').mkdir()
     children, logs = {}, {}
+    coordinator = None
+    if config.get('gpu_lease'):
+        sys.path.insert(0, str(ROOT / 'src'))
+        from vtsfm.gpu_lease import LeaseCoordinator
+
+        coordinator = LeaseCoordinator(str(output / 'gpu-lease.sock'),
+                                       int(config['gpu_lease'].get('holders', 1))).start()
     try:
         for name, model in models.items():
             command = runner_command(config, name, model, output)
@@ -156,6 +175,9 @@ def main(argv=None):
         _stop(children)
         raise
     finally:
+        if coordinator is not None:
+            summary['gpu_lease_grants'] = len(coordinator.grants)
+            coordinator.close()
         for log in logs.values():
             log.close()
         for name, child in children.items():

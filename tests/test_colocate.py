@@ -123,10 +123,23 @@ def test_coordinator_builds_matching_runner_commands(tmp_path):
     assert '--baseline-fast-scaling' not in reference
 
 
+def test_gpu_lease_gives_each_runner_the_socket_and_its_target(tmp_path):
+    config = _config(tmp_path)
+    config['gpu_lease'] = dict(targets_ms=dict(toto2=67, moirai2=39))
+    config = colocate.load_config(_write(tmp_path / 'c.json', config))
+    output = tmp_path / 'out'
+    joined = ' '.join(colocate.runner_command(config, 'moirai2', config['models']['moirai2'], output))
+    assert f'--gpu-lease {output / "gpu-lease.sock"} --gpu-lease-target-ms 39' in joined
+    plain = colocate.load_config(_write(tmp_path / 'p.json', _config(tmp_path)))
+    assert '--gpu-lease' not in colocate.runner_command(plain, 'moirai2', plain['models']['moirai2'], output)
+
+
 @pytest.mark.parametrize('change,error', [
     (lambda c: c['models'].pop('moirai2'), 'at least two'),
     (lambda c: c['models']['toto2'].update(share=.7), 'sum to 1'),
     (lambda c: c.update(total_rates=[20, 20]), 'unique positive'),
+    (lambda c: c.update(gpu_lease=dict(targets_ms=dict(toto2=67))), 'every model'),
+    (lambda c: c.update(gpu_lease=dict(targets_ms=dict(toto2=67, moirai2=0))), 'every model'),
 ])
 def test_coordinator_refuses_bad_configs(tmp_path, change, error):
     config = _config(tmp_path)
