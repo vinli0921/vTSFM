@@ -200,13 +200,22 @@ def trace_shapes(path, count, offset=0):
     }
 
 
-def metropt_trace_cases(data_dir, trace_path, count, offset=0):
-    """One single-series request per trace row, in trace order, on real MetroPT windows."""
+def metropt_trace_cases(data_dir, trace_path, count, offset=0, fixed_shape=None):
+    """One single-series request per trace row, in trace order, on real MetroPT windows.
+
+    With `fixed_shape` (history steps, forecast steps) every request has that shape instead, on the same
+    moving windows, so same-shape requests with different inputs can share calls. No trace is read.
+    """
     from benchmarks.model_evaluation import _assetops_data
     from benchmarks.prepare_data import COLUMNS
 
     histories, _, timestamps, provenance = _assetops_data(data_dir)
-    shapes, trace = trace_shapes(trace_path, count, offset)
+    if fixed_shape is None:
+        shapes, trace = trace_shapes(trace_path, count, offset)
+    else:
+        shapes = [tuple(fixed_shape)] * count
+        trace = {'fixed_shape': list(fixed_shape), 'row_count': count,
+                 'size_policy': 'Every request has the same history and forecast length on a different window.'}
     channels, length = histories.shape
     if length < TRACE_CONTEXT_RANGE[1]:
         raise ValueError(f'Prepared histories have {length} steps; trace W3 needs {TRACE_CONTEXT_RANGE[1]}')
@@ -271,7 +280,7 @@ def _timesfm_launch_policies(cases, limits):
 
 
 def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False, trace_w3=None, trace_requests=100,
-                   trace_offset=0):
+                   trace_offset=0, fixed_w3=None):
     if adapter not in ADAPTERS:
         raise ValueError(f'Unknown issue #51 adapter {adapter!r}')
     policy = importlib.import_module(f'vtsfm.adapters.{adapter}.admission')
@@ -309,6 +318,13 @@ def build_manifest(adapter, chiller_path, data_dir=None, *, mixed_w3=False, trac
         mixed, sources['metropt'] = metropt_mixed_cases(data_dir)
         cases.extend(mixed)
         workloads['w3'] = [case['name'] for case in mixed]
+    if fixed_w3 is not None:
+        if data_dir is None or mixed_w3 or trace_w3 is not None:
+            raise ValueError('Fixed-shape W3 requires the prepared MetroPT fixture and excludes the other W3 options')
+        traced, sources['metropt'], sources['fixed_shape'] = metropt_trace_cases(
+            data_dir, None, trace_requests, fixed_shape=fixed_w3)
+        cases.extend(traced)
+        workloads['w3'] = [case['name'] for case in traced]
     if trace_w3 is not None:
         if data_dir is None or mixed_w3:
             raise ValueError('Trace W3 requires the prepared MetroPT fixture and excludes mixed-shape W3')
@@ -359,6 +375,8 @@ def main():
                              'trace CSV (needs --data-dir)')
     parser.add_argument('--trace-requests', type=int, default=100, help='Trace rows to use, one case each')
     parser.add_argument('--trace-offset', type=int, default=0, help='First trace row to use')
+    parser.add_argument('--fixed-w3', type=int, nargs=2, metavar=('HISTORY', 'HORIZON'),
+                        help='Replace the W3 cases with --trace-requests MetroPT windows of one shape (needs --data-dir)')
     args = parser.parse_args()
     if args.mixed_w3 and args.data_dir is None:
         parser.error('--mixed-w3 requires --data-dir')
@@ -366,7 +384,8 @@ def main():
         parser.error('--trace-w3 requires --data-dir and excludes --mixed-w3')
     path = args.chiller_file or (args.assetops_root / CHILLER_PATH if args.assetops_root else workload.data_path())
     manifest = build_manifest(args.adapter, path, args.data_dir, mixed_w3=args.mixed_w3, trace_w3=args.trace_w3,
-                              trace_requests=args.trace_requests, trace_offset=args.trace_offset)
+                              trace_requests=args.trace_requests, trace_offset=args.trace_offset,
+                              fixed_w3=args.fixed_w3)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open('x') as output:
         output.write(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
