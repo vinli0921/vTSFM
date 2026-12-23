@@ -253,7 +253,8 @@ for kind, width, horizon, count, rows in cases:
         torch.save(values.cpu(), os.path.join(out_dir, f'{variant}-{tag}.pt'))
         if variant == 'default':
             case['stages_ms'] = stage_split(batch)
-            case['profile'] = profile(batch)
+            # Long calls launch tens of thousands of kernels; one profiled call keeps trace processing short.
+            case['profile'] = profile(batch, calls=10 if case['median_ms'] < 100 else 1)
     except Exception as error:  # keep the other cases; record why this one failed
         case['error'] = f'{type(error).__name__}: {str(error)[:300]}'
     finally:
