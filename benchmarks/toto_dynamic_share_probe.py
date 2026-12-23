@@ -89,9 +89,27 @@ def error(values, reference):
     return float(difference.max()), float(difference.max() / reference.abs().max().clamp_min(1e-12))
 
 
+def rounded_eager_identical(prepared, horizon):
+    """Replay the call's graph and run its rounded batch eagerly; True if they match bit for bit."""
+    length = max(n for request in prepared.requests for n in request.context_lengths)
+    context = torch.cat([request.context[:, -length:] for request in prepared.requests])
+    observed = torch.cat([request.observed_mask[:, -length:] for request in prepared.requests])
+    rows = len(context)
+    shape = mapping(rows, -(-length // 32) * 32, horizon)
+    replay = graph.try_forecast(context, observed, horizon)
+    padded = torch.nn.functional.pad(context, (shape[1] - length, 0))
+    mask = torch.nn.functional.pad(observed, (shape[1] - length, 0), value=False)
+    padded = torch.cat([padded, padded[-1:].expand(shape[0] - rows, -1)])
+    mask = torch.cat([mask, mask[-1:].expand(shape[0] - rows, -1)])
+    eager = runtime._forecast(padded, mask, shape[2])[:rows, :, :horizon]
+    return replay is not None and torch.equal(replay, eager)
+
+
 graph = TotoForecastGraph('dynamic', mapping)
 graph.warm(runtime)
-results = {'gpu': torch.cuda.get_device_name(0), 'shapes': []}
+torch.cuda.synchronize()
+start_memory = {'allocated_mib': torch.cuda.memory_allocated() / 2**20, 'reserved_mib': torch.cuda.memory_reserved() / 2**20}
+results = {'start_memory': start_memory, 'gpu': torch.cuda.get_device_name(0), 'shapes': []}
 with torch.inference_mode():
     for lengths, horizon in SHAPES:
         width = -(-max(lengths) // 32) * 32
@@ -106,6 +124,8 @@ with torch.inference_mode():
                 values = run(prepared, graph)
                 replayed = graph.snapshot()['graph_replays'] > replays_before
                 alone = torch.cat([run(plan(part), None) for part in parts])
+                if replayed:
+                    record.setdefault('rounded_eager_identical', []).append(rounded_eager_identical(prepared, horizon))
                 (batch_abs, batch_rel), (alone_abs, alone_rel) = error(values, same_batch), error(values, alone)
                 record['calls'].append({'route': 'replay' if replayed else 'eager',
                                         'vs_batch_abs': batch_abs, 'vs_batch_rel': batch_rel,
@@ -121,12 +141,35 @@ with torch.inference_mode():
         brief['routes'] = ''.join(c['route'][0] for c in record['calls'])
         for key in ('vs_batch_abs', 'vs_batch_rel', 'vs_alone_abs', 'vs_alone_rel'):
             brief[key] = max((c[key] for c in calls), default=None)
+        brief['rounded_eager_identical'] = all(record.get('rounded_eager_identical', [False]))
         brief['fail_1e-4'] = sum(c['vs_batch_abs'] > 1e-4 or c['vs_alone_abs'] > 1e-4 for c in calls)
         print(json.dumps(brief), flush=True)
     snapshot = graph.snapshot()
     results['snapshot'] = snapshot
     print(json.dumps({k: v for k, v in snapshot.items() if k != 'replays_by_shape'}), flush=True)
     print('graphs', len(snapshot['replays_by_shape']), json.dumps(snapshot['replays_by_shape']), flush=True)
+    # Fill the resident limit with more single-row shapes and record allocator memory.
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
+    fill = []
+    for width in (512, 1024, 2048, 4096):
+        for horizon in (32, 64, 128, 256, 512, 768):
+            if graph.snapshot()['resident_graphs'] >= graph.limit:
+                break
+            for call in range(3):
+                run(plan(*requests([width], horizon, call)), graph)
+            fill.append([width, horizon])
+    torch.cuda.synchronize()
+    snapshot = graph.snapshot()
+    results['full'] = {'resident_graphs': snapshot['resident_graphs'], 'limit': graph.limit, 'evictions': snapshot['evictions'],
+                       'allocated_mib': torch.cuda.memory_allocated() / 2**20, 'reserved_mib': torch.cuda.memory_reserved() / 2**20,
+                       'allocated_vs_12_mib': (torch.cuda.memory_allocated() - base[0]) / 2**20,
+                       'reserved_vs_12_mib': (torch.cuda.memory_reserved() - base[1]) / 2**20, 'fill_shapes': len(fill)}
     graph.close()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    results['full']['after_close_allocated_mib'] = torch.cuda.memory_allocated() / 2**20
+    results['full']['after_close_reserved_mib'] = torch.cuda.memory_reserved() / 2**20
+    print('full', json.dumps(results['full']), flush=True)
 with open(out_path, 'w') as stream:
     json.dump(results, stream, indent=1)
