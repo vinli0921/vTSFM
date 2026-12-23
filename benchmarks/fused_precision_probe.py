@@ -7,13 +7,15 @@ the largest row-0 difference in each module's output on the first model call, to
 difference first appears.
 
 Run on an idle GPU in .venv-toto2 with PYTHONPATH=src:tests:.:
-  python fused_precision_probe.py out.json tf32
+  python fused_precision_probe.py out.json tf32 [math|efficient|flash|cudnn]
 """
 import json
 import os
 import sys
 
 out_path, precision = sys.argv[1], sys.argv[2]
+# Optional third argument: restrict scaled_dot_product_attention to one backend (math, efficient, flash, cudnn).
+sdpa = sys.argv[3] if len(sys.argv) > 3 else None
 os.environ['VTSFM_PRECISION'] = precision
 # NVIDIA_TF32_OVERRIDE=0 would force TF32 off in cuBLAS; keep it only for the FP32 control.
 if precision == 'fp32':
@@ -39,7 +41,13 @@ directory = Path(snapshot_download(MODEL_ID, revision=MODEL_REVISION, allow_patt
 runtime = TotoRuntime(json.loads((directory / 'config.json').read_bytes()))
 runtime.model.load_state_dict(load_file(str(directory / 'model.safetensors')), strict=True)
 runtime.model.cuda().eval()
-print('precision', runtime.precision, 'tf32 matmul', torch.backends.cuda.matmul.allow_tf32,
+if sdpa is not None:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    backend = {'math': SDPBackend.MATH, 'efficient': SDPBackend.EFFICIENT_ATTENTION,
+               'flash': SDPBackend.FLASH_ATTENTION, 'cudnn': SDPBackend.CUDNN_ATTENTION}[sdpa]
+    sdpa_kernel(backend).__enter__()  # for the whole process
+print('sdpa', sdpa, 'precision', runtime.precision, 'tf32 matmul', torch.backends.cuda.matmul.allow_tf32,
       'gpu', torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0), flush=True)
 
 
@@ -54,12 +62,13 @@ def series(index, length):
 def compare(candidate, reference):
     err = (candidate - reference).abs()
     bad = ~(err <= 1e-4 + 1e-4 * reference.abs())
-    steps = torch.nonzero(bad.any(dim=0).any(dim=0)).flatten()
+    # candidate and reference are [quantiles, horizon]; report the first horizon step outside the gate.
+    steps = torch.nonzero(bad.reshape(-1, bad.shape[-1]).any(dim=0)).flatten()
     return {'max_abs': float(err.max()), 'max_rel': float((err / reference.abs().clamp_min(1e-12)).max()),
             'fails': int(bad.sum()), 'first_failing_step': int(steps[0]) if len(steps) else None}
 
 
-results = {'precision': precision, 'gpu': torch.cuda.get_device_name(0),
+results = {'precision': precision, 'sdpa': sdpa, 'gpu': torch.cuda.get_device_name(0),
            'capability': list(torch.cuda.get_device_capability(0)), 'shapes': []}
 for width, horizon in SHAPES:
     rows = [series(i, width) for i in range(max(ROWS))]
@@ -93,7 +102,18 @@ def hook(name):
     return record
 
 
-handles = [module.register_forward_hook(hook(name)) for name, module in runtime.model.named_modules() if name]
+def pre_hook(name):
+    def record(module, args):
+        key = name + ' (input)'
+        if key not in captured[-1] and args and isinstance(args[0], torch.Tensor):
+            captured[-1][key] = args[0].detach().float().clone()
+    return record
+
+
+# Inputs of linear layers too, to tell a GEMM difference from one in the op before it (e.g. attention).
+handles = [module.register_forward_pre_hook(pre_hook(name)) for name, module in runtime.model.named_modules()
+           if isinstance(module, torch.nn.Linear)]
+handles += [module.register_forward_hook(hook(name)) for name, module in runtime.model.named_modules() if name]
 traces = []
 with torch.inference_mode():
     for batch in (rows[0][None], torch.stack(rows)):
