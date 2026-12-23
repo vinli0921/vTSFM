@@ -112,13 +112,16 @@ request at its own width. The padded inputs stay within `max_forward_bytes`,
 because startup requires room for a maximum-size request in every slot.
 Like horizon fusion, this option requires FP32 with TF32 disabled.
 
-TimesFM (experimental, A100 parity probe pending) shares a call only between
+TimesFM (experimental; native probe passed on an Insomnia L40S, A100 probe
+pending in [#155](https://github.com/vinli0921/vTSFM/issues/155)) shares a call only between
 histories that pad to the same number of 32-point input patches. TimesFM
 normalizes each history after left-padding it with masked zeros to the next
 patch, so a shorter member padded to the widest member gets the same values,
 mask and statistics as it would alone; wider buckets would change them. With
 this option, fused TimesFM requests use the split-linear layout at any
-geometry on the A100, not only the shapes listed in the runtime, so requests
+geometry on the GPUs in `FUSED_ANY_SHAPE_CAPABILITIES` (the A100, and the L40S
+after its probe passed), not
+only the shapes listed in the runtime, so requests
 with different trace-sized shapes can share one decode.
 
 The fusion limit applies to the rows in a shared call. A request with
