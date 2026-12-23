@@ -354,3 +354,17 @@ def test_context_buckets_keep_short_histories_within_twice_their_width(torch):
     for width in range(1, 8193):
         assert width <= _width_bucket(width, 8192) < 2 * width or width == 1
     assert _width_bucket(5000, 7168) == 7168
+
+
+def test_write_call_trace_records_one_call(tmp_path):
+    from vtsfm.adapters.execution_batch import write_call_trace
+
+    trace = tmp_path / 'calls.jsonl'
+    request = SimpleNamespace(request_id='A', item_ids=('A-0', 'A-1'), horizon=96,
+                              context=SimpleNamespace(shape=(2, 512)))
+    write_call_trace(None, 'single', (request,))
+    assert not trace.exists()
+    write_call_trace(trace, 'single', (request,), cost_for_shape=lambda rows, width, horizon:
+                     SimpleNamespace(work_units=rows * width + horizon))
+    assert json.loads(trace.read_text()) == {'kind': 'single', 'request_ids': ['A'], 'rows': 2, 'horizon': 96,
+                                             'context_length': 512, 'execution_work': 2 * 512 + 96}

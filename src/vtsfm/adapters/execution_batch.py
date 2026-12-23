@@ -115,6 +115,24 @@ def shape_key(spec, rows, lengths, horizon, max_rows, *, fuse_horizons=False, fu
     return width, horizon
 
 
+def write_call_trace(trace_path, kind, members, horizon=None, width=None, cost_for_shape=None):
+    """Append one model call to the VTSFM_FORECAST_BATCH_TRACE JSON-lines file, if set."""
+    if trace_path is None:
+        return
+    first = members[0]
+    horizon = first.horizon if horizon is None else horizon
+    width = first.context.shape[1] if width is None else width
+    work = sum(cost_for_shape(len(request.item_ids), width, horizon).work_units
+               for request in members) if cost_for_shape is not None else None
+    with Path(trace_path).open('a') as stream:
+        stream.write(json.dumps({
+            'kind': kind, 'request_ids': [request.request_id for request in members],
+            'rows': sum(len(request.item_ids) for request in members),
+            'horizon': horizon, 'context_length': width,
+            'execution_work': work,
+        }) + '\n')
+
+
 def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None,
                       fuse_horizons=False, fuse_contexts=False):
     """Yield one [series, native quantiles, horizon] tensor per worker slot.
@@ -140,20 +158,7 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
                          fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts) is not None
 
     def trace(kind, members, horizon=None, width=None):
-        if trace_path is None:
-            return
-        first = members[0]
-        horizon = first.horizon if horizon is None else horizon
-        width = first.context.shape[1] if width is None else width
-        work = sum(cost_for_shape(len(request.item_ids), width, horizon).work_units
-                   for request in members) if cost_for_shape is not None else None
-        with Path(trace_path).open('a') as stream:
-            stream.write(json.dumps({
-                'kind': kind, 'request_ids': [request.request_id for request in members],
-                'rows': sum(len(request.item_ids) for request in members),
-                'horizon': horizon, 'context_length': width,
-                'execution_work': work,
-            }) + '\n')
+        write_call_trace(trace_path, kind, members, horizon, width, cost_for_shape)
 
     def single(request):
         values = runtime.forecast(request.context, request.horizon)
