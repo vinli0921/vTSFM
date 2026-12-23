@@ -38,3 +38,34 @@ def test_linear_layers_run_once_per_request_and_keep_values(torch, monkeypatch):
     sizes.clear()
     model(expected_inputs)
     assert sizes == [5, 5]  # Reset after the block.
+
+
+def test_tiny_toto_runtime_splits_linear_layers_by_request(torch, monkeypatch):
+    pytest.importorskip('toto2')
+    from vtsfm.adapters.toto2.runtime import REQUEST_SPLIT_ENV, TotoRuntime
+
+    monkeypatch.setenv(REQUEST_SPLIT_ENV, '1')
+    monkeypatch.delenv('VTSFM_PRECISION', raising=False)
+    monkeypatch.delenv('VTSFM_CONTINUOUS', raising=False)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(123)
+        runtime = TotoRuntime(dict(patch_size=32, d_model=16, num_heads=2, num_layers=2,
+            layer_group_size=2, num_variate_layers_per_group=1, variate_layer_first=False,
+            residual_attn_ratio=0.5, norm_include_weight=True))
+    runtime.model.eval()
+    assert runtime.request_split is not None and runtime.request_split.wrapped > 0
+    context = torch.sin(torch.arange(3 * 64, dtype=torch.float32) / 7).reshape(3, 64)
+    whole = runtime.forecast(context, 96)
+    sizes = set()
+    linear = torch.nn.functional.linear
+
+    def record(inputs, *args, **kwargs):
+        sizes.add(inputs.shape[0])
+        return linear(inputs, *args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, 'linear', record)
+    with runtime.request_split.rows([1, 2]):
+        split = runtime.forecast(context, 96)
+    # Every linear call saw one request's rows, never the whole batch of three.
+    assert sizes and 3 not in sizes
+    torch.testing.assert_close(split, whole, rtol=1e-5, atol=1e-5)
