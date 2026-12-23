@@ -560,7 +560,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         env['VTSFM_FUSE_CONTEXTS'] = '1' if args.fuse_contexts or 'contexts' in fused else '0'
         if args.toto_unit_scaling is not None:
             env['VTSFM_TOTO_FAST_UNIT_SCALING'] = args.toto_unit_scaling
-        if args.moirai_request_split:
+        if getattr(args, 'moirai_request_split', False):
             env['VTSFM_MOIRAI_REQUEST_SPLIT'] = '1'  # experimental (#151): linear layers per request
         if args.trace_calls and not continuous:
             env['VTSFM_FORECAST_BATCH_TRACE'] = str((directory / 'calls.jsonl').resolve())
