@@ -95,7 +95,17 @@ gate was 219 on MetroPT windows and 197 on synthetic inputs. No step up to
 192 left the gate. Moirai therefore fuses only blocks that end by step 192,
 and longer blocks share a call only at equal horizons. Equal horizons past
 step 192 can also leave the gate, with or without this option, whenever
-requests share a call. Served parity under load has to pass
+requests share a call. That drift comes from shared linear layers rounding
+differently at a larger batch ([#151](https://github.com/vinli0921/vTSFM/issues/151)).
+Experimental: `VTSFM_MOIRAI_REQUEST_SPLIT=1` (eager FP32 only) runs the linear
+layers of an equal-history shared call once per request. In a single L40S
+probe it made equal-horizon shared calls of 2 to 8 requests bit-identical to
+each request alone at horizon 1024 (9 of 9 cases), at 15 to 45% more time than
+an unsplit shared call. The 192-step limit for mixed horizons stays with the
+option on: a Moirai forecast changes when it runs past its own horizon. In that
+probe each fused output matched its request run alone at the padded horizon,
+but a 1000-step request run to 1024 differed from its own forecast by up to
+3.7e-3 from step 482. Served parity under load has to pass
 before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)). With the option on,
