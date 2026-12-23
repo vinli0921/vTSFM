@@ -39,7 +39,7 @@ MOIRAI_UNIVARIATE_ENGINE = 'vtsfm-moirai-univariate'
 WIDE_ENGINE = 'vtsfm-whole-wide'
 # The same ceiling with every fusion option the adapter supports, so both arms can share one session.
 FUSED_ENGINE = 'vtsfm-whole-wide-fused'
-FUSED_OPTIONS = {'toto2': ('horizons', 'contexts'), 'moirai2': ('horizons',), 'timesfm25': ('horizons',)}
+FUSED_OPTIONS = {'toto2': ('horizons', 'contexts'), 'moirai2': ('horizons',), 'timesfm25': ('horizons', 'contexts')}
 # Ray Serve tuned for mixed traffic: 16 requests per batch at the same wider row limit,
 # and equal shapes grouped anywhere in a batch instead of only neighbours.
 RAY_WIDE_ENGINE = 'ray-wide'

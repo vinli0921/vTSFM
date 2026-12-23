@@ -446,7 +446,7 @@ def test_counterbalanced_engine_order_and_fused_engine():
 
 
 @pytest.mark.parametrize('adapter,horizons,contexts', [
-    ('toto2', '1', '1'), ('moirai2', '1', '0'), ('timesfm25', '1', '0'),
+    ('toto2', '1', '1'), ('moirai2', '1', '0'), ('timesfm25', '1', '1'),
 ])
 def test_fused_engine_enables_each_supported_option(tmp_path, monkeypatch, adapter, horizons, contexts):
     command, env, settings = _launch(tmp_path, monkeypatch, adapter, run.FUSED_ENGINE, trace_calls=True)
