@@ -19,6 +19,10 @@ from .spec import (
 )
 
 
+# Experimental (#145): run linear layers once per request in a shared call.
+REQUEST_SPLIT_ENV = 'VTSFM_TOTO_REQUEST_SPLIT'
+
+
 class TotoRuntime:
     def __init__(self, config):
         self.unit_scaling_mode = unit_scaling_mode(os.environ)
@@ -48,6 +52,13 @@ class TotoRuntime:
             if (GRAPH_SHAPE_ENV in os.environ
                     and set(installed) != set(fast_scaling.PINNED_SCALE_SOURCES)):
                 raise ValueError('Toto CUDA graphs require both pinned unit-scaling sources')
+        self.request_split = None
+        if os.environ.get(REQUEST_SPLIT_ENV, '0') == '1':
+            if mode != 'eager' or GRAPH_SHAPE_ENV in os.environ:
+                raise ValueError(f'{REQUEST_SPLIT_ENV}=1 requires eager execution without CUDA graphs')
+            from vtsfm.adapters.request_split import RequestSplitLinear
+
+            self.request_split = RequestSplitLinear(self.model)
         if scope == 'whole':
             # Both single and fused calls share mask preparation and recursive decoding.
             compile_method(self, '_forecast')
@@ -91,7 +102,13 @@ class TotoRuntime:
         if not torch.isfinite(context[observed]).all():
             raise ValueError('Observed Toto history values must be finite')
 
-        quantiles = self._run_forecast(context, observed, key.prediction_length)
+        if self.request_split is not None and len(batch.requests) > 1:
+            # Experimental: each request's linear layers see its own row count, so a
+            # shared call rounds like the same request alone in TF32 and BF16 too (#145).
+            with self.request_split.rows(len(request.context_lengths) for request in batch.requests):
+                quantiles = self._run_forecast(context, observed, key.prediction_length)
+        else:
+            quantiles = self._run_forecast(context, observed, key.prediction_length)
         channels = [FORECAST_SETTINGS.quantiles.index(level) for level in key.quantile_levels]
         return ExecutionResult(batch, quantiles[:, channels])
 
