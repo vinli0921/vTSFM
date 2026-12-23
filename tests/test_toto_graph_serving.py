@@ -42,7 +42,7 @@ def toto_model_class(monkeypatch):
     runtime = ModuleType('vtsfm.adapters.toto2.runtime')
     runtime.TotoRuntime = object
     graph_serving = ModuleType('vtsfm.adapters.toto2.graph_serving')
-    graph_serving.TotoForecastGraph = lambda shape: SimpleNamespace(shape=shape)
+    graph_serving.TotoForecastGraph = lambda shape, *args: SimpleNamespace(shape=shape)
 
     adapters_pkg = importlib.import_module('vtsfm.adapters')
     toto_pkg = importlib.import_module('vtsfm.adapters.toto2')
@@ -300,3 +300,54 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
     assert call(2, 64) is None and owner.snapshot()['capture_attempts'] == 4
     owner.close()
     assert len(closed) == 3
+
+
+def test_dynamic_graph_shapes_round_up_within_the_work_limit():
+    torch = pytest.importorskip('torch')
+    from dataclasses import replace
+    from vtsfm.adapters.toto2 import graph_serving
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS, forecast_cost
+    from vtsfm.adapters.toto2.graph_config import dynamic_graph_shape
+
+    # Without fusion only the row count rounds; the width pads to a whole patch.
+    assert dynamic_graph_shape(3, 500, 100, DEFAULT_LIMITS) == (4, 512, 100)
+    fused = dict(fuse_contexts=True, fuse_horizons=True)
+    assert dynamic_graph_shape(3, 700, 100, DEFAULT_LIMITS, **fused) == (4, 1024, 128)
+    assert dynamic_graph_shape(1, 2048, 720, DEFAULT_LIMITS, **fused) == (1, 2048, 768)
+    assert dynamic_graph_shape(16, 8192, 900, DEFAULT_LIMITS, **fused)[1:] == (8192, 900)  # Multi-block stays exact.
+    # A rounded shape that exceeds the model-call work limit keeps more of its own dimensions.
+    tight = replace(DEFAULT_LIMITS, max_execution_work=3 * forecast_cost(1, 1024, 128).work_units)
+    assert dynamic_graph_shape(3, 700, 100, tight, **fused) == (3, 1024, 128)
+
+    class Capture:
+        def __init__(self, runtime, device, shape):
+            self.shape = shape
+
+        def replay(self, context, observed):
+            assert tuple(context.shape) == self.shape[:2]
+            # Padded rows repeat the last series; left padding is unobserved.
+            assert torch.equal(context[-1], context[2]) and not observed[:, 0].any()
+            return torch.arange(self.shape[0] * 9 * self.shape[2], dtype=torch.float32).reshape(self.shape[0], 9, -1)
+
+        def close(self):
+            pass
+
+    import functools
+    parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
+    runtime = SimpleNamespace(model=SimpleNamespace(
+        parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
+    owner = graph_serving.TotoForecastGraph(
+        'dynamic', functools.partial(dynamic_graph_shape, limits=DEFAULT_LIMITS, **fused))
+    original = graph_serving._Capture
+    graph_serving._Capture = Capture
+    try:
+        owner.warm(runtime)
+        context = torch.arange(3 * 700, dtype=torch.float32).reshape(3, 700)
+        outputs = [owner.try_forecast(context, torch.ones(3, 700, dtype=torch.bool), 100) for _ in range(3)]
+    finally:
+        graph_serving._Capture = original
+    assert outputs[:2] == [None, None]
+    expected = torch.arange(4 * 9 * 128, dtype=torch.float32).reshape(4, 9, 128)[:3, :, :100]
+    assert torch.equal(outputs[2], expected)
+    assert outputs[2].untyped_storage().nbytes() == outputs[2].numel() * 4  # Compact, not a view.
+    assert owner.snapshot()['replays_by_shape'] == {'4x1024x128': 1}
