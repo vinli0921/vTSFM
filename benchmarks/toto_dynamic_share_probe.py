@@ -112,6 +112,8 @@ start_memory = {'allocated_mib': torch.cuda.memory_allocated() / 2**20, 'reserve
 results = {'start_memory': start_memory, 'gpu': torch.cuda.get_device_name(0), 'shapes': []}
 with torch.inference_mode():
     for lengths, horizon in SHAPES:
+        if os.environ.get('SHARE_PROBE_SHAPES') and str(SHAPES.index((lengths, horizon))) not in os.environ['SHARE_PROBE_SHAPES'].split(','):
+            continue
         width = -(-max(lengths) // 32) * 32
         record = {'lengths': lengths, 'horizon': horizon, 'graph_shape': list(mapping(len(lengths), width, horizon)),
                   'calls': []}
@@ -157,6 +159,8 @@ with torch.inference_mode():
             if graph.snapshot()['resident_graphs'] >= graph.limit:
                 break
             for call in range(3):
+                # Leave an idle gap so a capture that waits for an idle worker still happens.
+                time.sleep(0.03)
                 run(plan(*requests([width], horizon, call)), graph)
             fill.append([width, horizon])
     torch.cuda.synchronize()
