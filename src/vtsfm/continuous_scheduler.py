@@ -16,7 +16,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vtsfm.admission import FORECAST_LIMITS_ENV, forward_resident_bytes, resolve_cost, resolve_limits
 from vtsfm.adapters.transport import decode_metadata
 from vtsfm.config import FORECAST_BATCH_ROWS_ENV, MAX_FORECAST_BATCH_ROWS, VLLM_VERSION
-from vtsfm.stepping import CONTINUOUS_TRACE_ENV, PREFILL_GROUP_STEPS_ENV, block_spec
+from vtsfm.stepping import CONTINUOUS_TRACE_ENV, PREFILL_GROUP_STEPS_ENV, STEP_CALLS_ENV, block_spec
 
 
 def _request_metadata(request):
@@ -88,6 +88,68 @@ class ForecastTraceMixin:
 
 class ForecastTracingScheduler(ForecastTraceMixin, Scheduler):
     """Unmodified whole-forecast scheduler with opt-in diagnostic timestamps."""
+
+
+class ForecastCallCapScheduler(ForecastTraceMixin, Scheduler):
+    """Whole-forecast scheduling that bounds the separate model calls in one step.
+
+    A whole-forecast step returns every result only after its last model call,
+    so a step of many distinct shapes delays its first request by all the others
+    (#153). This scheduler stops admitting waiting requests, in queue order, once
+    the step would need more than VTSFM_MAX_STEP_CALLS separate calls. Requests
+    that share a call under the worker's grouping and fusion rules still join.
+    The count is an estimate: a group larger than its row cap can still split.
+    """
+
+    def __init__(self, *args, **kwargs):
+        from vtsfm.adapters import get_adapter
+        from vtsfm.adapters.execution_batch import context_fusion_enabled, horizon_fusion_enabled
+
+        config = kwargs.get('vllm_config', args[0] if args else None)
+        if config is None:
+            raise ValueError('Forecast call caps require a vLLM configuration')
+        if config.scheduler_config.policy != 'fcfs' or config.model_config.runner_type != 'pooling':
+            raise ValueError('Forecast call caps require FCFS whole-forecast pooling')
+        value = os.environ.get(STEP_CALLS_ENV, '')
+        if not value.isdigit() or int(value) < 1:
+            raise ValueError(f'{STEP_CALLS_ENV} must be a positive integer')
+        self.max_step_calls = int(value)
+        self.call_spec = get_adapter(os.environ.get('VTSFM_ADAPTER', 'chronos2'))
+        self.call_rows = int(os.environ.get(FORECAST_BATCH_ROWS_ENV, '0'))
+        self.call_fusion = dict(fuse_horizons=horizon_fusion_enabled(self.call_spec, os.environ),
+                                fuse_contexts=context_fusion_enabled(self.call_spec, os.environ))
+        self._step_calls = set()
+        self._forecast_blocked_waiter = None
+        super().__init__(*args, **kwargs)
+
+    def schedule(self, throttle_prefills=False):
+        self._step_calls = set()
+        self._forecast_blocked_waiter = None
+        return super().schedule(throttle_prefills)
+
+    def _call_key(self, request):
+        from vtsfm.adapters.execution_batch import shape_key
+
+        metadata = _request_metadata(request)
+        key = None
+        if self.call_rows:
+            key = shape_key(self.call_spec, len(metadata['item_ids']), metadata['context_lengths'],
+                            metadata['horizon'], self.call_rows, **self.call_fusion)
+        return key if key is not None else ('alone', request.request_id)
+
+    def _reserve_prefill_lookahead(self, request, num_computed_tokens, num_new_tokens):
+        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        if num_new_tokens <= 0 or any(active.request_id == request.request_id for active in self.running):
+            return num_new_tokens
+        # Keep queue order: once a request waits, later ones wait too.
+        if self._forecast_blocked_waiter is not None:
+            return 0
+        key = self._call_key(request)
+        if key not in self._step_calls and len(self._step_calls) >= self.max_step_calls:
+            self._forecast_blocked_waiter = request.request_id
+            return 0
+        self._step_calls.add(key)
+        return num_new_tokens
 
 
 class ForecastBlockScheduler(ForecastTraceMixin, Scheduler):

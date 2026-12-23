@@ -124,6 +124,15 @@ and RTX A6000 after their probes passed), not
 only the shapes listed in the runtime, so requests
 with different trace-sized shapes can share one decode.
 
+Experimental: `--max-step-calls K` (whole-forecast vTSFM serving,
+[#153](https://github.com/vinli0921/vTSFM/issues/153)) selects a scheduler
+that stops admitting waiting requests, in queue order, once a step would
+need more than `K` separate model calls. A step returns its results only
+after its last call, so a step of many distinct shapes otherwise delays its
+first request by every other call. Requests that share a call under the
+grouping and fusion rules above still join. The count is an estimate, since a
+group larger than its row cap can still split.
+
 The fusion limit applies to the rows in a shared call. A request with
 unequal lengths or more rows than the fusion limit runs alone if it passes
 admission. The default policy permits up to four slots. Some eager FP32

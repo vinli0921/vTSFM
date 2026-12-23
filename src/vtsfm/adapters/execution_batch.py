@@ -1,11 +1,13 @@
-"""Combine compatible requests after vLLM assigns the worker slots."""
+"""Combine compatible requests after vLLM assigns the worker slots.
+
+Torch is imported inside the functions that run forecasts, so the scheduler
+can count model calls with shape_key in a process without Torch.
+"""
 
 from dataclasses import replace
 from itertools import groupby
 import json
 from pathlib import Path
-
-import torch
 
 from vtsfm.batching import BatchKey, BatchRequest, plan_batches
 from vtsfm.execution import PreparedBatch, PreparedRequest
@@ -39,6 +41,8 @@ def enforce_fp32_for_fusion(runtime, name):
     alone, so set strict FP32 explicitly, and refuse a runtime built for another
     precision.
     """
+    import torch
+
     precision = getattr(runtime, 'precision', 'fp32')
     if precision != 'fp32':
         raise ValueError(f'{name}=1 requires FP32 with TF32 disabled; the runtime uses {precision}')
@@ -88,6 +92,47 @@ def _width_bucket(width, maximum, patch=None):
     return min(1 << (width - 1).bit_length(), maximum)
 
 
+def shape_key(spec, rows, lengths, horizon, max_rows, *, fuse_horizons=False, fuse_contexts=False):
+    """Return the (width, horizon) group a request joins in execute_scheduled, or None if it runs alone.
+
+    The scheduler uses the same key to count the separate model calls a step needs.
+    """
+    capabilities = spec.execution_capabilities
+    width = max(lengths)
+    if rows > max_rows or not (fuse_contexts or all(length == width for length in lengths)):
+        return None
+    if fuse_contexts:
+        patch = capabilities.input_patch_size if spec.name in CONTEXT_FUSION_PATCH_BUCKETS else None
+        width = _width_bucket(width, capabilities.max_context, patch)
+    if fuse_horizons:
+        # Horizons in one output block may share a call. For Toto the decoded patch
+        # count still grows with the horizon, so short members pay for the longest.
+        block = capabilities.output_block_size
+        ceiling = min(-(-horizon // block) * block, capabilities.max_horizon)
+        # Past the adapter's measured range, only equal horizons share a call.
+        if ceiling <= HORIZON_FUSION_LIMITS.get(spec.name, capabilities.max_horizon):
+            horizon = ceiling
+    return width, horizon
+
+
+def write_call_trace(trace_path, kind, members, horizon=None, width=None, cost_for_shape=None):
+    """Append one model call to the VTSFM_FORECAST_BATCH_TRACE JSON-lines file, if set."""
+    if trace_path is None:
+        return
+    first = members[0]
+    horizon = first.horizon if horizon is None else horizon
+    width = first.context.shape[1] if width is None else width
+    work = sum(cost_for_shape(len(request.item_ids), width, horizon).work_units
+               for request in members) if cost_for_shape is not None else None
+    with Path(trace_path).open('a') as stream:
+        stream.write(json.dumps({
+            'kind': kind, 'request_ids': [request.request_id for request in members],
+            'rows': sum(len(request.item_ids) for request in members),
+            'horizon': horizon, 'context_length': width,
+            'execution_work': work,
+        }) + '\n')
+
+
 def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None,
                       fuse_horizons=False, fuse_contexts=False):
     """Yield one [series, native quantiles, horizon] tensor per worker slot.
@@ -102,46 +147,18 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
     power of two (TimesFM: the same number of 32-point patches) share a call. Shorter histories, including ragged requests,
     get masked NaN padding on the left up to the widest member.
     """
+    import torch
+
     capabilities = spec.execution_capabilities
     prepared_capabilities = (replace(capabilities, supports_ragged_batching=True)
                              if fuse_contexts else capabilities)
 
     def eligible(request):
-        width = request.context.shape[1]
-        return (len(request.item_ids) <= max_rows
-                and (fuse_contexts or all(length == width for length in request.context_lengths)))
-
-    def group_width(width):
-        patch = capabilities.input_patch_size if spec.name in CONTEXT_FUSION_PATCH_BUCKETS else None
-        return _width_bucket(width, capabilities.max_context, patch) if fuse_contexts else width
-
-    block = capabilities.output_block_size if fuse_horizons else None
-    fused_limit = HORIZON_FUSION_LIMITS.get(spec.name, capabilities.max_horizon)
-
-    def bucket(horizon):
-        # Horizons in one output block may share a call. For Toto the decoded patch
-        # count still grows with the horizon, so short members pay for the longest.
-        if block is None:
-            return horizon
-        ceiling = min(-(-horizon // block) * block, capabilities.max_horizon)
-        # Past the adapter's measured range, only equal horizons share a call.
-        return ceiling if ceiling <= fused_limit else horizon
+        return shape_key(spec, len(request.item_ids), request.context_lengths, request.horizon, max_rows,
+                         fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts) is not None
 
     def trace(kind, members, horizon=None, width=None):
-        if trace_path is None:
-            return
-        first = members[0]
-        horizon = first.horizon if horizon is None else horizon
-        width = first.context.shape[1] if width is None else width
-        work = sum(cost_for_shape(len(request.item_ids), width, horizon).work_units
-                   for request in members) if cost_for_shape is not None else None
-        with Path(trace_path).open('a') as stream:
-            stream.write(json.dumps({
-                'kind': kind, 'request_ids': [request.request_id for request in members],
-                'rows': sum(len(request.item_ids) for request in members),
-                'horizon': horizon, 'context_length': width,
-                'execution_work': work,
-            }) + '\n')
+        write_call_trace(trace_path, kind, members, horizon, width, cost_for_shape)
 
     def single(request):
         values = runtime.forecast(request.context, request.horizon)
@@ -159,8 +176,9 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
             continue
         by_id[request.request_id] = request
         # Use all native quantiles in the key. Each client can request a subset.
-        key = BatchKey(spec.name, spec.model_id, spec.model_revision,
-                       group_width(request.context.shape[1]), bucket(request.horizon), capabilities.quantiles,
+        width, horizon = shape_key(spec, len(request.item_ids), request.context_lengths, request.horizon,
+                                   max_rows, fuse_horizons=fuse_horizons, fuse_contexts=fuse_contexts)
+        key = BatchKey(spec.name, spec.model_id, spec.model_revision, width, horizon, capabilities.quantiles,
                        execution_options=capabilities.execution_options)
         groups.setdefault(key, []).append(
             BatchRequest(request.request_id, key, (1,) * len(request.item_ids)))

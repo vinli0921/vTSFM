@@ -16,7 +16,7 @@ from vtsfm.config import FORECAST_BATCH_ROWS_ENV, MAX_FORECAST_BATCH_ROWS
 from vtsfm.admission import forward_resident_bytes, resolve_adapter_limits
 
 from .execution_batch import (CONTEXT_FUSION_ENV, HORIZON_FUSION_ENV, context_fusion_enabled, enforce_fp32_for_fusion,
-                              execute_scheduled, horizon_fusion_enabled)
+                              execute_scheduled, horizon_fusion_enabled, write_call_trace)
 from .forecast import ForecastSettings, format_predictions, parse_request
 from .multimodal import MODALITY
 from .result_transport import encode_result_metadata, pack_result, unpack_result
@@ -114,6 +114,13 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
     def embed_input_ids(self, input_ids, multimodal_embeddings=None, **kwargs):
         return torch.empty((input_ids.shape[0], 0), device=input_ids.device)
 
+    def _forecast_alone(self, request):
+        values = self.runtime.forecast(request.context, request.horizon)
+        # Trace one-request steps too, so the call log counts every model call.
+        write_call_trace(getattr(self, 'forecast_batch_trace', None), 'single', (request,),
+                         cost_for_shape=getattr(self, 'admission_cost', None))
+        return values
+
     @torch.inference_mode()
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         executor = getattr(self, 'block_executor', None)
@@ -157,7 +164,7 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
                                           limits=limits, cost_for_shape=self.admission_cost,
                                           fuse_horizons=self.fuse_horizons, fuse_contexts=self.fuse_contexts)
         else:
-            forecasts = (self.runtime.forecast(request.context, request.horizon) for request in requests)
+            forecasts = (self._forecast_alone(request) for request in requests)
         outputs = []
         for request, forecast in zip(requests, forecasts, strict=True):
             output = forecast.to(request.context.device)
