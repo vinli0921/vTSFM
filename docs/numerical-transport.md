@@ -105,7 +105,14 @@ an unsplit shared call. The 192-step limit for mixed horizons stays with the
 option on: a Moirai forecast changes when it runs past its own horizon. In that
 probe each fused output matched its request run alone at the padded horizon,
 but a 1000-step request run to 1024 differed from its own forecast by up to
-3.7e-3 from step 482. Served parity under load has to pass
+3.7e-3 from step 482. `VTSFM_TOTO_REQUEST_SPLIT=1` (experimental, eager
+only) applies the same split to Toto. In a single L40S probe it made
+same-shape shared calls of 2 and 8 requests bit-identical to each request
+alone in FP32, TF32 and BF16 (8 of 8 cases each), where unsplit TF32 calls
+left the gate in 7 of 8 cases and BF16 in all 8
+([#145](https://github.com/vinli0921/vTSFM/issues/145)); a TF32 call of 8
+requests took 54 ms instead of 33 ms. Horizon and context fusion still
+require FP32. Served parity under load has to pass
 before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)). With the option on,
