@@ -321,8 +321,8 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit():
     # A rounded shape that exceeds the model-call work limit keeps more of its own dimensions.
     tight = replace(DEFAULT_LIMITS, max_execution_work=3 * forecast_cost(1, 1024, 128).work_units)
     assert dynamic_graph_shape(3, 700, 100, tight, **fused) == (4, 704, 128)
-    # Past the free token budget a shape grows by at most half, so the width keeps its patches.
-    assert dynamic_graph_shape(6, 3000, 336, DEFAULT_LIMITS, **fused) == (8, 3008, 512)
+    # Past the free token budget a shape grows by at most a quarter, so rows and width stay.
+    assert dynamic_graph_shape(6, 3000, 336, DEFAULT_LIMITS, **fused) == (6, 3008, 512)
     from vtsfm.adapters.toto2.graph_config import DYNAMIC_GRAPH_LIMIT_ENV, dynamic_graph_limit
     assert dynamic_graph_limit({}) == 32 and dynamic_graph_limit({DYNAMIC_GRAPH_LIMIT_ENV: '8'}) == 8
     with pytest.raises(ValueError, match='1 to 64'):
