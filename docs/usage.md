@@ -241,6 +241,17 @@ To capture only one shape and use less graph memory, specify its dimensions.
 
 The three values are the series count, context width, and forecast horizon.
 The worker captures one graph at startup and runs other shapes eagerly.
+
+Experimental: `--toto-forecast-graph dynamic` captures graphs while serving
+instead of at startup. A call shape (rows, context width rounded up to a
+32-point patch, horizon) runs eagerly twice, then the third call captures its
+graph inside that request, which adds the capture time to that one request.
+The worker keeps the 16 most recently used graphs and closes the least
+recently used one to make room. A capture that runs out of memory leaves its
+shape eager. This mode has no measured memory envelope yet: each resident
+graph holds its own buffers on top of the eager peak, so check peak memory
+for your workload before relying on it.
+
 Both modes accept ragged histories through `/pooling`. The widest history
 determines the context width. Each graph uses FP32 and stride-aware unit
 scaling with TF32 disabled. Its private CUDA memory stays resident until

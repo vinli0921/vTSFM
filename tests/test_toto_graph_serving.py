@@ -240,3 +240,61 @@ def test_toto_graph_stages_both_inputs_and_stays_stable_across_streams():
             assert owner.snapshot()['fallbacks'] == 1
     finally:
         owner.close()
+
+
+def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from vtsfm.adapters.toto2 import graph_serving
+    from vtsfm.adapters.toto2.graph_config import parse_graph_shape, validate_graph_shape
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS
+
+    assert parse_graph_shape('dynamic') == 'dynamic'
+    validate_graph_shape('dynamic', DEFAULT_LIMITS)
+    closed, seen = [], []
+
+    class Capture:
+        def __init__(self, runtime, device, shape):
+            if shape[0] == 9:
+                raise torch.OutOfMemoryError('capture')
+            self.shape = shape
+
+        def replay(self, context, observed):
+            seen.append((tuple(context.shape), bool(observed[:, 0].any())))
+            return torch.full((self.shape[0], 9, self.shape[2]), float(self.shape[1]))
+
+        def close(self):
+            closed.append(self.shape)
+
+    monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    monkeypatch.setattr(graph_serving, 'DYNAMIC_GRAPH_LIMIT', 2)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
+    runtime = SimpleNamespace(model=SimpleNamespace(
+        parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
+    owner = graph_serving.TotoForecastGraph('dynamic')
+    with pytest.raises(RuntimeError, match='not initialized'):
+        owner.try_forecast(torch.zeros(1, 64), torch.ones(1, 64, dtype=torch.bool), 96)
+    owner.warm(runtime)
+
+    def call(rows, width, horizon=96):
+        return owner.try_forecast(torch.zeros(rows, width), torch.ones(rows, width, dtype=torch.bool), horizon)
+
+    # Two eager calls, then the shape is captured. Widths 40 and 64 pad to one graph.
+    assert call(2, 64) is None and call(2, 40) is None
+    assert call(2, 40).shape == (2, 9, 96)
+    assert seen == [((2, 64), False)]  # Left padding arrives unobserved.
+    assert call(2, 64) is not None
+    for _ in range(3):
+        call(1, 64)
+        call(3, 64)
+    # The limit of two graphs evicted the least recently used shape.
+    assert closed == [(2, 64, 96)] and set(owner.captures) == {(1, 64, 96), (3, 64, 96)}
+    # A capture that runs out of memory keeps that shape eager. Its attempt
+    # had already made room by evicting one graph.
+    assert [call(9, 64) for _ in range(4)] == [None] * 4
+    snapshot = owner.snapshot()
+    assert snapshot['dynamic'] and snapshot['resident_graphs'] == 1 and snapshot['evictions'] == 2
+    assert snapshot['failed_captures'] == 1 and snapshot['capture_attempts'] == 4
+    assert snapshot['graph_replays'] == 4 and snapshot['replays_by_shape']['2x64x96'] == 2
+    owner.close()
+    assert len(closed) == 3

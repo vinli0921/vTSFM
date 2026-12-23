@@ -53,6 +53,12 @@ class VTSFMTotoForForecasting(ForecastModel):
                     or vllm_config.parallel_config.data_parallel_size != 1
                     or vllm_config.lora_config is not None or vllm_config.weight_transfer_config is not None):
                 raise ValueError('Toto CUDA graphs require synchronous V1 pooling with fixed weights and no sleep mode')
+            if shape == 'dynamic':
+                parallel = vllm_config.parallel_config
+                if (model_config.runner_type != 'pooling' or parallel.worker_cls != 'vtsfm.worker.ForecastWorker'
+                        or parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1
+                        or vllm_config.speculative_config is not None):
+                    raise ValueError('Toto dynamic CUDA graphs require ForecastWorker on one GPU')
             if shape == 'fused':
                 parallel = vllm_config.parallel_config
                 if (vllm_config.scheduler_config.max_num_seqs != FUSED_GRAPH_SLOTS

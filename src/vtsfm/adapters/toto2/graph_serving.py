@@ -4,8 +4,9 @@ from threading import Lock
 from time import perf_counter
 
 import torch
+import torch.nn.functional as F
 
-from .graph_config import FUSED_GRAPH_SHAPES
+from .graph_config import DYNAMIC_GRAPH_HITS, DYNAMIC_GRAPH_LIMIT, FUSED_GRAPH_SHAPES
 from .spec import DECODE_BLOCK_SIZE
 
 
@@ -71,23 +72,41 @@ class _Capture:
 
 
 class TotoForecastGraph:
+    """Replay captured whole-forecast graphs; other call shapes run eagerly.
+
+    A fixed shape or 'fused' captures its graphs at worker startup. 'dynamic'
+    (experimental) captures a call shape after DYNAMIC_GRAPH_HITS eager calls and
+    keeps the DYNAMIC_GRAPH_LIMIT most recently used graphs. A capture runs
+    inside the request that triggers it.
+    """
+
     def __init__(self, shape):
-        self.shape = None if shape == 'fused' else shape
-        self.replays = dict.fromkeys(FUSED_GRAPH_SHAPES if shape == 'fused' else (shape,), 0)
+        self.dynamic = shape == 'dynamic'
+        self.shape = None if shape in ('fused', 'dynamic') else shape
+        fixed = () if self.dynamic else FUSED_GRAPH_SHAPES if shape == 'fused' else (shape,)
+        self.replays = dict.fromkeys(fixed, 0)
         self.lock = Lock()
         self.captures = {}
         self.setup = None
         self.fallbacks = self.capture_attempts = 0
+        self.runtime = self.device = None
+        self.hits = {}
+        self.failed = set()
+        self.evictions = 0
 
     @torch.inference_mode()
     def warm(self, runtime):
         with self.lock:
-            if self.captures:
+            if self.runtime is not None:
                 return
             parameter = next(runtime.model.parameters())
             device = parameter.device
             if device.type != 'cuda' or parameter.dtype != torch.float32:
                 raise ValueError('Toto CUDA graph replay requires CUDA FP32 weights')
+            if self.dynamic:
+                self.runtime, self.device = runtime, device
+                self.setup = {'seconds': 0.0, 'capture_seconds': 0.0}
+                return
 
             with torch.cuda.device(device):
                 started = perf_counter()
@@ -104,6 +123,7 @@ class TotoForecastGraph:
                         capture.close()
                     raise
                 self.captures = captures
+                self.runtime, self.device = runtime, device
                 self.setup = {
                     'seconds': perf_counter() - started,
                     'free_bytes_before': free_bytes,
@@ -111,27 +131,65 @@ class TotoForecastGraph:
                     'reserved_delta_bytes': torch.cuda.memory_reserved(device) - reserved_before,
                 }
 
+    def _capture_dynamic(self, shape):
+        """Return a capture for this shape, or None while it should run eagerly."""
+        capture = self.captures.pop(shape, None)
+        if capture is None:
+            self.hits[shape] = self.hits.get(shape, 0) + 1
+            if shape in self.failed or self.hits[shape] <= DYNAMIC_GRAPH_HITS:
+                return None
+            if len(self.captures) >= DYNAMIC_GRAPH_LIMIT:
+                # Dicts keep insertion order and replays reinsert, so the first is the least recent.
+                oldest = next(iter(self.captures))
+                self.captures.pop(oldest).close()
+                self.evictions += 1
+            self.capture_attempts += 1
+            started = perf_counter()
+            try:
+                capture = _Capture(self.runtime, self.device, shape)
+            except torch.OutOfMemoryError:
+                # Keep serving this shape eagerly instead of failing the request.
+                self.failed.add(shape)
+                torch.cuda.empty_cache()
+                return None
+            self.setup['capture_seconds'] += perf_counter() - started
+            self.replays.setdefault(shape, 0)
+        self.captures[shape] = capture
+        return capture
+
     def try_forecast(self, context, observed, horizon):
         """Match the padded [rows, width] input and horizon, or defer to eager execution."""
         with self.lock:
+            if self.runtime is None:
+                raise RuntimeError('Toto CUDA graph was not initialized by the forecast worker')
+            if self.dynamic:
+                # The runtime left-pads to a whole patch with unobserved zeros anyway.
+                # Doing it here gives nearby widths one graph and the same model inputs.
+                left = -context.shape[-1] % self.runtime.model.config.patch_size
+                if left:
+                    context = F.pad(context, (left, 0))
+                    observed = F.pad(observed, (left, 0), value=False)
             shape = (*context.shape, horizon)
-            if shape not in self.replays:
+            capture = self._capture_dynamic(shape) if self.dynamic else self.captures.get(shape)
+            if capture is None:
                 self.fallbacks += 1
                 return None
-            if not self.captures:
-                raise RuntimeError('Toto CUDA graph was not initialized by the forecast worker')
-            output = self.captures[shape].replay(context, observed)
+            output = capture.replay(context, observed)
             self.replays[shape] += 1
             return output
 
     def snapshot(self):
         with self.lock:
-            return {
+            snapshot = {
                 'mode': 'cuda-graph', 'shape': self.shape, 'setup': self.setup,
                 'capture_attempts': self.capture_attempts, 'graph_replays': sum(self.replays.values()),
                 'replays_by_shape': {'x'.join(map(str, k)): v for k, v in self.replays.items()},
                 'fallbacks': self.fallbacks,
             }
+            if self.dynamic:
+                snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
+                                failed_captures=len(self.failed))
+            return snapshot
 
     def close(self):
         with self.lock:
