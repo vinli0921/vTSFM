@@ -111,9 +111,12 @@ same-shape shared calls of 2 and 8 requests bit-identical to each request
 alone in FP32, TF32 and BF16 (8 of 8 cases each), where unsplit TF32 calls
 left the gate in 7 of 8 cases and BF16 in all 8
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)); a TF32 call of 8
-requests took 54 ms instead of 33 ms. Horizon and context fusion still
-require FP32. Served parity under load has to pass
-before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
+requests took 54 ms instead of 33 ms. In one short served L40S run of 300
+same-shape TF32 requests on different windows, all 282 completed responses
+matched native solo TF32 exactly with the split, against 238 parity failures
+without it, at 80 instead of 101 requests per second. Horizon and context
+fusion still require FP32. Served parity under load has to pass
+before these become defaults. `VTSFM_FUSE_HORIZONS` requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)). With the option on,
 the worker also sets strict FP32 matmuls itself after loading the model, so it
