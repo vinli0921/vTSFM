@@ -38,13 +38,15 @@ class ForecastBatchCore:
     Tests can use a CPU forecaster without starting Ray.
     """
 
-    def __init__(self, adapter, forecaster, *, max_requests=4, trace_file=None):
+    def __init__(self, adapter, forecaster, *, max_requests=4, row_cap=None, group_by_shape=False,
+                 trace_file=None):
         from vtsfm.adapters import get_adapter
         from model_integration_support import forecast_settings
 
         self.adapter, self.native = adapter, forecaster
         self.spec, self.settings = get_adapter(adapter), forecast_settings(adapter)
-        self.row_cap = self.spec.admission_limits.max_execution_rows
+        self.row_cap = row_cap or self.spec.admission_limits.max_execution_rows
+        self.group_by_shape = group_by_shape
         self.max_requests, self.trace_file = max_requests, Path(trace_file) if trace_file else None
         self.call_widths = Counter()
         self.completed_requests = self.model_calls = 0
@@ -70,7 +72,23 @@ class ForecastBatchCore:
         """Group adjacent requests with the same context length and horizon.
 
         Keep each request with unequal history lengths in a separate group.
+        With group_by_shape, equal shapes anywhere in the batch share a group,
+        in order of first arrival, so interleaved mixed traffic still batches.
         """
+        if self.group_by_shape:
+            groups, open_groups = [], {}
+            for index, request in enumerate(requests):
+                if request['ragged']:
+                    groups.append([index])
+                    continue
+                group = open_groups.get(request['key'])
+                if group is None or group['rows'] + request['rows'] > self.row_cap:
+                    group = open_groups[request['key']] = {'rows': 0, 'members': []}
+                    groups.append(group['members'])
+                group['members'].append(index)
+                group['rows'] += request['rows']
+            yield from groups
+            return
         pending, rows, key = [], 0, None
         for index, request in enumerate(requests):
             if request['ragged']:
@@ -166,7 +184,9 @@ def deployment(serve, args, provenance):
 
             self.native = NativeForecaster(args.adapter)
             self.core = ForecastBatchCore(args.adapter, self.native,
-                                           max_requests=args.max_requests, trace_file=args.trace_file)
+                                           max_requests=args.max_requests, row_cap=args.row_cap,
+                                           group_by_shape=args.group_policy == 'shape',
+                                           trace_file=args.trace_file)
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='official-forecast')
             self.pending = 0
             self.batched.set_max_batch_size(args.max_requests)
@@ -195,7 +215,9 @@ def deployment(serve, args, provenance):
                     'max_batch_requests': args.max_requests, 'max_batch_rows': self.core.row_cap,
                     'batch_wait_timeout_s': args.batch_wait_ms / 1000,
                     'max_concurrent_batches': 1, 'max_ongoing_requests': args.max_ongoing,
-                    'batch_policy': 'FIFO equal dense context/horizon; isolated ragged; row-budget splitting',
+                    'batch_policy': ('equal dense context/horizon anywhere in the batch'
+                                     if args.group_policy == 'shape' else 'FIFO equal dense context/horizon')
+                    + '; isolated ragged; row-budget splitting',
                     'pending_http_requests': self.pending, 'diagnostics': diagnostics}
 
         @app.post('/pooling')
@@ -258,14 +280,19 @@ def main():
                         help='Fresh directory for this owned Ray cluster')
     parser.add_argument('--max-requests', type=int, default=4)
     parser.add_argument('--batch-wait-ms', type=float, default=2.)
+    parser.add_argument('--row-cap', type=int, help='Rows per model call (default: the adapter execution row limit)')
+    parser.add_argument('--group-policy', choices=('adjacent', 'shape'), default='adjacent',
+                        help='shape groups equal context/horizon requests anywhere in a batch, not only neighbours')
     parser.add_argument('--max-ongoing', type=int, default=128)
     parser.add_argument('--ray-cpus', type=int, default=4)
     parser.add_argument('--trace-file', type=Path, help='Optional diagnostic call log; leave off for primary timing')
     args = parser.parse_args()
     if args.runtime_dir is None:
         parser.error('--runtime-dir is required for an owned fresh cluster')
-    if not 1 <= args.port <= 65535 or not 1 <= args.max_requests <= 4 or args.batch_wait_ms < 0:
-        parser.error('Use a valid port, 1-4 batch requests, and nonnegative batch wait')
+    if not 1 <= args.port <= 65535 or not 1 <= args.max_requests <= 16 or args.batch_wait_ms < 0:
+        parser.error('Use a valid port, 1-16 batch requests, and nonnegative batch wait')
+    if args.row_cap is not None and args.row_cap < 1:
+        parser.error('Use a positive row cap')
     if args.max_ongoing < args.max_requests or args.ray_cpus < 2:
         parser.error('max-ongoing must cover a batch; reserve at least two Ray CPUs')
     for key, value in {'VTSFM_TEST_PRECISION': 'fp32', 'VTSFM_PRECISION': 'fp32',

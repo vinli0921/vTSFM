@@ -119,3 +119,24 @@ def test_triton_export_is_opt_in_and_uses_a_distinct_repository(tmp_path, adapte
     assert f'string_value: "{artifact}"' in config
     with pytest.raises(ValueError, match='No Triton export geometry'):
         triton.build_model_repository(tmp_path / 'unsupported', adapter='moirai2', export_directory=artifact)
+
+
+def test_wide_engine_config_and_shape_groups(tmp_path):
+    from benchmarks.engines import triton
+
+    root = triton.build_model_repository(tmp_path / 'wide', adapter='toto2', max_requests=16, queue_delay_us=50000,
+                                         row_cap=32, group_by_shape=True)
+    config = (root / 'toto2' / 'config.pbtxt').read_text()
+    assert 'max_batch_size: 16' in config and 'max_queue_delay_microseconds: 50000' in config
+    assert 'key: "VTSFM_ROW_CAP" value { string_value: "32" }' in config
+    assert 'key: "VTSFM_GROUP_POLICY" value { string_value: "shape" }' in config
+    default = (triton.build_model_repository(tmp_path / 'default', adapter='toto2') / 'toto2' / 'config.pbtxt').read_text()
+    assert 'max_batch_size: 4' in default and 'max_queue_delay_microseconds: 2000' in default
+    assert 'VTSFM_ROW_CAP' not in default and 'VTSFM_GROUP_POLICY' not in default
+
+    a, b = (512, 24), (512, 48)
+    parsed = [{'index': i, 'key': key, 'rows': rows} for i, (key, rows) in
+              enumerate([(a, 1), (b, 1), (a, 2), (None, 2), (b, 3), (a, 2)])]
+    parsed.insert(3, None)
+    assert [[r['index'] for r in g] for g in triton._shape_groups(parsed, 4)] == [[0, 2], [1, 4], [3], [5]]
+    assert [[r['index'] for r in g] for g in triton._groups(parsed, 4)] == [[0], [1], [2], [3], [4], [5]]

@@ -49,6 +49,12 @@ def adapter():
     return SELECTED
 
 
+def _precision_label():
+    precision = os.environ.get('VTSFM_PRECISION', 'fp32')
+    tf32 = 'enabled' if os.environ.get('NVIDIA_TF32_OVERRIDE') == '1' else 'disabled'
+    return f'eager {precision.upper()}, TF32 {tf32}'
+
+
 def _policy(adapter):
     from vtsfm.adapters import get_adapter
     from vtsfm.admission import resolve_adapter_limits, resolve_cost
@@ -210,7 +216,7 @@ def _server(directory, monitor, adapter, *, limits=None):
         'command': command, 'adapter': adapter,
         'limits': json.loads(environment['VTSFM_FORECAST_LIMITS']),
         'model_id': selected.model_id, 'model_revision': selected.model_revision,
-        'precision': 'eager FP32, TF32 disabled',
+        'precision': _precision_label(),
         'attention': os.environ.get('VTSFM_MOIRAI_ATTENTION', 'upstream'),
     })
     label = f'{adapter}-admission-server'
@@ -401,7 +407,7 @@ def test_real_model_default_envelope_repeated_maximum_memory(adapter, gpu, tmp_p
         'packages': {name: importlib.metadata.version(name) for name in packages},
         'source_sha256': {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in sources},
-        'precision': 'eager FP32, TF32 disabled',
+        'precision': _precision_label(),
         'attention': os.environ.get('VTSFM_MOIRAI_ATTENTION', 'upstream'),
         'nvml_interval_seconds': .02, 'status': 'failed', 'profiles': [],
         'notes': ['NVML samples may miss brief peaks; allocator and device memory differ.',

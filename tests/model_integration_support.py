@@ -271,12 +271,29 @@ class NativeForecaster:
             },
         }
 
+        # Benchmark control only: give the official Toto model vTSFM's inference scaling shim (#74).
+        self.fast_scaling = adapter == 'toto2' and os.environ.get('VTSFM_BENCH_NATIVE_FAST_SCALING') == '1'
+        if self.fast_scaling:
+            from vtsfm.adapters.toto2 import fast_scaling
+
+            if set(fast_scaling.install()) != set(fast_scaling.PINNED_SCALE_SOURCES):
+                raise ValueError('The native fast scaling control requires both pinned scaling sources')
+        self._metadata['runtime']['fast_unit_scaling'] = 'stride-aware' if self.fast_scaling else '0'
+
         if adapter == 'toto2' and precision == 'bf16':
             self._metadata['runtime']['oversized_variate_sdpa'] = (
                 'efficient_or_math_for_cuda_bf16_singleton_batch_gt_65535')
 
     def predict_array(self, data):
         """Run official inference without materializing an intermediate JSON list."""
+        if getattr(self, 'fast_scaling', False):
+            from vtsfm.adapters.toto2.fast_scaling import fast_unit_scaling
+
+            with fast_unit_scaling(mode='stride-aware'):
+                return self._predict_array(data)
+        return self._predict_array(data)
+
+    def _predict_array(self, data):
         import numpy as np
         import torch
         from vtsfm.adapters.forecast import parse_request
