@@ -198,6 +198,29 @@ def test_moirai_horizon_fusion_stops_at_its_measured_limit(torch, tmp_path):
         ('batch', ['A', 'B'], 192), ('single', ['C'], 193), ('batch', ['D', 'E'], 256), ('batch', ['F', 'G'], 96)]
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
+
+
+def test_moirai_request_split_lifts_the_horizon_fusion_limit(torch, tmp_path, monkeypatch):
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import execute_scheduled, horizon_fusion_limit
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter('moirai2')
+    assert horizon_fusion_limit(spec, {}) == 192
+    assert horizon_fusion_limit(get_adapter('toto2'), {'VTSFM_MOIRAI_REQUEST_SPLIT': '1'}) == \
+        get_adapter('toto2').execution_capabilities.max_horizon
+    monkeypatch.setenv('VTSFM_MOIRAI_REQUEST_SPLIT', '1')
+    assert horizon_fusion_limit(spec) == spec.execution_capabilities.max_horizon
+    requests = [_request(torch, name, rows=1, horizon=horizon) for name, horizon in (('C', 193), ('D', 256), ('E', 1000))]
+    runtime = _Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 8, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=resolve_cost(spec), fuse_horizons=True))
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(event['kind'], event['request_ids'], event['horizon']) for event in events] == [
+        ('batch', ['C', 'D'], 256), ('single', ['E'], 1000)]
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
         assert result.shape[-1] == request.horizon
 
 
