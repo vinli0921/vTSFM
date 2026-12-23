@@ -789,6 +789,8 @@ def main():
                         help='Experimental (#151): vTSFM Moirai runs linear layers once per request in shared calls')
     parser.add_argument('--toto-request-split', action='store_true',
                         help='Experimental (#145): vTSFM Toto runs linear layers once per request in shared calls')
+    parser.add_argument('--toto-forecast-graph', nargs='+', metavar='SHAPE',
+                        help='vTSFM Toto CUDA graphs: ROWS CONTEXT HORIZON, fused, or dynamic (experimental)')
     parser.add_argument('--fuse-horizons', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_HORIZONS=1 (TimesFM and Toto whole forecasts)')
     parser.add_argument('--fuse-contexts', action='store_true',
@@ -948,8 +950,11 @@ def main():
                 directory = args.output / f'round-{number}-{engine}'
                 print(f'Starting {args.adapter} {engine} round {number}', flush=True)
                 try:
+                    graph = args.toto_forecast_graph
+                    if graph is not None:
+                        graph = graph[0] if graph in (['fused'], ['dynamic']) else tuple(map(int, graph))
                     server = run_http(args, engine, directory, monitor, cases, workloads,
-                                      spec.model_id, reference, number)
+                                      spec.model_id, reference, number, toto_forecast_graph=graph)
                 except Exception as error:
                     monitor.assert_idle()
                     server = dict(engine=engine, round=number, directory=directory.name, status='failed',
