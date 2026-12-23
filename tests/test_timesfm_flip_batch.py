@@ -418,12 +418,13 @@ def test_unequal_histories_must_pad_to_the_same_patch_count(runtime):
         runtime.execute(batch)
 
 
-def test_any_shape_split_linear_applies_only_to_fused_requests_on_the_a100(monkeypatch):
+def test_any_shape_split_linear_applies_only_to_fused_requests_on_probed_gpus(monkeypatch):
     supports = timesfm_runtime._supports_fused_any_shape
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: device)
     inputs = SimpleNamespace(shape=torch.Size((2, 389)), device=(8, 0), is_cuda=True, dtype=torch.float32)
     assert not timesfm_runtime._supports_split_linear(inputs, None, 84, (1, 1))
     assert supports(inputs, (1, 1))
     assert not supports(inputs, None) and not supports(inputs, (2,))
-    for change in (dict(device=(8, 6)), dict(is_cuda=False), dict(dtype=torch.bfloat16)):
+    assert supports(SimpleNamespace(**(vars(inputs) | dict(device=(8, 9)))), (1, 1))  # L40S
+    for change in (dict(device=(8, 6)), dict(device=(9, 0)), dict(is_cuda=False), dict(dtype=torch.bfloat16)):
         assert not supports(SimpleNamespace(**(vars(inputs) | change)), (1, 1))

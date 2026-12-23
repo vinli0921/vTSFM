@@ -242,12 +242,19 @@ _SPLIT_LINEAR_SHAPES = frozenset({
 })
 
 
+# GPUs whose fused split-linear forecasts matched official TimesFM run one series
+# at a time within 1e-4 on Azure-trace shapes (benchmarks/timesfm_trace_probe.py):
+# A100 (8.0) and L40S (8.9, Insomnia, max difference 3.1e-6). Add a capability
+# only after that probe passes on it.
+FUSED_ANY_SHAPE_CAPABILITIES = ((8, 0), (8, 9))
+
+
 def _supports_fused_any_shape(context, request_rows):
-    # Opt-in (VTSFM_FUSE_CONTEXTS=1): several fused requests at any geometry on the
-    # A100 in FP32. A lone request keeps the listed geometries below.
+    # Opt-in (VTSFM_FUSE_CONTEXTS=1): several fused requests at any geometry in FP32
+    # on a probed GPU. A lone request keeps the listed geometries below.
     return (request_rows is not None and len(request_rows) > 1
             and context.is_cuda and context.dtype == torch.float32
-            and torch.cuda.get_device_capability(context.device) == (8, 0))
+            and torch.cuda.get_device_capability(context.device) in FUSED_ANY_SHAPE_CAPABILITIES)
 
 
 def _supports_split_linear(context, observed, horizon, request_rows=None):
