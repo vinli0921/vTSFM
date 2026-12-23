@@ -55,7 +55,9 @@ def batch(lengths, horizon, call):
     for index, length in enumerate(lengths):
         channel = (index + call) % histories.shape[0]
         start = (index * 389 + call * 613 + 97) % (histories.shape[1] - length)
-        parts.append(prepare(None, f'r{index}', [histories[channel, start:start + length].tolist()], horizon, device=device))
+        # One key width per call, as context fusion gives; execute() trims to the longest history.
+        parts.append(prepare(None, f'r{index}', [histories[channel, start:start + length].tolist()], horizon,
+                             width=max(lengths), device=device))
     return plan(*parts)
 
 
@@ -130,7 +132,7 @@ with torch.inference_mode():
 
     # Eviction: add single-row C512 shapes with new horizons until more than the limit have been captured.
     eviction = {'calls': 0, 'mismatches': 0}
-    extra = DYNAMIC_GRAPH_LIMIT - len(SHAPES) + 4
+    extra = DYNAMIC_GRAPH_LIMIT - graph.snapshot()['resident_graphs'] + 4
     for offset in range(extra):
         for call in range(3):
             prepared = batch([512], 128 + offset, call)
