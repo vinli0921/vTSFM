@@ -6,7 +6,9 @@ from time import perf_counter
 import torch
 import torch.nn.functional as F
 
-from .graph_config import DYNAMIC_GRAPH_HITS, DYNAMIC_GRAPH_LIMIT, FUSED_GRAPH_SHAPES
+from .graph_config import (
+    DYNAMIC_GRAPH_BUSY_HITS, DYNAMIC_GRAPH_HITS, DYNAMIC_GRAPH_IDLE_SECONDS, DYNAMIC_GRAPH_LIMIT, FUSED_GRAPH_SHAPES,
+)
 from .spec import DECODE_BLOCK_SIZE
 
 
@@ -81,8 +83,11 @@ class TotoForecastGraph:
     inside the request that triggers it.
     """
 
-    def __init__(self, shape, dynamic_shape=None, limit=DYNAMIC_GRAPH_LIMIT):
+    def __init__(self, shape, dynamic_shape=None, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter):
         self.limit = limit
+        self.clock = clock
+        self.last_finished = None
+        self.deferred = 0
         self.dynamic = shape == 'dynamic'
         # Maps a call's (rows, width, horizon) to the graph shape that serves it.
         self.dynamic_shape = dynamic_shape
@@ -135,12 +140,16 @@ class TotoForecastGraph:
                     'reserved_delta_bytes': torch.cuda.memory_reserved(device) - reserved_before,
                 }
 
-    def _capture_dynamic(self, shape):
+    def _capture_dynamic(self, shape, idle):
         """Return a capture for this shape, or None while it should run eagerly."""
         capture = self.captures.pop(shape, None)
         if capture is None:
             self.hits[shape] = self.hits.get(shape, 0) + 1
             if shape in self.failed or self.hits[shape] <= DYNAMIC_GRAPH_HITS:
+                return None
+            if not idle and self.hits[shape] <= DYNAMIC_GRAPH_BUSY_HITS:
+                # Requests are waiting behind this call; capture this shape later.
+                self.deferred += 1
                 return None
             if len(self.captures) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
@@ -188,16 +197,25 @@ class TotoForecastGraph:
                     observed = torch.cat([observed, observed[-1:].expand(extra, -1)])
             else:
                 shape = (rows, width, horizon)
-            capture = self._capture_dynamic(shape) if self.dynamic else self.captures.get(shape)
+            if self.dynamic:
+                idle = self.last_finished is None or self.clock() - self.last_finished >= DYNAMIC_GRAPH_IDLE_SECONDS
+                capture = self._capture_dynamic(shape, idle)
+            else:
+                capture = self.captures.get(shape)
             if capture is None:
                 self.fallbacks += 1
                 return None
             output = capture.replay(context, observed)
             self.replays[shape] += 1
+            self.last_finished = self.clock()
             if output.shape[0] > rows or output.shape[-1] > horizon:
                 # Own compact storage instead of a view into the larger result.
                 output = output[:rows, :, :horizon].clone()
             return output
+
+    def finished(self):
+        """Record the end of an eager call, so the next call can tell whether the worker was idle."""
+        self.last_finished = self.clock()
 
     def snapshot(self):
         with self.lock:
@@ -209,7 +227,7 @@ class TotoForecastGraph:
             }
             if self.dynamic:
                 snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
-                                failed_captures=len(self.failed))
+                                failed_captures=len(self.failed), deferred_captures=self.deferred)
             return snapshot
 
     def close(self):

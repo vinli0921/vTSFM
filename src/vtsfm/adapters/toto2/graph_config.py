@@ -13,12 +13,18 @@ FUSED_GRAPH_SHAPES = tuple((rows, 2048, 96) for rows in range(1, FUSED_GRAPH_SLO
 # shape once it has been seen this many times, and keep at most this many graphs.
 DYNAMIC_GRAPH_HITS = 2
 DYNAMIC_GRAPH_LIMIT = 32
+# A capture delays the request that triggers it and everything queued behind it.
+# Capture when the worker had been idle this long before the call (nothing was
+# waiting), or once a shape is hot enough to be worth the delay under load.
+DYNAMIC_GRAPH_IDLE_SECONDS = 0.02
+DYNAMIC_GRAPH_BUSY_HITS = 8
 DYNAMIC_GRAPH_LIMIT_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_LIMIT'
 # Rounding a call up to a shared graph adds tokens (rows x patches). Replays on an
 # L40S took about 6 ms plus 0.03 ms per token against about 31 ms for an eager call,
-# so small graphs round freely and larger ones may grow by at most this ratio.
+# so small graphs round freely and larger ones may grow by at most this ratio
+# (16 rows for an 11-row call of about 800 tokens replayed slower than eager).
 DYNAMIC_GRAPH_FREE_TOKENS = 384
-DYNAMIC_GRAPH_TOKEN_RATIO = 1.5
+DYNAMIC_GRAPH_TOKEN_RATIO = 1.25
 NAMED_GRAPH_MODES = ('fused', 'dynamic')
 
 

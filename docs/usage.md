@@ -245,7 +245,10 @@ The worker captures one graph at startup and runs other shapes eagerly.
 Experimental: `--toto-forecast-graph dynamic` captures graphs while serving
 instead of at startup. A call shape (rows, context width, horizon) runs
 eagerly twice, then the third call captures its graph inside that request,
-which adds the capture time to that one request. Nearby shapes share a graph
+which adds the capture time to that one request. While calls arrive back
+to back (the worker was idle for less than 20 ms before the call), the
+capture waits for an idle moment or for the shape's ninth call, so that
+queued requests do not wait behind it. Nearby shapes share a graph
 so that captures repeat: rows round up to a power of two (the extra rows
 repeat the last series and are dropped), and the width pads to a whole
 32-point patch. With `VTSFM_FUSE_CONTEXTS=1` the width also rounds up to a
