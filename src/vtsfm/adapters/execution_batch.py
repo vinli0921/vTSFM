@@ -3,7 +3,6 @@
 from dataclasses import replace
 from itertools import groupby
 import json
-import os
 from pathlib import Path
 
 import torch
@@ -22,19 +21,6 @@ HORIZON_FUSION_ADAPTERS = ('timesfm25', 'toto2', 'moirai2')
 # shapes. Native calls with more equal-length rows first left the 1e-4 gate at step 197,
 # inside block 193-256. No compared step up to 192 did.
 HORIZON_FUSION_LIMITS = {'moirai2': 192}
-# With this option the Moirai runtime runs its linear layers once per request,
-# so a shared call matches each request alone at every step (#151) and the
-# limit above no longer applies.
-HORIZON_FUSION_EXACT_ENV = {'moirai2': 'VTSFM_MOIRAI_REQUEST_SPLIT'}
-
-
-def horizon_fusion_limit(spec, environment=None):
-    """Return the longest horizon block this adapter may fuse."""
-    environment = os.environ if environment is None else environment
-    exact = HORIZON_FUSION_EXACT_ENV.get(spec.name)
-    if exact is not None and environment.get(exact, '0') == '1':
-        return spec.execution_capabilities.max_horizon
-    return HORIZON_FUSION_LIMITS.get(spec.name, spec.execution_capabilities.max_horizon)
 
 
 def _require_fp32(name, environment):
@@ -130,7 +116,7 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         return _width_bucket(width, capabilities.max_context, patch) if fuse_contexts else width
 
     block = capabilities.output_block_size if fuse_horizons else None
-    fused_limit = horizon_fusion_limit(spec)
+    fused_limit = HORIZON_FUSION_LIMITS.get(spec.name, capabilities.max_horizon)
 
     def bucket(horizon):
         # Horizons in one output block may share a call. For Toto the decoded patch
