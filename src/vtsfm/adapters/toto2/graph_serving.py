@@ -80,8 +80,10 @@ class TotoForecastGraph:
     inside the request that triggers it.
     """
 
-    def __init__(self, shape):
+    def __init__(self, shape, dynamic_shape=None):
         self.dynamic = shape == 'dynamic'
+        # Maps a call's (rows, width, horizon) to the graph shape that serves it.
+        self.dynamic_shape = dynamic_shape
         self.shape = None if shape in ('fused', 'dynamic') else shape
         fixed = () if self.dynamic else FUSED_GRAPH_SHAPES if shape == 'fused' else (shape,)
         self.replays = dict.fromkeys(fixed, 0)
@@ -165,20 +167,32 @@ class TotoForecastGraph:
         with self.lock:
             if self.runtime is None:
                 raise RuntimeError('Toto CUDA graph was not initialized by the forecast worker')
+            rows, width = context.shape
             if self.dynamic:
-                # The runtime left-pads to a whole patch with unobserved zeros anyway.
-                # Doing it here gives nearby widths one graph and the same model inputs.
-                left = -context.shape[-1] % self.runtime.model.config.patch_size
-                if left:
-                    context = F.pad(context, (left, 0))
-                    observed = F.pad(observed, (left, 0), value=False)
-            shape = (*context.shape, horizon)
+                # Nearby shapes share a graph: left-pad with unobserved zeros, which the
+                # runtime does up to a whole patch anyway, and repeat the last series.
+                patch = self.runtime.model.config.patch_size
+                shape = (rows, -(-width // patch) * patch, horizon)
+                if self.dynamic_shape is not None:
+                    shape = self.dynamic_shape(*shape)
+                if shape[1] > width:
+                    context = F.pad(context, (shape[1] - width, 0))
+                    observed = F.pad(observed, (shape[1] - width, 0), value=False)
+                if shape[0] > rows:
+                    extra = shape[0] - rows
+                    context = torch.cat([context, context[-1:].expand(extra, -1)])
+                    observed = torch.cat([observed, observed[-1:].expand(extra, -1)])
+            else:
+                shape = (rows, width, horizon)
             capture = self._capture_dynamic(shape) if self.dynamic else self.captures.get(shape)
             if capture is None:
                 self.fallbacks += 1
                 return None
             output = capture.replay(context, observed)
             self.replays[shape] += 1
+            if output.shape[0] > rows or output.shape[-1] > horizon:
+                # Own compact storage instead of a view into the larger result.
+                output = output[:rows, :, :horizon].clone()
             return output
 
     def snapshot(self):

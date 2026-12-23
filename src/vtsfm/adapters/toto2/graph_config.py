@@ -58,3 +58,29 @@ def validate_graph_shape(shape, limits):
 def validate_graph_execution(precision, execution):
     if precision not in (None, 'fp32') or execution != 'eager':
         raise ValueError('Toto CUDA graph replay requires eager FP32 forecasts')
+
+
+def _power_of_two(value):
+    return 1 << (value - 1).bit_length()
+
+
+def dynamic_graph_shape(rows, width, horizon, limits, *, fuse_contexts=False, fuse_horizons=False):
+    """Return the (rows, width, horizon) graph that serves this call in dynamic mode.
+
+    Nearby call shapes share one graph so that captures repeat. Rows round up
+    to a power of two (extra rows repeat the last series and are dropped).
+    With context fusion on, the width rounds up to a power of two with
+    unobserved left padding, as fused calls already do. With horizon fusion on,
+    a single-block horizon rounds up to a power-of-two number of 32-step
+    patches and the output keeps its own steps. A rounded shape must fit the
+    model-call work limit; otherwise the call keeps its own dimensions.
+    """
+    width = -(-width // 32) * 32  # The runtime pads to a whole patch anyway.
+    wide = min(_power_of_two(width), limits.max_context) if fuse_contexts else width
+    block = 768  # DECODE_BLOCK_SIZE; longer horizons decode in several passes.
+    long = min(_power_of_two(-(-horizon // 32)) * 32, block) if fuse_horizons and horizon <= block else horizon
+    many = min(_power_of_two(rows), limits.max_execution_rows)
+    for shape in ((many, wide, long), (rows, wide, long), (many, width, horizon)):
+        if shape[0] >= rows and limits.execution_row_cap(forecast_cost(1, shape[1], shape[2]).work_units) >= shape[0]:
+            return shape
+    return rows, width, horizon
