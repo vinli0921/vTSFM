@@ -198,6 +198,7 @@ def test_moirai_horizon_fusion_stops_at_its_measured_limit(torch, tmp_path):
         ('batch', ['A', 'B'], 192), ('single', ['C'], 193), ('batch', ['D', 'E'], 256), ('batch', ['F', 'G'], 96)]
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
+        assert result.shape[-1] == request.horizon
 
 
 def test_moirai_request_split_lifts_the_horizon_fusion_limit(torch, tmp_path, monkeypatch):
