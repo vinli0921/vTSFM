@@ -72,21 +72,32 @@ with torch.inference_mode():
             for count in COUNTS:
                 requests = [request(i, width, short if i % 2 == 0 else long) for i in range(count)]
                 alone = [schedule([r], trace)[0][0] for r in requests]
+                # The same request alone at the call's padded horizon, cut back to its own: separates drift from
+                # the shared call itself from drift caused by forecasting further than the request asked for.
+                padded = [schedule([SimpleNamespace(**{**vars(r), 'horizon': long})], trace)[0][0][..., :r.horizon]
+                          for r in requests]
                 fused, events = schedule(requests, trace)
                 diffs = []
                 first = None
                 failing = 0
-                for result, reference in zip(fused, alone, strict=True):
+                failing_horizons = []
+                padded_diffs = []
+                padded_vs_fused = []
+                for r, result, reference, pad in zip(requests, fused, alone, padded, strict=True):
                     assert result.shape == reference.shape, (result.shape, reference.shape)
                     ratio = ((result - reference).abs() / (1e-4 + 1e-4 * reference.abs())).reshape(-1, result.shape[-1]).amax(0)
                     bad = torch.nonzero(ratio > 1).flatten()
                     failing += bool(len(bad))
                     if len(bad):
+                        failing_horizons.append(r.horizon)
                         first = int(bad[0]) + 1 if first is None else min(first, int(bad[0]) + 1)
                     diffs.append(float((result - reference).abs().max()))
+                    padded_diffs.append(float((pad - reference).abs().max()))
+                    padded_vs_fused.append(float((result - pad).abs().max()))
                 case = {'width': width, 'horizons': [short, long], 'requests': count, 'max_abs': max(diffs),
                         'exact': all(torch.equal(a, b) for a, b in zip(fused, alone)), 'first_failing_step': first,
-                        'requests_failing': failing,
+                        'requests_failing': failing, 'failing_horizons': failing_horizons,
+                        'padded_alone_vs_alone_max_abs': max(padded_diffs), 'fused_vs_padded_alone_max_abs': max(padded_vs_fused),
                         'calls': [(e['kind'], len(e['request_ids']), e['horizon']) for e in events]}
                 results['cases'].append(case)
                 print(json.dumps(case), flush=True)
