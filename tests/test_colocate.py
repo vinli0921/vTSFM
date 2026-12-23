@@ -140,6 +140,7 @@ def test_gpu_lease_gives_each_runner_the_socket_and_its_target(tmp_path):
     (lambda c: c.update(total_rates=[20, 20]), 'unique positive'),
     (lambda c: c.update(gpu_lease=dict(targets_ms=dict(toto2=67))), 'every model'),
     (lambda c: c.update(gpu_lease=dict(targets_ms=dict(toto2=67, moirai2=0))), 'every model'),
+    (lambda c: c['models']['toto2'].update(env={'CUDA_MPS_ACTIVE_THREAD_PERCENTAGE': 40}), 'string values'),
 ])
 def test_coordinator_refuses_bad_configs(tmp_path, change, error):
     config = _config(tmp_path)
@@ -189,3 +190,26 @@ def test_report_counts_misses_and_cost(tmp_path):
     assert row['cost_per_million'][5.] == pytest.approx(3.6 / (.4 * 3600) * 1e6)
     text = colocate_report.render(config, rows, {'toto2': .1, 'moirai2': .05}, 3.6, targets=(5.,))
     assert '| vtsfm-whole-wide | 2 | 50% | 50% | 50% | 0.4 |' in text
+
+
+def test_each_runner_gets_only_its_own_extra_env(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config['models']['toto2']['reference_dir'] = '/refs/t'
+    config['models']['toto2']['env'] = {'CUDA_MPS_ACTIVE_THREAD_PERCENTAGE': '40'}
+    started = {}
+
+    class Child:
+        returncode = 0
+
+        def __init__(self, command, env, **_):
+            started[command[0]] = env
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(colocate.subprocess, 'Popen', Child)
+    monkeypatch.setattr(colocate.subprocess, 'check_output', lambda *a, **k: 'abc\n')
+    monkeypatch.delenv('CUDA_MPS_ACTIVE_THREAD_PERCENTAGE', raising=False)
+    colocate.main([str(_write(tmp_path / 'c.json', config))])
+    assert started['/t/python']['CUDA_MPS_ACTIVE_THREAD_PERCENTAGE'] == '40'
+    assert 'CUDA_MPS_ACTIVE_THREAD_PERCENTAGE' not in started['/m/python']

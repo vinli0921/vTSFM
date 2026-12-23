@@ -25,6 +25,10 @@ at a time on the idle GPU.
 Experimental: `"gpu_lease": {"targets_ms": {"toto2": 67, "moirai2": 39}, "holders": 1}`
 starts a vtsfm.gpu_lease coordinator for the run, so the vTSFM engines take
 turns on the GPU earliest deadline first. Baseline engines ignore it.
+
+A model may carry `"env": {"CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": "40"}`: extra environment for that
+model's runner and the servers it starts, e.g. a per-model MPS thread share when the run starts an MPS
+daemon (see VTSFM_BENCH_OWN_MPS in run.py). References are made without it.
 """
 
 import argparse
@@ -58,6 +62,10 @@ def load_config(path):
         targets = lease.get('targets_ms') or {}
         if set(targets) != set(models) or any(not float(target) > 0 for target in targets.values()):
             raise ValueError('gpu_lease.targets_ms needs a positive target for every model')
+    for name, model in models.items():
+        extra = model.get('env') or {}
+        if not isinstance(extra, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in extra.items()):
+            raise ValueError(f'{name}.env must map names to string values')
     if not 0 < float(config.get('duration_s', 30)):
         raise ValueError('duration_s must be positive')
     return config
@@ -162,7 +170,8 @@ def main(argv=None):
             summary['models'][name] = dict(command=command, rates=model_rates(config['total_rates'], float(model['share']))
                                            if config.get('total_rates') else None)
             logs[name] = open(output / f'{name}.log', 'wb')
-            children[name] = subprocess.Popen(command, cwd=ROOT, env=env, stdout=logs[name], stderr=subprocess.STDOUT)
+            children[name] = subprocess.Popen(command, cwd=ROOT, env={**env, **(model.get('env') or {})},
+                                              stdout=logs[name], stderr=subprocess.STDOUT)
         save()
         while any(child.poll() is None for child in children.values()):
             failed = [name for name, child in children.items() if child.poll() not in (None, 0)]
