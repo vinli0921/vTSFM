@@ -16,17 +16,25 @@ It also records vTSFM's own single-request forecast against native, and fused vs
 Run on an idle A100 in .venv-timesfm25 with PYTHONPATH=src:tests:. (FP32, TF32 off):
   python timesfm_trace_probe.py out.json AzureLLMInferenceTrace_conv.csv [rows=300] [window=16]
 """
-import json, os, sys, time
+import json
+import os
+import sys
+import time
 
 os.environ.setdefault('VTSFM_PRECISION', 'fp32')
 os.environ.setdefault('NVIDIA_TF32_OVERRIDE', '0')
 
 import csv
+from pathlib import Path
+
+from huggingface_hub import snapshot_download
 import numpy as np
+from safetensors.torch import load_file
 import torch
 
 from model_integration_support import NativeForecaster, QUANTILES
 from vtsfm.adapters.timesfm25.runtime import TimesFMRuntime
+from vtsfm.adapters.timesfm25.spec import MODEL_ID, MODEL_REVISION
 
 out_path, trace_path = sys.argv[1], sys.argv[2]
 count = int(sys.argv[3]) if len(sys.argv) > 3 else 300
@@ -52,7 +60,12 @@ def series(index, length):
     return values.astype(np.float32)
 
 
+# TimesFMRuntime builds the architecture only; the serving worker loads the weights. Load the
+# pinned checkpoint and move the model to the GPU, as benchmarks/timesfm_full_graph.py does.
 runtime = TimesFMRuntime({})
+checkpoint = snapshot_download(MODEL_ID, revision=MODEL_REVISION, allow_patterns=['config.json', 'model.safetensors'])
+runtime.model.load_state_dict(load_file(str(Path(checkpoint) / 'model.safetensors')))
+runtime.model.cuda().float().eval()
 assert runtime.precision == 'fp32', runtime.precision
 assert runtime.flip_layout == 'split-linear' and runtime._split_linear_rows is not None, runtime.flip_layout
 native = NativeForecaster('timesfm25')
