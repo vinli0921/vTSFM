@@ -52,6 +52,8 @@ if variant == 'unitscale0':
     os.environ['VTSFM_TOTO_FAST_UNIT_SCALING'] = '0'
 if variant == 'whole':
     os.environ['VTSFM_TOTO_COMPILE_SCOPE'] = 'whole'
+if variant in ('compile', 'whole'):
+    os.environ['TRITON_DEFAULT_FP_FUSION'] = '0'  # the CLI sets this for compiled forecasts
 
 from pathlib import Path  # noqa: E402 (settings must be in the environment before the runtime loads)
 
