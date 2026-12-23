@@ -9,18 +9,23 @@ GRAPH_SCALING_MODE = 'stride-aware'
 FUSED_GRAPH_SLOTS = 4
 FUSED_GRAPH_ROWS = DEFAULT_LIMITS.max_execution_rows
 FUSED_GRAPH_SHAPES = tuple((rows, 2048, 96) for rows in range(1, FUSED_GRAPH_SLOTS + 1))
+# Experimental 'dynamic' mode: capture a graph for a [rows, width] x horizon call
+# shape once it has been seen this many times, and keep at most this many graphs.
+DYNAMIC_GRAPH_HITS = 2
+DYNAMIC_GRAPH_LIMIT = 16
+NAMED_GRAPH_MODES = ('fused', 'dynamic')
 
 
 def parse_graph_shape(value):
     if value is None:
         return None
     if isinstance(value, str):
-        if value == 'fused':
+        if value in NAMED_GRAPH_MODES:
             return value
         try:
             value = tuple(int(part) for part in value.split(','))
         except ValueError as error:
-            raise ValueError(f'{GRAPH_SHAPE_ENV} must be ROWS,CONTEXT,HORIZON or fused') from error
+            raise ValueError(f'{GRAPH_SHAPE_ENV} must be ROWS,CONTEXT,HORIZON, fused or dynamic') from error
     if (not isinstance(value, (tuple, list)) or len(value) != 3
             or any(type(dim) is not int or dim < 1 for dim in value)):
         raise ValueError('Toto graph shape must contain three positive integers (ROWS CONTEXT HORIZON)')
@@ -33,6 +38,9 @@ def validate_graph_shape(shape, limits):
     for field in fields(DEFAULT_LIMITS):
         if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
             raise ValueError(f'Toto CUDA graphs require the default numerical admission ceiling ({field.name})')
+    if shape == 'dynamic':
+        # Shapes are captured as they arrive; each one already passed admission.
+        return
     if shape == 'fused':
         # Four independent requests can each supply one row of the largest capture.
         rows, width, horizon = FUSED_GRAPH_SHAPES[-1]
