@@ -474,3 +474,25 @@ def test_scaling_options_change_only_their_own_arms(tmp_path, monkeypatch, share
                                toto_unit_scaling='0' if shared else None)
     assert 'VTSFM_BENCH_NATIVE_FAST_SCALING' not in env and 'native_fast_scaling' not in settings
     assert env.get('VTSFM_TOTO_FAST_UNIT_SCALING') == ('0' if shared else None)
+
+
+def test_own_mps_server_is_not_foreign_only_when_opted_in(monkeypatch, tmp_path):
+    import os
+    from types import SimpleNamespace
+
+    from benchmarks.engines import run
+
+    proc = tmp_path / 'proc'
+    for pid, program in ((41, b'/usr/bin/nvidia-cuda-mps-server'), (42, b'python3')):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / 'cmdline').write_bytes(program + b'\0-x\0')
+    real_path = run.Path
+    monkeypatch.setattr(run, 'Path', lambda value: real_path(proc) if value == '/proc' else real_path(value))
+    nvml = SimpleNamespace(nvmlDeviceGetComputeRunningProcesses=lambda gpu: [SimpleNamespace(pid=41), SimpleNamespace(pid=42)],
+                           nvmlDeviceGetGraphicsRunningProcesses=lambda gpu: [], NVMLError_NotSupported=RuntimeError)
+    monkeypatch.delenv('VTSFM_BENCH_OWN_MPS', raising=False)
+    assert run._gpu_pids(nvml, 0) == [41, 42]
+    monkeypatch.setenv('VTSFM_BENCH_OWN_MPS', '1')
+    assert run._gpu_pids(nvml, 0) == [42]
+    monkeypatch.setattr(os, 'getuid', lambda: -1)  # another user's server still counts
+    assert run._gpu_pids(nvml, 0) == [41, 42]

@@ -103,7 +103,30 @@ def _gpu_pids(nvml, gpu):
         processes.extend(nvml.nvmlDeviceGetGraphicsRunningProcesses(gpu))
     except nvml.NVMLError_NotSupported:
         pass
-    return sorted({p.pid for p in processes})
+    return sorted({p.pid for p in processes} - set(_own_mps_servers()))
+
+
+def _own_mps_servers():
+    """PIDs of an MPS server owned by this user, when VTSFM_BENCH_OWN_MPS=1 says the run started one.
+
+    Under MPS every client's work runs inside nvidia-cuda-mps-server, so NVML lists that server on the GPU.
+    It is not a foreign workload only when this user's own job started it; anyone else's server still counts.
+    """
+    if os.environ.get('VTSFM_BENCH_OWN_MPS') != '1':
+        return []
+    found = []
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            # comm is cut to 15 characters, so read the full program name from cmdline.
+            program = (entry / 'cmdline').read_bytes().split(b'\0', 1)[0]
+            owner = entry.stat().st_uid
+        except OSError:
+            continue
+        if os.path.basename(program) == b'nvidia-cuda-mps-server' and owner == os.getuid():
+            found.append(int(entry.name))
+    return found
 
 
 class PeerMonitor:
