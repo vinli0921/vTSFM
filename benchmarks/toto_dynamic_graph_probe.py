@@ -9,6 +9,7 @@ growth per resident graph, an eviction pass with more than DYNAMIC_GRAPH_LIMIT s
 Run on an idle GPU in .venv-toto2 with PYTHONPATH=src:tests:.:
   python benchmarks/toto_dynamic_graph_probe.py out.json data.npz
 """
+from dataclasses import replace
 import json
 import os
 import sys
@@ -28,7 +29,7 @@ from test_toto_runtime import plan, prepare  # noqa: E402
 from vtsfm.adapters.toto2.graph_config import DYNAMIC_GRAPH_LIMIT  # noqa: E402
 from vtsfm.adapters.toto2.graph_serving import TotoForecastGraph  # noqa: E402
 from vtsfm.adapters.toto2.runtime import TotoRuntime  # noqa: E402
-from vtsfm.adapters.toto2.spec import MODEL_ID, MODEL_REVISION  # noqa: E402
+from vtsfm.adapters.toto2.spec import MODEL_ID, MODEL_REVISION, TOTO2  # noqa: E402
 
 # (history length per single-row request, horizon). Ragged calls and widths that are not whole patches
 # exercise the left padding in try_forecast; the last two run more than one 768-step decode block.
@@ -47,6 +48,8 @@ runtime.model.load_state_dict(load_file(str(directory / 'model.safetensors')), s
 runtime.model.cuda().eval()
 histories = np.asarray(np.load(data_path)['series'], dtype=np.float64)
 device = torch.device('cuda')
+# Context fusion marks prepared requests ragged; execute() accepts that flag.
+RAGGED = replace(TOTO2.execution_capabilities, supports_ragged_batching=True)
 print('tf32', torch.backends.cuda.matmul.allow_tf32, torch.cuda.get_device_name(0), flush=True)
 
 
@@ -57,7 +60,7 @@ def batch(lengths, horizon, call):
         start = (index * 389 + call * 613 + 97) % (histories.shape[1] - length)
         # One key width per call, as context fusion gives; execute() trims to the longest history.
         parts.append(prepare(None, f'r{index}', [histories[channel, start:start + length].tolist()], horizon,
-                             width=max(lengths), device=device))
+                             width=max(lengths), device=device, capabilities=RAGGED))
     return plan(*parts)
 
 
