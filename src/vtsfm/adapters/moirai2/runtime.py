@@ -14,6 +14,10 @@ from vtsfm.stepping import CONTINUOUS_ENV
 from .spec import FORECAST_SETTINGS, MIXED_GRAPH_HORIZON, MODEL_ID, MODEL_REVISION, MOIRAI2, resolve_attention_config
 
 
+# Experimental (#151): run linear layers once per fused request.
+REQUEST_SPLIT_ENV = 'VTSFM_MOIRAI_REQUEST_SPLIT'
+
+
 class _InferenceMoiraiForecast(Moirai2Forecast):
     def save_hyperparameters(self, *args, **kwargs):
         # Pass the constructor frame directly so Lightning 2.6.6 collects the
@@ -44,6 +48,13 @@ class MoiraiRuntime:
             from .attention import install_univariate_attention
 
             install_univariate_attention(self.model)
+        self.request_split = None
+        if os.environ.get(REQUEST_SPLIT_ENV, '0') == '1':
+            if mode != 'eager' or self.precision != 'fp32':
+                raise ValueError(f'{REQUEST_SPLIT_ENV}=1 requires eager FP32 execution')
+            from vtsfm.adapters.request_split import RequestSplitLinear
+
+            self.request_split = RequestSplitLinear(self.model)
         if mode == 'compile':
             compile_model(self.model)
         # Store (key, runner, previous) together. Keep only (key, runner)
@@ -111,6 +122,11 @@ class MoiraiRuntime:
                 parts.append(self._forecast_by_length(
                     context[rows], observed[rows], padding[rows], horizon, lengths[rows]))
             quantiles = torch.cat(parts)
+        elif self.request_split is not None and len(batch.requests) > 1 and len(set(lengths)) == 1:
+            # Experimental: each request's linear layers see its own row count,
+            # so a shared call rounds like the same request alone (#151).
+            with self.request_split.rows(len(request.context_lengths) for request in batch.requests):
+                quantiles = self._forecast_by_length(context, observed, padding, horizon, lengths)
         else:
             quantiles = self._forecast_by_length(context, observed, padding, horizon, lengths)
         channels = [FORECAST_SETTINGS.quantiles.index(level) for level in key.quantile_levels]
