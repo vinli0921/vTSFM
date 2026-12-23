@@ -296,5 +296,7 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
     assert snapshot['dynamic'] and snapshot['resident_graphs'] == 1 and snapshot['evictions'] == 2
     assert snapshot['failed_captures'] == 1 and snapshot['capture_attempts'] == 4
     assert snapshot['graph_replays'] == 4 and snapshot['replays_by_shape']['2x64x96'] == 2
+    # An evicted shape runs eagerly again before it is recaptured.
+    assert call(2, 64) is None and owner.snapshot()['capture_attempts'] == 4
     owner.close()
     assert len(closed) == 3

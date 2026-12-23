@@ -142,6 +142,9 @@ class TotoForecastGraph:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.captures))
                 self.captures.pop(oldest).close()
+                # An evicted shape needs DYNAMIC_GRAPH_HITS eager calls again, so
+                # more hot shapes than the limit do not recapture on every call.
+                self.hits.pop(oldest, None)
                 self.evictions += 1
             self.capture_attempts += 1
             started = perf_counter()
