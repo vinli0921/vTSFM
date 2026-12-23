@@ -119,7 +119,8 @@ normalizes each history after left-padding it with masked zeros to the next
 patch, so a shorter member padded to the widest member gets the same values,
 mask and statistics as it would alone; wider buckets would change them. With
 this option, fused TimesFM requests use the split-linear layout at any
-geometry on probed GPUs (`FUSED_ANY_SHAPE_CAPABILITIES`: A100 and L40S), not
+geometry on the GPUs in `FUSED_ANY_SHAPE_CAPABILITIES` (the A100, and the L40S
+after its probe passed), not
 only the shapes listed in the runtime, so requests
 with different trace-sized shapes can share one decode.
 

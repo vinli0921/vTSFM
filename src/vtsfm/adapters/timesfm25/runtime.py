@@ -242,10 +242,11 @@ _SPLIT_LINEAR_SHAPES = frozenset({
 })
 
 
-# GPUs whose fused split-linear forecasts matched official TimesFM run one series
-# at a time within 1e-4 on Azure-trace shapes (benchmarks/timesfm_trace_probe.py):
-# A100 (8.0) and L40S (8.9, Insomnia, max difference 3.1e-6). Add a capability
-# only after that probe passes on it.
+# GPUs allowed to run fused split-linear forecasts at any geometry. 8.0 (A100) is the
+# reference GPU this path was written for; its native trace-shape probe
+# (benchmarks/timesfm_trace_probe.py) is still pending in #155. 8.9 (L40S) matched
+# official TimesFM run one series at a time within 1e-4 on that probe (Insomnia,
+# max difference 3.1e-6). Add a capability only after the probe passes on it.
 FUSED_ANY_SHAPE_CAPABILITIES = ((8, 0), (8, 9))
 
 
