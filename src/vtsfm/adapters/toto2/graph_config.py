@@ -12,7 +12,13 @@ FUSED_GRAPH_SHAPES = tuple((rows, 2048, 96) for rows in range(1, FUSED_GRAPH_SLO
 # Experimental 'dynamic' mode: capture a graph for a [rows, width] x horizon call
 # shape once it has been seen this many times, and keep at most this many graphs.
 DYNAMIC_GRAPH_HITS = 2
-DYNAMIC_GRAPH_LIMIT = 16
+DYNAMIC_GRAPH_LIMIT = 32
+DYNAMIC_GRAPH_LIMIT_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_LIMIT'
+# Rounding a call up to a shared graph adds tokens (rows x patches). Replays on an
+# L40S took about 6 ms plus 0.03 ms per token against about 31 ms for an eager call,
+# so small graphs round freely and larger ones may grow by at most this ratio.
+DYNAMIC_GRAPH_FREE_TOKENS = 384
+DYNAMIC_GRAPH_TOKEN_RATIO = 1.5
 NAMED_GRAPH_MODES = ('fused', 'dynamic')
 
 
@@ -73,14 +79,33 @@ def dynamic_graph_shape(rows, width, horizon, limits, *, fuse_contexts=False, fu
     unobserved left padding, as fused calls already do. With horizon fusion on,
     a single-block horizon rounds up to a power-of-two number of 32-step
     patches and the output keeps its own steps. A rounded shape must fit the
-    model-call work limit; otherwise the call keeps its own dimensions.
+    model-call work limit and stay within the token budget above, because
+    past that the extra compute outweighs the saved kernel launches; otherwise
+    the call keeps more of its own dimensions.
     """
     width = -(-width // 32) * 32  # The runtime pads to a whole patch anyway.
     wide = min(_power_of_two(width), limits.max_context) if fuse_contexts else width
     block = 768  # DECODE_BLOCK_SIZE; longer horizons decode in several passes.
     long = min(_power_of_two(-(-horizon // 32)) * 32, block) if fuse_horizons and horizon <= block else horizon
     many = min(_power_of_two(rows), limits.max_execution_rows)
-    for shape in ((many, wide, long), (rows, wide, long), (many, width, horizon)):
-        if shape[0] >= rows and limits.execution_row_cap(forecast_cost(1, shape[1], shape[2]).work_units) >= shape[0]:
+    def tokens(rows, width, horizon):
+        return rows * (width // 32 + min(-(-horizon // 32), 24))
+
+    budget = max(DYNAMIC_GRAPH_FREE_TOKENS, DYNAMIC_GRAPH_TOKEN_RATIO * tokens(rows, width, horizon))
+    # Try the most widely shared shape first, then give up the costlier roundings.
+    for shape in ((many, wide, long), (many, width, long), (rows, wide, long), (many, wide, horizon),
+                  (many, width, horizon), (rows, width, long), (rows, wide, horizon)):
+        work = forecast_cost(1, shape[1], shape[2]).work_units
+        if limits.execution_row_cap(work) >= shape[0] and tokens(*shape) <= budget:
             return shape
     return rows, width, horizon
+
+
+def dynamic_graph_limit(environment):
+    """Return how many graphs dynamic mode keeps resident (1 to 64)."""
+    value = environment.get(DYNAMIC_GRAPH_LIMIT_ENV)
+    if value is None:
+        return DYNAMIC_GRAPH_LIMIT
+    if not value.isdigit() or not 1 <= int(value) <= 64:
+        raise ValueError(f'{DYNAMIC_GRAPH_LIMIT_ENV} must be an integer from 1 to 64')
+    return int(value)
