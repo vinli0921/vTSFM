@@ -253,7 +253,8 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
     closed, seen = [], []
 
     class Capture:
-        def __init__(self, runtime, device, shape):
+        def __init__(self, runtime, device, shape, warmups=3):
+            assert warmups == 1
             if shape[0] == 9:
                 raise torch.OutOfMemoryError('capture')
             self.shape = shape
@@ -266,12 +267,11 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
             closed.append(self.shape)
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
-    monkeypatch.setattr(graph_serving, 'DYNAMIC_GRAPH_LIMIT', 2)
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
     parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
     runtime = SimpleNamespace(model=SimpleNamespace(
         parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
-    owner = graph_serving.TotoForecastGraph('dynamic')
+    owner = graph_serving.TotoForecastGraph('dynamic', limit=2)
     with pytest.raises(RuntimeError, match='not initialized'):
         owner.try_forecast(torch.zeros(1, 64), torch.ones(1, 64, dtype=torch.bool), 96)
     owner.warm(runtime)
@@ -317,10 +317,16 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit():
     assert dynamic_graph_shape(16, 8192, 900, DEFAULT_LIMITS, **fused)[1:] == (8192, 900)  # Multi-block stays exact.
     # A rounded shape that exceeds the model-call work limit keeps more of its own dimensions.
     tight = replace(DEFAULT_LIMITS, max_execution_work=3 * forecast_cost(1, 1024, 128).work_units)
-    assert dynamic_graph_shape(3, 700, 100, tight, **fused) == (3, 1024, 128)
+    assert dynamic_graph_shape(3, 700, 100, tight, **fused) == (4, 704, 128)
+    # Past the free token budget a shape grows by at most half, so the width keeps its patches.
+    assert dynamic_graph_shape(6, 3000, 336, DEFAULT_LIMITS, **fused) == (8, 3008, 512)
+    from vtsfm.adapters.toto2.graph_config import DYNAMIC_GRAPH_LIMIT_ENV, dynamic_graph_limit
+    assert dynamic_graph_limit({}) == 32 and dynamic_graph_limit({DYNAMIC_GRAPH_LIMIT_ENV: '8'}) == 8
+    with pytest.raises(ValueError, match='1 to 64'):
+        dynamic_graph_limit({DYNAMIC_GRAPH_LIMIT_ENV: '0'})
 
     class Capture:
-        def __init__(self, runtime, device, shape):
+        def __init__(self, runtime, device, shape, warmups=3):
             self.shape = shape
 
         def replay(self, context, observed):

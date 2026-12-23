@@ -254,7 +254,9 @@ a horizon up to 768 rounds up to a power-of-two number of 32-step patches and
 the output keeps its own steps. These are the same paddings fused calls
 already use, so outputs stay within the fusion tolerance, not bit-identical
 to an unpadded call.
-The worker keeps the 16 most recently used graphs and closes the least
+Rounding stops where the extra rows and patches would cost more than the
+saved kernel launches. The worker keeps the 32 most recently used graphs
+(`VTSFM_TOTO_FORECAST_GRAPH_LIMIT`, 1 to 64) and closes the least
 recently used one to make room. A capture that runs out of memory leaves its
 shape eager. This mode has no measured memory envelope yet: each resident
 graph holds its own buffers on top of the eager peak, so check peak memory

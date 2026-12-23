@@ -13,8 +13,9 @@ from .spec import DECODE_BLOCK_SIZE
 class _Capture:
     """Own one graph and the buffers whose addresses it uses."""
 
-    def __init__(self, runtime, device, shape):
+    def __init__(self, runtime, device, shape, warmups=3):
         self.device = device
+        self.warmups = warmups
         self.stream = torch.cuda.Stream(device=device)
         self.decode_cache = None
         rows, width, horizon = shape
@@ -37,7 +38,7 @@ class _Capture:
         with torch.cuda.stream(self.stream):
             self.context = torch.zeros((rows, width), dtype=torch.float32, device=self.device)
             self.observed = torch.ones((rows, width), dtype=torch.bool, device=self.device)
-            for _ in range(3):
+            for _ in range(self.warmups):
                 runtime._forecast(self.context, self.observed, horizon)
         self.stream.synchronize()
 
@@ -76,11 +77,12 @@ class TotoForecastGraph:
 
     A fixed shape or 'fused' captures its graphs at worker startup. 'dynamic'
     (experimental) captures a call shape after DYNAMIC_GRAPH_HITS eager calls and
-    keeps the DYNAMIC_GRAPH_LIMIT most recently used graphs. A capture runs
+    keeps the `limit` most recently used graphs. A capture runs
     inside the request that triggers it.
     """
 
-    def __init__(self, shape, dynamic_shape=None):
+    def __init__(self, shape, dynamic_shape=None, limit=DYNAMIC_GRAPH_LIMIT):
+        self.limit = limit
         self.dynamic = shape == 'dynamic'
         # Maps a call's (rows, width, horizon) to the graph shape that serves it.
         self.dynamic_shape = dynamic_shape
@@ -140,7 +142,7 @@ class TotoForecastGraph:
             self.hits[shape] = self.hits.get(shape, 0) + 1
             if shape in self.failed or self.hits[shape] <= DYNAMIC_GRAPH_HITS:
                 return None
-            if len(self.captures) >= DYNAMIC_GRAPH_LIMIT:
+            if len(self.captures) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.captures))
                 self.captures.pop(oldest).close()
@@ -151,7 +153,9 @@ class TotoForecastGraph:
             self.capture_attempts += 1
             started = perf_counter()
             try:
-                capture = _Capture(self.runtime, self.device, shape)
+                # The shape already ran eagerly, so one pass on the capture stream
+                # is enough to settle its allocations. Captures delay this request.
+                capture = _Capture(self.runtime, self.device, shape, warmups=1)
             except torch.OutOfMemoryError:
                 # Keep serving this shape eagerly instead of failing the request.
                 self.failed.add(shape)
