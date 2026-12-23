@@ -61,7 +61,12 @@ def horizon_fusion_enabled(spec, environment):
 # Adapters whose prepared batches accept masked left padding, so histories of
 # different lengths can share a call (A100 native probe, FP32).
 CONTEXT_FUSION_ENV = 'VTSFM_FUSE_CONTEXTS'
-CONTEXT_FUSION_ADAPTERS = ('toto2',)
+CONTEXT_FUSION_ADAPTERS = ('toto2', 'timesfm25')
+# TimesFM normalizes over its history left-padded with masked zeros to the next
+# input patch, so extra masked patches would change each row's statistics.
+# Histories that pad to the same patch count get exactly the tensor, mask and
+# statistics they would get alone. Other adapters share power-of-two buckets.
+CONTEXT_FUSION_PATCH_BUCKETS = ('timesfm25',)
 
 
 def context_fusion_enabled(spec, environment):
@@ -75,7 +80,9 @@ def context_fusion_enabled(spec, environment):
     return value == '1'
 
 
-def _width_bucket(width, maximum):
+def _width_bucket(width, maximum, patch=None):
+    if patch is not None:
+        return min(-(-width // patch) * patch, maximum)
     # Histories up to the same power of two share a call, so masked padding
     # at most doubles a member's context, for short histories too.
     return min(1 << (width - 1).bit_length(), maximum)
@@ -92,7 +99,7 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
     it exceeds the fusion limit. Ragged requests run alone, in slot order.
 
     With fuse_contexts, requests whose history widths round up to the same
-    power of two share a call. Shorter histories, including ragged requests,
+    power of two (TimesFM: the same number of 32-point patches) share a call. Shorter histories, including ragged requests,
     get masked NaN padding on the left up to the widest member.
     """
     capabilities = spec.execution_capabilities
@@ -105,7 +112,8 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
                 and (fuse_contexts or all(length == width for length in request.context_lengths)))
 
     def group_width(width):
-        return _width_bucket(width, capabilities.max_context) if fuse_contexts else width
+        patch = capabilities.input_patch_size if spec.name in CONTEXT_FUSION_PATCH_BUCKETS else None
+        return _width_bucket(width, capabilities.max_context, patch) if fuse_contexts else width
 
     block = capabilities.output_block_size if fuse_horizons else None
     fused_limit = HORIZON_FUSION_LIMITS.get(spec.name, capabilities.max_horizon)

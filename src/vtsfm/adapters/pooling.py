@@ -98,6 +98,9 @@ class ForecastModel(nn.Module, IsAttentionFree, SupportsMultiModal):
         self.fuse_contexts = context_fusion_enabled(self.batch_spec, os.environ)
         if self.fuse_horizons or self.fuse_contexts:
             enforce_fp32_for_fusion(self.runtime, HORIZON_FUSION_ENV if self.fuse_horizons else CONTEXT_FUSION_ENV)
+        if self.fuse_contexts and hasattr(self.runtime, 'split_linear_any_shape'):
+            # TimesFM: fused requests keep their own projection sizes at any shape.
+            self.runtime.split_linear_any_shape = True
 
     def set_request_order(self, callback):
         self.request_order = callback
