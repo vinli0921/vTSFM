@@ -560,6 +560,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         env['VTSFM_FUSE_CONTEXTS'] = '1' if args.fuse_contexts or 'contexts' in fused else '0'
         if args.toto_unit_scaling is not None:
             env['VTSFM_TOTO_FAST_UNIT_SCALING'] = args.toto_unit_scaling
+        if args.moirai_request_split:
+            env['VTSFM_MOIRAI_REQUEST_SPLIT'] = '1'  # experimental (#151): linear layers per request
         if args.trace_calls and not continuous:
             env['VTSFM_FORECAST_BATCH_TRACE'] = str((directory / 'calls.jsonl').resolve())
         if '--no-async-scheduling' not in command:
@@ -569,7 +571,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
                        'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
                        'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'VTSFM_FUSE_HORIZONS',
-                       'VTSFM_FUSE_CONTEXTS', 'VTSFM_TOTO_FAST_UNIT_SCALING')
+                       'VTSFM_FUSE_CONTEXTS', 'VTSFM_TOTO_FAST_UNIT_SCALING', 'VTSFM_MOIRAI_REQUEST_SPLIT')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
@@ -780,6 +782,8 @@ def main():
                                                          RAY_WIDE_ENGINE, TRITON_WIDE_ENGINE, FUSED_ENGINE))
     parser.add_argument('--precision', choices=('fp32', 'tf32'), default='fp32',
                         help='Precision for vTSFM and the native reference; other engines support only fp32')
+    parser.add_argument('--moirai-request-split', action='store_true',
+                        help='Experimental (#151): vTSFM Moirai runs linear layers once per request in shared calls')
     parser.add_argument('--fuse-horizons', action='store_true',
                         help='Start vTSFM with VTSFM_FUSE_HORIZONS=1 (TimesFM and Toto whole forecasts)')
     parser.add_argument('--fuse-contexts', action='store_true',
