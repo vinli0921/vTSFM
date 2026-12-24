@@ -156,6 +156,18 @@ with torch.inference_mode():
         try:
             eager_first = call(case, *windows[0])
             torch.cuda.synchronize()
+            # Name the first host synchronization in the eager path: capture fails on it.
+            torch.cuda.set_sync_debug_mode('error')
+            try:
+                call(case, *windows[0])
+                record['host_sync'] = None
+            except RuntimeError as sync:
+                frames = traceback.extract_tb(sync.__traceback__)
+                record['host_sync'] = {'error': str(sync)[:200],
+                                       'where': [f'{f.filename.split("site-packages/")[-1]}:{f.lineno} {f.line}' for f in frames[-8:]]}
+            finally:
+                torch.cuda.set_sync_debug_mode('default')
+            torch.cuda.synchronize()
             allocated = torch.cuda.memory_allocated()
             start = time.perf_counter()
             capture = Capture(case, *windows[0])
@@ -182,6 +194,12 @@ with torch.inference_mode():
             frames = [f for f in traceback.extract_tb(failure.__traceback__)
                       if 'site-packages/torch' not in f.filename or f is traceback.extract_tb(failure.__traceback__)[-1]]
             record['where'] = [f'{f.filename.split("/")[-1]}:{f.lineno} {f.line}' for f in frames[-6:]]
+            # torch.cuda.graph's exit error hides the error raised inside the captured body.
+            inner = failure.__context__
+            if inner is not None:
+                inner_frames = traceback.extract_tb(inner.__traceback__)
+                record['inner_error'] = f'{type(inner).__name__}: {str(inner)[:300]}'
+                record['inner_where'] = [f'{f.filename.split("site-packages/")[-1]}:{f.lineno} {f.line}' for f in inner_frames[-8:]]
             torch.cuda.synchronize()
         finally:
             if model_name == 'timesfm':
