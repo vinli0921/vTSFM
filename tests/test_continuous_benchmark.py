@@ -110,3 +110,40 @@ def test_performance_histories_do_not_require_observed_future_labels(monkeypatch
     assert len(cases[-1]['data']['inputs'][0]['target']) == 512
     assert all(case['provenance']['observed_future_labels_scored'] is False for case in cases)
     assert all(900 in case['provenance']['past_imputed_positions'] for case in cases)
+
+
+def test_every_mode_is_checked_before_output_or_servers(monkeypatch, tmp_path, capsys):
+    import benchmarks.continuous as continuous
+
+    checked = []
+
+    def launch(args, mode):
+        checked.append(mode)
+        if mode == 'continuous':
+            raise ValueError('max_scheduled_requests 16 exceeds validated ceiling 4')
+        return ['vllm'], {}
+
+    monkeypatch.setattr(continuous, '_launch_command', launch)
+    monkeypatch.setattr(continuous, '_cases', lambda *args: pytest.fail('cases built before validation'))
+    output = tmp_path / 'out'
+    with pytest.raises(SystemExit):
+        continuous.main(['--adapter', 'toto2', '--data-dir', str(tmp_path), '--output', str(output),
+                         '--whole-slots', '16'])
+    assert checked == ['single', 'whole', 'continuous']
+    assert 'continuous mode rejects these settings' in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_replay_cases_are_checked_against_custom_limits_before_output(monkeypatch, tmp_path, capsys):
+    import benchmarks.continuous as continuous
+
+    monkeypatch.setattr(continuous, '_cases', lambda *args: pytest.fail('cases built before validation'))
+    limits = tmp_path / 'limits.json'
+    limits.write_text('{"max_horizon": 512}')
+    output = tmp_path / 'out'
+    with pytest.raises(SystemExit):
+        continuous.main(['--adapter', 'toto2', '--data-dir', str(tmp_path), '--output', str(output),
+                         '--modes', 'single', '--forecast-limits', str(limits)])
+    error = capsys.readouterr().err
+    assert 'single mode rejects replay case b2-c128-h513' in error and 'horizon 513 exceeds limit 512' in error
+    assert not output.exists()

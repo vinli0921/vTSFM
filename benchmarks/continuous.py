@@ -302,6 +302,10 @@ def _drain_requests(url, path, timeout=30.):
         path.write_text(json.dumps(record, indent=2) + '\n')
 
 
+# Context, horizon and series of the four replay cases.
+CASE_SHAPES = ((128, 128, 1), (128, 513, 2), (512, 129, 1), (512, 1024, 2))
+
+
 def _cases(data_dir, count):
     # The fixture lacks complete future observations for 513 and 1,024 steps.
     # These cases measure serving performance only. They need no future labels.
@@ -311,8 +315,7 @@ def _cases(data_dir, count):
     series, observed, timestamps, provenance = _assetops_data(data_dir)
     origin = series.shape[1] - 1024
     cases = []
-    for index, (context, horizon, rows) in enumerate(((128, 128, 1), (128, 513, 2),
-                                                   (512, 129, 1), (512, 1024, 2))):
+    for index, (context, horizon, rows) in enumerate(CASE_SHAPES):
         if origin < context:
             raise ValueError('The prepared fixture is too short for replay contexts')
         inputs = [{'item_id': f'mp_1/{COLUMNS[row][0]}/origin-{origin}/row-{row}',
@@ -329,6 +332,19 @@ def _cases(data_dir, count):
                           'repeated_queries': True,
                           'sampling_note': 'Repeated correlated channel/history windows from one compressor'}})
     return [cases[index % len(cases)] for index in range(count)]
+
+
+def _launch_command(args, mode):
+    """Return the vLLM command and environment for one scheduling mode."""
+    from vtsfm.cli import build_vllm_command
+
+    return build_vllm_command(
+        adapter=args.adapter, port=args.port, benchmark=True,
+        max_num_seqs=1 if mode == 'single' else args.whole_slots,
+        forecast_batch_rows=None if mode == 'single' else args.whole_batch_rows,
+        continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit,
+        forecast_precision=args.forecast_precision,
+        forecast_limits=str(args.forecast_limits) if args.forecast_limits else None)
 
 
 def main(argv=None):
@@ -352,6 +368,13 @@ def main(argv=None):
     parser.add_argument('--saturated-interval', type=float, default=.001)
     parser.add_argument('--burst-size', type=int, default=16)
     parser.add_argument('--burst-interval', type=float, default=.25)
+    parser.add_argument('--whole-slots', type=int, default=4,
+                        help='Scheduled requests for whole and continuous modes')
+    parser.add_argument('--whole-batch-rows', type=int, default=8,
+                        help='Fusion row cap for whole and continuous modes')
+    parser.add_argument('--forecast-precision', choices=('fp32', 'tf32', 'bf16'), default='fp32')
+    parser.add_argument('--forecast-limits', type=Path,
+                        help='JSON admission limits passed to every server, e.g. the wider profile')
     args = parser.parse_args(argv)
     modes, scenarios = args.modes.split(','), args.scenarios.split(',')
     if not modes or set(modes) - {'single', 'whole', 'continuous'} or len(set(modes)) != len(modes):
@@ -377,6 +400,24 @@ def main(argv=None):
                 parser.error('TimesFM split flips require independent whole-forecast serving in FP32')
         except ValueError as error:
             parser.error(str(error))
+    # Check every selected mode before writing output or starting a server, so a
+    # setting that only a later mode rejects cannot waste the earlier replays.
+    from vtsfm.adapters import get_adapter
+    from vtsfm.admission import resolve_adapter_limits, resolve_cost
+
+    spec = get_adapter(args.adapter)
+    for mode in modes:
+        try:
+            _, launch_environment = _launch_command(args, mode)
+        except ValueError as error:
+            parser.error(f'{mode} mode rejects these settings: {error}')
+        # Warmups send every case, so each must fit the limits that this server resolves.
+        limits = resolve_adapter_limits(spec, launch_environment)
+        for context, horizon, rows in CASE_SHAPES if limits is not None else ():
+            try:
+                limits.validate_request(resolve_cost(spec)(rows, context, horizon))
+            except ValueError as error:
+                parser.error(f'{mode} mode rejects replay case b{rows}-c{context}-h{horizon}: {error}')
     args.output = args.output.resolve()
     args.data_dir = args.data_dir.resolve()
     cases = _cases(args.data_dir, 4)
@@ -387,7 +428,6 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=False)
     from .run import GpuMonitor, OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.adapters import get_adapter
-    from vtsfm.cli import build_vllm_command
     from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
     import requests
 
@@ -401,8 +441,13 @@ def main(argv=None):
                 'arrival_offsets_s': offsets_by_scenario,
                 'arrival_case_indices': indices_by_scenario,
                 'input_kind': 'AssetOpsBench sensor histories with documented causal fills; repeated queries; no label scoring',
-                'settings': (f"{os.environ.get('VTSFM_FORECAST_EXECUTION', 'eager')} FP32, "
-                             'TF32 disabled, async scheduling disabled'),
+                'settings': (f"{os.environ.get('VTSFM_FORECAST_EXECUTION', 'eager')} "
+                             f"{args.forecast_precision.upper()}, TF32 "
+                             f"{'enabled' if args.forecast_precision == 'tf32' else 'disabled'}, "
+                             'async scheduling disabled'),
+                'whole_slots': args.whole_slots, 'whole_batch_rows': args.whole_batch_rows,
+                'forecast_limits': (json.loads(args.forecast_limits.read_text())
+                                    if args.forecast_limits else None),
                 'warmup_requests_per_scenario': args.warmup_requests,
                 'warmup_timeout_s': args.warmup_timeout,
                 'continuous_prefill_group_steps': (os.environ.get(PREFILL_GROUP_STEPS_ENV, '0')
@@ -437,11 +482,7 @@ def main(argv=None):
         monitor.wait_idle()
         ensure_port_free('127.0.0.1', args.port)
         trace = directory / 'steps.jsonl'
-        command, environment = build_vllm_command(
-            adapter=args.adapter, port=args.port, benchmark=True,
-            max_num_seqs=1 if mode == 'single' else 4,
-            forecast_batch_rows=None if mode == 'single' else 8,
-            continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit)
+        command, environment = _launch_command(args, mode)
         if args.adapter == 'timesfm25' and environment[FLIP_LAYOUT_ENV] != metadata['timesfm_flip_layout']:
             raise RuntimeError('TimesFM flip layout changed between scheduling modes')
         if '--no-async-scheduling' not in command:
@@ -452,7 +493,8 @@ def main(argv=None):
             environment['VTSFM_CONTINUOUS_TRACE'] = str(trace)
             if mode != 'continuous':
                 command += ['--scheduler-cls', 'vtsfm.continuous_scheduler.ForecastTracingScheduler']
-        environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu), NVIDIA_TF32_OVERRIDE='0',
+        environment.update(CUDA_VISIBLE_DEVICES=str(args.gpu),
+                           NVIDIA_TF32_OVERRIDE='1' if args.forecast_precision == 'tf32' else '0',
                            OMP_NUM_THREADS='4', PYTHONPATH=os.pathsep.join([str(ROOT / 'src'), str(ROOT)]))
         metadata['commands'][f'{mode}-{"diagnostic" if diagnostic else "primary"}'] = command
         with OwnedProcesses(directory) as owner, requests.Session() as control:
