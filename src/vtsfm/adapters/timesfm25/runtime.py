@@ -130,6 +130,10 @@ class TimesFMRuntime:
         quantiles = None
         if policy is not None and length is not None:
             quantiles = policy.try_forecast(context, key.prediction_length, prevalidated=True, request_rows=request_rows)
+        elif policy is not None:
+            # Only the dynamic policy reaches here: _patch_padded checked the left padding.
+            quantiles = policy.try_forecast(context, key.prediction_length, prevalidated=True,
+                                            request_rows=request_rows, observed=observed)
         if quantiles is None:
             quantiles = self._forecast(context, observed, key.prediction_length, request_rows=request_rows)
             finished = getattr(policy, 'finished', None)

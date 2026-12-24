@@ -103,11 +103,11 @@ class ServingFixedForecast:
 class DynamicFixedForecast:
     """Capture repeated call layouts while serving and replay them (experimental).
 
-    A layout is the rows of each request in the call, the common finite context
-    length and the horizon. Its third call (or its ninth while requests arrive
+    A layout is the rows of each request in the call, the context length in
+    whole patches and the horizon in whole output blocks. Its third call (or its ninth while requests arrive
     back to back) builds a dense ``FixedForecast`` inside that request. The
-    `limit` most recently used owners stay resident. Ragged or unseen layouts,
-    layouts beyond the owner limits and failed captures run eagerly.
+    `limit` most recently used owners stay resident. Unseen layouts, layouts
+    beyond the owner limits and failed captures run eagerly.
     """
 
     dynamic = True
@@ -168,8 +168,9 @@ class DynamicFixedForecast:
         try:
             # The layout already ran eagerly, so one pass on the capture stream
             # settles its allocations. The capture delays this request.
-            return self.owner_type(self.runtime, context, horizon, backend='dense', capture=True,
-                                   warmups=1, request_rows=partition)
+            # The owner needs a finite example; replays then carry the left padding as NaN.
+            return self.owner_type(self.runtime, torch.nan_to_num(context), horizon, backend='dense',
+                                   capture=True, warmups=1, request_rows=partition)
         except torch.OutOfMemoryError:
             # Keep serving this layout eagerly instead of failing the request.
             torch.cuda.empty_cache()
@@ -177,21 +178,42 @@ class DynamicFixedForecast:
         finally:
             self.capture_seconds += perf_counter() - started
 
-    def try_forecast(self, context, horizon, *, prevalidated=False, request_rows=None):
-        """Replay a captured layout or return ``None`` for eager execution."""
+    def try_forecast(self, context, horizon, *, prevalidated=False, request_rows=None, observed=None):
+        """Replay a captured layout or return ``None`` for eager execution.
+
+        ``observed`` marks a patch-padded call: histories of unequal length
+        that pad to the same patch count. Nearby calls share one owner. The
+        width pads on the left to a whole patch with NaN, which the stepper
+        masks exactly as it pads a shorter history. The horizon rounds up to
+        whole output blocks and the output keeps its own steps. Single-row
+        requests round up to a power of two by repeating the first history.
+        """
         with self.lock:
             if self.runtime is None:
                 raise RuntimeError('TimesFM dynamic forecast was not initialized by the routing worker')
             rows, width = context.shape
             max_rows, max_width, max_horizon = DYNAMIC_GRAPH_MAX_SHAPE
             partition = (rows,) if request_rows is None else tuple(request_rows)
-            # Left NaNs mark ragged histories; those keep the ordinary decoder.
-            if (rows > max_rows or width > max_width or horizon > max_horizon
-                    or (not prevalidated and not torch.isfinite(context).all())):
+            patch, block = self.runtime.model.p, self.runtime.model.o
+            graph_width = -(-width // patch) * patch
+            graph_horizon = min(-(-horizon // block) * block, max_horizon)
+            graph_rows = rows
+            if all(n == 1 for n in partition):
+                graph_rows = 1 << (rows - 1).bit_length()
+            if (graph_rows > max_rows or graph_width > max_width or horizon > max_horizon
+                    or (observed is None and not prevalidated and not torch.isfinite(context).all())):
                 self.fallbacks += 1
                 return None
+            if observed is not None:
+                # The caller checked that padding is on the left and inside the first patch.
+                context = context.masked_fill(~observed, torch.nan)
+            if graph_width > width:
+                context = torch.nn.functional.pad(context, (graph_width - width, 0), value=torch.nan)
+            if graph_rows > rows:
+                context = torch.cat((context, context[:1].expand(graph_rows - rows, -1)))
+                partition = (1,) * graph_rows
             context = context.contiguous()
-            owner = self._owner((partition, width, horizon), context)
+            owner = self._owner((partition, graph_width, graph_horizon), context)
             if owner is None:
                 self.fallbacks += 1
                 return None
@@ -200,6 +222,9 @@ class DynamicFixedForecast:
             self.graph_replays += owner.replay_count - before
             self.calls += 1
             self.last_finished = self.clock()
+            if graph_rows > rows or graph_horizon > horizon:
+                # Own compact storage instead of a view into the larger result.
+                output = output[:rows, :, :horizon].clone()
             return output
 
     def finished(self):

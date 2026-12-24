@@ -66,8 +66,9 @@ keeps the ordinary slot count and row limit.
   --max-num-seqs 4 --forecast-batch-rows 16 --port 8001
 ```
 
-A call layout is the rows of each request in the call, the common finite
-context length and the horizon. A layout runs eagerly twice. Its third call
+A call layout is the rows of each request in the call, the context length
+in whole 32-point patches and the horizon in whole 128-step output blocks.
+A layout runs eagerly twice. Its third call
 builds a dense fixed owner inside that request, which adds the capture time to
 that one request. While calls arrive back to back (less than 20 ms since the
 last call ended), the capture waits for an idle moment or the layout's ninth
@@ -76,10 +77,14 @@ call. The worker keeps the 16 most recently used owners
 one first. A capture is skipped when less than 2 GiB of device memory is free
 or when it runs out of memory, and that layout stays eager.
 
-Layouts are not rounded: a graph replays only the exact layout it captured,
-so the route keeps the fixed owner's numerical behavior. Ragged calls (fused
-requests with different history lengths), more than 16 rows, and unseen
-layouts use ordinary eager forecasting. Resident owners hold GPU memory
+Nearby calls share an owner without changing the arithmetic of a request.
+A shorter history pads on the left to a whole patch, as it does alone, and
+the owner reads that padding as NaN. A horizon rounds up to whole output
+blocks and the response keeps its own steps. Single-series requests round up
+to a power of two by repeating one history. Context lengths in different
+patch counts never share an owner, because extra left padding changes
+TimesFM normalization. More than 16 rows and unseen layouts use ordinary
+eager forecasting. Resident owners hold GPU memory
 outside the numerical admission envelope, and this mode has no measured
 memory ceiling yet. Unlike the fixed modes, it keeps the wider eager FP32
 admission ceiling (for example 16 slots) because replays match the eager
