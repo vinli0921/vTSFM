@@ -247,6 +247,21 @@ def test_wider_timesfm_policy_excludes_experimental_routes(wider_timesfm_profile
                            forecast_limits=wider_timesfm_profile, **options)
 
 
+def test_timesfm_dynamic_forecast_mode_keeps_the_eager_fp32_ceiling(wider_timesfm_profile):
+    from vtsfm.adapters import get_adapter
+    from vtsfm.admission import resolve_adapter_limits
+    from vtsfm.cli import build_vllm_command
+
+    # Replays match the eager forecast, so dense-dynamic serves the eager FP32 slots and rows.
+    options = dict(adapter='timesfm25', max_num_seqs=16, forecast_batch_rows=16, forecast_execution='eager',
+                   forecast_limits=wider_timesfm_profile, timesfm_forecast_mode='dense-dynamic')
+    _, environment = build_vllm_command(**options, forecast_precision='fp32')
+    spec = get_adapter('timesfm25')
+    assert resolve_adapter_limits(spec, environment) == spec.eager_fp32_admission_ceiling
+    with pytest.raises(ValueError):
+        build_vllm_command(**options, forecast_precision='tf32')
+
+
 @pytest.mark.parametrize('adapter', ['timesfm25', 'toto2', 'moirai2'])
 def test_model_limits_dry_run_imports_no_runtime_packages(adapter):
     process = subprocess.run([sys.executable, '-c',
