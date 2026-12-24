@@ -432,6 +432,8 @@ def main(argv=None):
                              f"{'enabled' if args.forecast_precision == 'tf32' else 'disabled'}, "
                              'async scheduling disabled'),
                 'whole_slots': args.whole_slots, 'whole_batch_rows': args.whole_batch_rows,
+                'fuse_horizons': os.environ.get('VTSFM_FUSE_HORIZONS', '0'),
+                'fuse_contexts': os.environ.get('VTSFM_FUSE_CONTEXTS', '0'),
                 'forecast_limits': (json.loads(args.forecast_limits.read_text())
                                     if args.forecast_limits else None),
                 'warmup_requests_per_scenario': args.warmup_requests,
