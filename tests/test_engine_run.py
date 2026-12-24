@@ -140,6 +140,9 @@ def test_run_http_records_the_launched_model_policy(
     ambient = 'univariate' if expected == 'upstream' else 'upstream'
     monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
     monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
+    # Inherited fusion settings must not change the arm either; only the flags do.
+    monkeypatch.setenv('VTSFM_FUSE_HORIZONS', '0')
+    monkeypatch.setenv('VTSFM_FUSE_CONTEXTS', '1')
     captured = {}
 
     class FakeOwner:
@@ -172,7 +175,7 @@ def test_run_http_records_the_launched_model_policy(
 
     args = SimpleNamespace(
         adapter=adapter, gpu=0, payload_form='json', diagnostic=False, nsys=None,
-        startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
+        fuse_horizons=True, fuse_contexts=False, startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
     directory = tmp_path / f'round-1-{engine}'
@@ -184,6 +187,8 @@ def test_run_http_records_the_launched_model_policy(
     server_json = json.loads((directory / 'server.json').read_text())
     assert server_json['settings'][setting] == expected
     assert server_json['settings']['launch_environment'][variable] == expected
+    for name, value in (('VTSFM_FUSE_HORIZONS', '1'), ('VTSFM_FUSE_CONTEXTS', '0')):
+        assert captured['env'][name] == server_json['settings']['launch_environment'][name] == value
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])
