@@ -177,8 +177,9 @@ def _dynamic_graph(monkeypatch, limit, clock=None, free=8 * 1024**3):
     built = []
 
     class Capture:
-        def __init__(self, runtime, device, shape, warmups):
+        def __init__(self, runtime, device, shape, warmups, stream=None):
             assert warmups == 1
+            self.stream = stream
             if shape[1] == 96:
                 raise torch.OutOfMemoryError('capture')
             self.shape, self.closed = shape, False
@@ -238,6 +239,18 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
     captures = list(owner.captures.values())
     owner.close()
     assert all(capture.closed for capture in captures) and not owner.captures
+
+
+def test_dynamic_graph_builds_every_capture_on_its_one_stream(monkeypatch):
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=1)
+    owner.stream = stream = object()
+    captures = []
+    for width in (64, 128):
+        for _ in range(3):
+            owner.try_forecast(torch.ones(1, width), [width], 16)
+        captures.append(next(iter(owner.captures.values())))
+    # The second shape evicted the first, and both were built on the owner's stream.
+    assert [capture.stream for capture in captures] == [stream, stream] and captures[0].closed
 
 
 def test_dynamic_graph_defers_captures_while_busy_and_respects_free_memory(monkeypatch):

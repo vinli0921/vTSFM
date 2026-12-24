@@ -35,9 +35,10 @@ def _convert(runtime, context, horizon):
 class _Capture:
     """Keep tensor addresses alive even if the worker evicts a forecast wrapper."""
 
-    def __init__(self, runtime, device, shape, warmups=3):
+    def __init__(self, runtime, device, shape, warmups=3, stream=None):
         rows, width, horizon = shape
-        stream = torch.cuda.Stream(device=device)
+        # The dynamic cache passes one stream for all of its captures.
+        stream = torch.cuda.Stream(device=device) if stream is None else stream
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             runner = runtime._forecast_runner((width, horizon, device), runtime._cached_runner)
@@ -110,7 +111,7 @@ class MoiraiForecastGraph:
         # Tests replace the capture.
         self.capture_type = capture_type or _Capture
         self.convert = convert
-        self.runtime = self.device = self.last_finished = None
+        self.runtime = self.device = self.last_finished = self.stream = None
         self.hits, self.failed = {}, set()
         self.evictions = self.deferred = 0
         self.replays = dict.fromkeys(GRAPH_SHAPES[mode], 0)
@@ -132,6 +133,11 @@ class MoiraiForecastGraph:
                 raise ValueError('Moirai whole-forecast replay requires CUDA FP32 and a supported attention mode')
             validate_decoder(runtime.model)
             if self.dynamic:
+                # One side stream for every capture. New torch.cuda.Stream objects come
+                # from a pool of 32 handles, so separate captures can alias each other's
+                # stream, and closing one of two aliased captures broke later replays of
+                # the other in the TimesFM dynamic cache.
+                self.stream = torch.cuda.Stream(device=device)
                 self.runtime, self.device = runtime, device
                 self.setup = {'seconds': 0.0, 'capture_seconds': 0.0}
                 return
@@ -181,7 +187,8 @@ class MoiraiForecastGraph:
             try:
                 # The shape already ran eagerly, so one pass on the capture stream
                 # settles its allocations. The capture delays this request.
-                capture = self.capture_type(self.runtime, self.device, shape, warmups=1)
+                options = {} if self.stream is None else {'stream': self.stream}
+                capture = self.capture_type(self.runtime, self.device, shape, warmups=1, **options)
             except torch.OutOfMemoryError:
                 # Keep serving this shape eagerly instead of failing the request.
                 self.failed.add(shape)
