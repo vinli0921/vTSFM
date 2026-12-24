@@ -96,8 +96,9 @@ def _dynamic_router(monkeypatch, limit, clock=None, free=8 * 1024**3):
     built = []
 
     class Owner:
-        def __init__(self, runtime, example, horizon, *, backend, capture, warmups, request_rows):
+        def __init__(self, runtime, example, horizon, *, backend, capture, warmups, request_rows, stream=None):
             assert (backend, capture, warmups) == ('dense', True, 1)
+            self.stream = stream
             if example.shape[1] == 96:
                 raise torch.OutOfMemoryError('capture')
             assert torch.isfinite(example).all()
@@ -120,6 +121,18 @@ def _dynamic_router(monkeypatch, limit, clock=None, free=8 * 1024**3):
         router.try_forecast(torch.ones(1, 64), 128)
     router.runtime = Mock(model=Mock(p=32, o=128))
     return router, built
+
+
+def test_dynamic_forecast_builds_every_owner_on_its_one_stream(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=1)
+    router.stream = stream = object()
+    owners = []
+    for width in (64, 96 + 32):
+        for _ in range(3):
+            router.try_forecast(torch.ones(1, width), 128)
+        owners.append(next(iter(router.owners.values())))
+    # The second layout evicted the first, and both were built on the policy's stream.
+    assert [owner.stream for owner in owners] == [stream, stream] and owners[0].closed
 
 
 def test_dynamic_forecast_captures_repeated_layouts_and_evicts_the_least_recent(monkeypatch):

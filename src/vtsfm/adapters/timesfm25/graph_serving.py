@@ -117,6 +117,8 @@ class DynamicFixedForecast:
         # Tests replace the owner; the default imports the model package on first capture.
         self.owner_type = owner_type
         self.runtime = self.last_finished = None
+        # Every owner captures and replays on this one stream (see warm).
+        self.stream = None
         self.owners, self.hits, self.failed = {}, {}, set()
         self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
         self.evictions = self.deferred = 0
@@ -126,7 +128,11 @@ class DynamicFixedForecast:
     @torch.inference_mode()
     def warm(self, runtime):
         with self.lock:
-            _prepare_fp32(runtime)
+            parameter = _prepare_fp32(runtime)
+            # One side stream for all owners. New torch.cuda.Stream objects come from a
+            # small round-robin pool, so owners would otherwise share streams with owners
+            # that were already closed.
+            self.stream = torch.cuda.Stream(device=parameter.device)
             self.runtime = runtime
 
     def _owner(self, key, context):
@@ -169,8 +175,9 @@ class DynamicFixedForecast:
             # The layout already ran eagerly, so one pass on the capture stream
             # settles its allocations. The capture delays this request.
             # The owner needs a finite example; replays then carry the left padding as NaN.
+            options = {} if self.stream is None else {'stream': self.stream}
             return self.owner_type(self.runtime, torch.nan_to_num(context), horizon, backend='dense',
-                                   capture=True, warmups=1, request_rows=partition)
+                                   capture=True, warmups=1, request_rows=partition, **options)
         except torch.OutOfMemoryError:
             # Keep serving this layout eagerly instead of failing the request.
             torch.cuda.empty_cache()
