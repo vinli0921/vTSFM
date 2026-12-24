@@ -495,6 +495,9 @@ def native_pass(args, output, workloads, cases, model, monitor):
 
 def run_http(args, engine, directory, monitor, cases, workloads, model, reference, number, *,
              toto_forecast_graph=None):
+    timesfm_mode = getattr(args, 'timesfm_forecast_mode', None)
+    if timesfm_mode is not None and (engine not in VTSFM_ENGINES or args.adapter != 'timesfm25'):
+        raise ValueError('--timesfm-forecast-mode requires a TimesFM vTSFM engine')
     import requests
     from benchmarks.run import memory, ensure_worker_gpu
     from vtsfm.cli import build_vllm_command
@@ -534,7 +537,14 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
             max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
-            toto_forecast_graph=toto_forecast_graph)
+            toto_forecast_graph=toto_forecast_graph, timesfm_forecast_mode=timesfm_mode)
+        if timesfm_mode is not None:
+            from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
+
+            # Experimental: dense-dynamic captures repeated call layouts on the scheduled slots.
+            env[FORECAST_MODE_ENV] = plugin[FORECAST_MODE_ENV]
+            env['NVIDIA_TF32_OVERRIDE'] = plugin['NVIDIA_TF32_OVERRIDE']
+            settings['timesfm_forecast_mode'] = timesfm_mode
         if toto_forecast_graph is not None:
             from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
             from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
@@ -668,6 +678,10 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                         from benchmarks.toto_graph_http import _route
 
                         counters['graph'] = _route(control, url)
+                    if timesfm_mode is not None:
+                        from benchmarks.timesfm_chiller_graph_http import _route as timesfm_route
+
+                        counters['graph'] = timesfm_route(control, url)
                     if engine in RAY_ENGINES:
                         # Model-call counters before and after each point give its requests and rows per call.
                         response = control.get(url + '/metadata', timeout=20)
@@ -789,6 +803,8 @@ def main():
                         help='Experimental (#151): vTSFM Moirai runs linear layers once per request in shared calls')
     parser.add_argument('--toto-request-split', action='store_true',
                         help='Experimental (#145): vTSFM Toto runs linear layers once per request in shared calls')
+    parser.add_argument('--timesfm-forecast-mode', choices=('dense-dynamic',),
+                        help='Experimental: serve TimesFM vTSFM engines with dynamic CUDA graphs for repeated call layouts')
     parser.add_argument('--toto-forecast-graph', nargs='+', metavar='SHAPE',
                         help='vTSFM Toto CUDA graphs: ROWS CONTEXT HORIZON, fused, or dynamic (experimental)')
     parser.add_argument('--fuse-horizons', action='store_true',
