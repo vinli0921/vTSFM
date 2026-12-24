@@ -148,3 +148,109 @@ def test_fused_graph_worker_requires_optimized_attention(worker, monkeypatch):
     instance = model(vllm_config=config)
     graph.assert_called_once_with(mode='fused')
     assert instance.runtime.fixed_forecast is graph.return_value
+
+
+def test_dynamic_graph_worker_keeps_its_slots_and_reads_the_graph_limit(worker, monkeypatch):
+    model, config, _, graph = worker
+    monkeypatch.setenv(FORECAST_GRAPH_ENV, 'dynamic')
+    monkeypatch.setenv('VTSFM_FORECAST_BATCH_ROWS', '8')
+    monkeypatch.setenv('VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT', '5')
+    config.scheduler_config.max_num_seqs = 4
+    model(vllm_config=config)
+    graph.assert_called_once_with(mode='dynamic', limit=5)
+    monkeypatch.setenv('VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT', '65')
+    with pytest.raises(ValueError, match='integer from 1 to 64'):
+        model(vllm_config=config)
+
+
+def _dynamic_graph(monkeypatch, limit, clock=None, free=8 * 1024**3):
+    """Load the graph router with stub captures, without uni2ts or CUDA."""
+    import itertools
+
+    import torch
+
+    monkeypatch.setitem(sys.modules, 'vtsfm.adapters.moirai2.attention', SimpleNamespace(fixed_attention=None))
+    monkeypatch.setitem(sys.modules, 'vtsfm.adapters.moirai2.stepping',
+                        SimpleNamespace(LengthGroup=None, validate_decoder=None))
+    module = _load_isolated('dynamic_forecast_graph', 'src/vtsfm/adapters/moirai2/forecast_graph.py',
+                            package='vtsfm.adapters.moirai2')
+    built = []
+
+    class Capture:
+        def __init__(self, runtime, device, shape, warmups):
+            assert warmups == 1
+            if shape[1] == 96:
+                raise torch.OutOfMemoryError('capture')
+            self.shape, self.closed = shape, False
+            built.append(shape)
+
+        def replay(self, context):
+            assert not self.closed
+            return context[:, None, :1] + self.shape[2]
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free, free))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    # By default every call follows an idle gap, so the third call of a shape captures.
+    owner = module.MoiraiForecastGraph(mode='dynamic', limit=limit, clock=clock or itertools.count().__next__,
+                                       capture_type=Capture)
+    with pytest.raises(RuntimeError, match='not initialized'):
+        owner.try_forecast(torch.ones(1, 64), [64], 16)
+    owner.runtime, owner.device, owner.setup = object(), 'cuda', {'seconds': 0.0, 'capture_seconds': 0.0}
+    return owner, built, torch
+
+
+def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monkeypatch):
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=2)
+    context = torch.ones(3, 64)
+    assert owner.try_forecast(context, [64] * 3, 16) is None
+    assert owner.try_forecast(context, [64] * 3, 16) is None
+    torch.testing.assert_close(owner.try_forecast(context, [64] * 3, 16), context[:, None, :1] + 16)
+    assert built == [(3, 64, 16)]
+    # Padded histories and partial patches never count toward a capture.
+    for _ in range(4):
+        assert owner.try_forecast(context, [64, 64, 48], 16) is None
+        assert owner.try_forecast(context, [64] * 3, 24) is None
+        assert owner.try_forecast(torch.ones(3, 72), [72] * 3, 16) is None
+    assert built == [(3, 64, 16)]
+    for horizon in (32, 48):
+        for _ in range(3):
+            owner.try_forecast(context, [64] * 3, horizon)
+    # The third shape evicted the first, which needs two eager calls again.
+    assert built == [(3, 64, 16), (3, 64, 32), (3, 64, 48)]
+    assert owner.try_forecast(context, [64] * 3, 16) is None
+    # A capture that runs out of memory keeps its shape eager.
+    for _ in range(5):
+        assert owner.try_forecast(torch.ones(1, 96), [96], 16) is None
+    snapshot = owner.snapshot()
+    assert (snapshot['resident_graphs'], snapshot['evictions'], snapshot['failed_captures']) == (1, 2, 1)
+    assert (snapshot['capture_attempts'], snapshot['graph_replays']) == (4, 3)
+    captures = list(owner.captures.values())
+    owner.close()
+    assert all(capture.closed for capture in captures) and not owner.captures
+
+
+def test_dynamic_graph_defers_captures_while_busy_and_respects_free_memory(monkeypatch):
+    now = [0.0]
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=4, clock=lambda: now[0])
+    context = torch.ones(1, 64)
+    # Back-to-back calls: the capture waits for the ninth hit.
+    for _ in range(8):
+        assert owner.try_forecast(context, [64], 16) is None
+        owner.finished()
+        now[0] += 0.001
+    assert not built and owner.snapshot()['deferred_captures'] == 6
+    assert owner.try_forecast(context, [64], 16) is not None
+    # After an idle gap the third call captures.
+    for _ in range(3):
+        now[0] += 1.0
+        result = owner.try_forecast(context, [64], 32)
+        owner.finished()
+    assert result is not None and built == [(1, 64, 16), (1, 64, 32)]
+
+    low, built, _ = _dynamic_graph(monkeypatch, limit=4, free=1024**3)
+    for _ in range(4):
+        assert low.try_forecast(context, [64], 16) is None
+    assert not built and low.snapshot()['failed_captures'] == 1 and low.snapshot()['capture_attempts'] == 0

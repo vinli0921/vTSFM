@@ -201,7 +201,28 @@ Partial batches replay without waiting for four rows. Larger batches,
 left-padded histories and other shapes run eagerly. Fused replay requires
 optimized univariate attention.
 
-### Requirements for all three modes
+### Dynamic mode (experimental)
+
+```bash
+./scripts/serve.sh --adapter moirai2 --moirai-forecast-graph dynamic \
+  --max-num-seqs 4 --forecast-batch-rows 8
+```
+
+Dynamic mode captures graphs while serving and keeps the ordinary slot
+count and row limit. A call shape (rows, context, horizon) runs eagerly
+twice. Its third call captures the graph inside that request, which adds
+the capture time to that one request. While calls arrive back to back (less
+than 20 ms since the last call ended), the capture waits for an idle moment
+or the shape's ninth call. The worker keeps the 32 most recently used
+graphs (`VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT`, 1 to 64). A capture is skipped
+when less than 2 GiB of device memory is free or when it runs out of memory.
+
+Shapes are not rounded. Only calls whose rows share one unpadded context
+length, with context and horizon in whole 16-point patches, can replay.
+Other calls run eagerly. Resident graphs hold GPU memory outside the
+numerical admission envelope, and this mode has no measured memory ceiling.
+
+### Requirements for all graph modes
 
 Use synchronous FP32 execution on one GPU with fixed weights and TF32
 disabled. Leave block scheduling and compilation off. Measure startup and

@@ -97,8 +97,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                     None, BATCHED_GRAPH_ROWS):
                 raise ValueError(f'Moirai {moirai_forecast_graph} CUDA graphs require four slots, eight batch rows and no blocks')
             max_num_seqs, forecast_batch_rows = BATCHED_GRAPH_SLOTS, BATCHED_GRAPH_ROWS
+        elif moirai_forecast_graph == 'dynamic':
+            if continuous_batching:
+                raise ValueError('Moirai dynamic CUDA graphs cannot be combined with --continuous-batching')
         elif moirai_forecast_graph != 'fixed':
-            raise ValueError('--moirai-forecast-graph requires fixed, mixed or fused')
+            raise ValueError('--moirai-forecast-graph requires fixed, mixed, fused or dynamic')
         elif continuous_batching or forecast_batch_rows is not None or max_num_seqs not in (None, 1):
             raise ValueError('--moirai-forecast-graph requires one scheduled request without blocks or fusion')
     if toto_forecast_graph is None and selected.name == 'toto2':
@@ -373,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                        help='Enable forecast-block scheduling for TimesFM, Toto or Moirai (default: 4 slots)')
     serve.add_argument('--forecast-queue-limit', type=int,
                        help='Maximum numerical HTTP requests waiting/running (block default: 16; overflow: 503)')
-    serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed', 'fused'),
+    serve.add_argument('--moirai-forecast-graph', nargs='?', const='fixed', choices=('fixed', 'mixed', 'fused', 'dynamic'),
                        help='Replay Moirai B5/C512/H96 (fixed), B2/4/6/8 C512/H1024 (mixed), '
                             'or B1–4 C2048/H96 (fused). Mixed and fused use four slots.')
     rows, context, horizon = FORECAST_GRAPH_SHAPE
