@@ -80,16 +80,23 @@ each output in slot order. Unless `VTSFM_FUSE_CONTEXTS=1` is set, every row
 must fill the context width. Clients
 can request different quantiles because the model computes all native channels.
 
-Experimental: `VTSFM_FUSE_HORIZONS=1` (TimesFM and Toto only) also lets
+Experimental: `VTSFM_FUSE_HORIZONS=1` also lets
 requests with the same context width but different horizons share a call
 when their horizons end in the same output block (128 steps for TimesFM,
-768 for Toto). The call runs at the longest horizon and each response keeps
-its own leading steps. A native A100 probe found the leading steps of a
-longer forecast equal to the shorter forecast for these two models in FP32
-on synthetic inputs at context widths 128, 512 and 2048
-(TimesFM exactly, Toto within 4e-5); Moirai did not hold at every horizon
-and is excluded. Served parity under load has to pass before this becomes a
-default. The option requires FP32 with TF32 disabled, because fused BF16
+768 for Toto, 64 for Moirai). The call runs at the longest horizon and each
+response keeps its own leading steps. A native A100 probe found the leading
+steps of a longer forecast equal to the shorter forecast for TimesFM and
+Toto in FP32 on synthetic inputs at context widths 128, 512 and 2048
+(TimesFM exactly, Toto within 4e-5). Moirai feeds nine quantile paths back
+in every 64-step round, so the difference between two call shapes grows by
+about 3 to 5 times per round. In a native A100 check of single rows against
+the same rows in calls of 2, 4 and 8, the first step outside the `1e-4`
+gate was 219 on MetroPT windows and 197 on synthetic inputs. No step up to
+192 left the gate. Moirai therefore fuses only blocks that end by step 192,
+and longer blocks share a call only at equal horizons. Equal horizons past
+step 192 can also leave the gate, with or without this option, whenever
+requests share a call. Served parity under load has to pass
+before this becomes a default. The option requires FP32 with TF32 disabled, because fused BF16
 and TF32 forecasts drift
 ([#145](https://github.com/vinli0921/vTSFM/issues/145)). With the option on,
 the worker also sets strict FP32 matmuls itself after loading the model, so it
