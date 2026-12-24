@@ -184,9 +184,10 @@ def _dynamic_graph(monkeypatch, limit, clock=None, free=8 * 1024**3):
             self.shape, self.closed = shape, False
             built.append(shape)
 
-        def replay(self, context):
+        def replay(self, context, inputs=None):
             assert not self.closed
-            return context[:, None, :1] + self.shape[2]
+            self.inputs = inputs
+            return (context[:, None, :1] + self.shape[2]).expand(-1, -1, self.shape[2])
 
         def close(self):
             self.closed = True
@@ -195,7 +196,8 @@ def _dynamic_graph(monkeypatch, limit, clock=None, free=8 * 1024**3):
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
     # By default every call follows an idle gap, so the third call of a shape captures.
     owner = module.MoiraiForecastGraph(mode='dynamic', limit=limit, clock=clock or itertools.count().__next__,
-                                       capture_type=Capture)
+                                       capture_type=Capture,
+                                       convert=lambda runtime, context, horizon: ('converted', context.size(1), horizon))
     with pytest.raises(RuntimeError, match='not initialized'):
         owner.try_forecast(torch.ones(1, 64), [64], 16)
     owner.runtime, owner.device, owner.setup = object(), 'cuda', {'seconds': 0.0, 'capture_seconds': 0.0}
@@ -207,13 +209,16 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
     context = torch.ones(3, 64)
     assert owner.try_forecast(context, [64] * 3, 16) is None
     assert owner.try_forecast(context, [64] * 3, 16) is None
-    torch.testing.assert_close(owner.try_forecast(context, [64] * 3, 16), context[:, None, :1] + 16)
+    torch.testing.assert_close(owner.try_forecast(context, [64] * 3, 16), context[:, None, :1].expand(-1, -1, 16) + 16)
     assert built == [(3, 64, 16)]
-    # Padded histories and partial patches never count toward a capture.
+    assert owner.captures[3, 64, 16].inputs is None
+    # Padded histories never count toward a capture.
     for _ in range(4):
         assert owner.try_forecast(context, [64, 64, 48], 16) is None
-        assert owner.try_forecast(context, [64] * 3, 24) is None
-        assert owner.try_forecast(torch.ones(3, 72), [72] * 3, 16) is None
+    # Calls in the same patch counts share the graph through their own native inputs.
+    result = owner.try_forecast(torch.ones(3, 50), [50] * 3, 9)
+    assert result.shape == (3, 1, 9) and result.untyped_storage().nbytes() == result.numel() * 4
+    assert owner.captures[3, 64, 16].inputs == ('converted', 50, 9)
     assert built == [(3, 64, 16)]
     for horizon in (32, 48):
         for _ in range(3):
@@ -226,7 +231,7 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
         assert owner.try_forecast(torch.ones(1, 96), [96], 16) is None
     snapshot = owner.snapshot()
     assert (snapshot['resident_graphs'], snapshot['evictions'], snapshot['failed_captures']) == (1, 2, 1)
-    assert (snapshot['capture_attempts'], snapshot['graph_replays']) == (4, 3)
+    assert (snapshot['capture_attempts'], snapshot['graph_replays']) == (4, 4)
     captures = list(owner.captures.values())
     owner.close()
     assert all(capture.closed for capture in captures) and not owner.captures

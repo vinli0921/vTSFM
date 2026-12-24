@@ -209,7 +209,7 @@ optimized univariate attention.
 ```
 
 Dynamic mode captures graphs while serving and keeps the ordinary slot
-count and row limit. A call shape (rows, context, horizon) runs eagerly
+count and row limit. A call shape runs eagerly
 twice. Its third call captures the graph inside that request, which adds
 the capture time to that one request. While calls arrive back to back (less
 than 20 ms since the last call ended), the capture waits for an idle moment
@@ -217,9 +217,13 @@ or the shape's ninth call. The worker keeps the 32 most recently used
 graphs (`VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT`, 1 to 64). A capture is skipped
 when less than 2 GiB of device memory is free or when it runs out of memory.
 
-Shapes are not rounded. Only calls whose rows share one unpadded context
-length, with context and horizon in whole 16-point patches, can replay.
-Other calls run eagerly. Resident graphs hold GPU memory outside the
+Calls in the same patch counts share a graph: a shape is the rows, the
+context in 16-point patches and the horizon in 16-point patches. A call with
+a partial first patch replaces all six native input tensors of the graph
+with its own, whose masks mark the partial patch, and the response keeps its
+own horizon. Longer left padding, different patch counts and whole decode
+rounds are not shared, because they change the forecast. Calls with padded
+rows run eagerly. Resident graphs hold GPU memory outside the
 numerical admission envelope, and this mode has no measured memory ceiling.
 
 ### Requirements for all graph modes

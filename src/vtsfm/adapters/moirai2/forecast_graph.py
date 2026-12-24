@@ -24,6 +24,14 @@ def _decode(model, inputs, quantiles, shape):
     return output.transpose(1, 2).flatten(2)
 
 
+def _convert(runtime, context, horizon):
+    """Return the six native input tensors of fully observed [rows, width] histories."""
+    runner = runtime._forecast_runner((context.size(1), horizon, context.device), runtime._cached_runner)
+    history = context.unsqueeze(-1)
+    return runner._convert(PATCH_SIZE, history, torch.ones_like(history, dtype=torch.bool),
+                           torch.zeros(context.shape, device=context.device, dtype=torch.bool))
+
+
 class _Capture:
     """Keep tensor addresses alive even if the worker evicts a forecast wrapper."""
 
@@ -50,15 +58,29 @@ class _Capture:
         self.device, self.stream, self.output = device, stream, output
         self.graph = graph
 
-    def replay(self, context):
+    def replay(self, context, inputs=None):
+        """Replay with [rows, width] histories, or with the native inputs of a narrower call.
+
+        ``inputs`` are the six tensors that the native conversion builds for a
+        call in the same patch counts as this capture. Its masks mark the
+        partial first patch, so all six replace the captured inputs.
+        """
         if context.device != self.device or context.dtype != torch.float32:
             raise ValueError('Moirai CUDA graph requires FP32 histories on the capture device')
+        if inputs is not None and (len(inputs) != len(self.inputs) or any(
+                new.shape != old.shape or new.dtype != old.dtype for new, old in zip(inputs, self.inputs))):
+            raise ValueError('Moirai CUDA graph inputs must match the captured patch counts')
         caller = torch.cuda.current_stream(self.device)
         self.stream.wait_stream(caller)
         with torch.cuda.stream(self.stream):
-            context.record_stream(self.stream)
-            # The decoder clones the targets before writing recursive predictions.
-            self.inputs[0][:, :context.size(1) // PATCH_SIZE].copy_(context.unflatten(1, (-1, PATCH_SIZE)))
+            if inputs is None:
+                context.record_stream(self.stream)
+                # The decoder clones the targets before writing recursive predictions.
+                self.inputs[0][:, :context.size(1) // PATCH_SIZE].copy_(context.unflatten(1, (-1, PATCH_SIZE)))
+            else:
+                for new, old in zip(inputs, self.inputs):
+                    new.record_stream(self.stream)
+                    old.copy_(new)
             self.graph.replay()
             output = self.output.clone()
         caller.wait_stream(self.stream)
@@ -74,18 +96,20 @@ class MoiraiForecastGraph:
     """Replay captured whole forecasts; other call shapes run eagerly.
 
     'fixed', 'mixed' and 'fused' capture their shapes at worker startup.
-    'dynamic' (experimental) captures a call shape (rows, context, horizon)
-    after DYNAMIC_GRAPH_HITS eager calls, inside the request that triggers it,
+    'dynamic' (experimental) captures a call shape (rows, context patches,
+    horizon patches) after DYNAMIC_GRAPH_HITS eager calls, inside the request that triggers it,
     and keeps the `limit` most recently used graphs.
     """
 
-    def __init__(self, *, mode='fixed', limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, capture_type=None):
+    def __init__(self, *, mode='fixed', limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, capture_type=None,
+                 convert=_convert):
         self.lock = Lock()
         self.mode = mode
         self.dynamic = mode == 'dynamic'
         self.limit, self.clock = limit, clock
         # Tests replace the capture.
         self.capture_type = capture_type or _Capture
+        self.convert = convert
         self.runtime = self.device = self.last_finished = None
         self.hits, self.failed = {}, set()
         self.evictions = self.deferred = 0
@@ -172,15 +196,20 @@ class MoiraiForecastGraph:
     def try_forecast(self, context, lengths, horizon):
         """Return None for padded histories or shapes outside the captured set."""
         shape = (*context.shape, horizon)
+        inputs = None
         with self.lock:
             if self.dynamic:
                 if self.runtime is None:
                     raise RuntimeError('Moirai CUDA graph was not initialized by the forecast worker')
-                # The capture decodes whole patches of an unpadded history.
+                # Calls in the same patch counts share a graph: the native conversion
+                # pads a partial first patch inside its token and predicts whole patches.
+                rows, width = context.shape
+                shape = (rows, -(-width // PATCH_SIZE) * PATCH_SIZE, -(-horizon // PATCH_SIZE) * PATCH_SIZE)
                 capture = None
-                if (context.size(1) % PATCH_SIZE == 0 and horizon % PATCH_SIZE == 0
-                        and all(n == context.size(1) for n in lengths)):
+                if all(n == width for n in lengths):
                     capture = self._capture_dynamic(shape)
+                if capture is not None and shape != (rows, width, horizon):
+                    inputs = self.convert(self.runtime, context, horizon)
             elif shape not in self.replays or any(n != context.size(1) for n in lengths):
                 capture = None
             elif not self.captures:
@@ -191,9 +220,12 @@ class MoiraiForecastGraph:
                 self.fallbacks += 1
                 self.fallback_rows += context.size(0)
                 return None
-            output = capture.replay(context)
+            output = capture.replay(context) if inputs is None else capture.replay(context, inputs)
             self.replays[shape] += 1
             self.last_finished = self.clock()
+            if output.shape[-1] > horizon:
+                # Own compact storage instead of a view into the longer result.
+                output = output[..., :horizon].clone()
             return output
 
     def finished(self):
