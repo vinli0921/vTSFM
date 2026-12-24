@@ -21,6 +21,11 @@ MOIRAI_UNIVARIATE_ENGINE = "vtsfm-moirai-univariate"
 OPTIONAL_ENGINES = (COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE)
 BASE64_ENGINES = ("vtsfm-whole", "vtsfm-continuous", MOIRAI_UNIVARIATE_ENGINE, "fastapi")
 PAYLOAD_FORMS = ("json", "base64")
+# W6 contract: 16 offers every 250 ms, mixed (series, history, horizon) sizes in this case order.
+W6_BURST_SIZE = 16
+W6_BURST_INTERVAL_S = .25
+W6_PATTERN = (3, 0, 3, 1, 2, 1, 2, 0)
+W6_SHAPES = ((1, 128, 128), (2, 128, 513), (1, 512, 129), (2, 512, 1024))
 MIB = 1024 ** 2
 
 
@@ -112,8 +117,25 @@ def _point(directory, entry, engine, cases):
     native = engine == "native"
     sequential = entry["load"] == "sequential"
     offsets = [item["offset_s"] for item in plan]
+    if entry["workload"] == "W6":
+        names = entry["names"]
+        _require(entry["load"] == ("sequential" if native else "mixed-burst"), "W6 load differs from mixed bursts")
+        # Check the row count before indexing, then every history: a ragged row can
+        # change batching and so the workload being compared.
+        _require(len(names) == len(W6_SHAPES) and all(
+            len(inputs := cases[name]["data"]["inputs"]) == rows
+            and all(len(item["target"]) == context for item in inputs)
+            and cases[name]["data"]["parameters"]["prediction_length"] == horizon
+            for name, (rows, context, horizon) in zip(names, W6_SHAPES)), "W6 cases differ from the pinned mixed sizes")
+        _require([item["case"] for item in plan] == [names[W6_PATTERN[index % len(W6_PATTERN)]]
+                                                     for index in range(len(plan))],
+                 "W6 case order differs from the fixed mixed sequence")
     if sequential:
         _require(all(offset is None for offset in offsets), "Sequential plan has a scheduled arrival")
+    elif entry["load"] == "mixed-burst":
+        _require(all(_finite(offset) and math.isclose(offset, index // W6_BURST_SIZE * W6_BURST_INTERVAL_S,
+                                                      abs_tol=1e-9)
+                     for index, offset in enumerate(offsets)), "W6 arrivals differ from 16 offers every 250 ms")
     else:
         _require(all(_finite(offset) for offset in offsets) and offsets[0] == 0
                  and all(a < b for a, b in zip(offsets, offsets[1:])), "Invalid scheduled arrivals")
@@ -122,6 +144,7 @@ def _point(directory, entry, engine, cases):
                          for index, offset in enumerate(offsets)), "W4 arrivals differ from the fixed 1 ms burst")
 
     latencies, service_latencies, errors, counts = [], [], [], Counter()
+    by_case = defaultdict(list)
     served_series = 0
     for sample, item in zip(samples, plan, strict=True):
         name, ids = item["case"], item["item_ids"]
@@ -133,6 +156,10 @@ def _point(directory, entry, engine, cases):
             _require(series == 1 and len(case["data"]["inputs"][0]["target"]) == 2048
                      and case["data"]["parameters"]["prediction_length"] == 96,
                      "Optional export was measured outside B1/C2048/H96")
+        if entry["workload"] == "W6" and not sequential:
+            # Sojourn times count from the recorded offer, so it must follow the W6 plan.
+            _require(_finite(sample.get("offset_s")) and math.isclose(sample["offset_s"], item["offset_s"], abs_tol=1e-9),
+                     "W6 recorded offers differ from the planned bursts")
         status = sample["status"]
         counts[status] += 1
         if status == "rejected":
@@ -146,6 +173,7 @@ def _point(directory, entry, engine, cases):
         _require(_finite(elapsed) and elapsed > 0 and _finite(wall) and wall + 1e-9 >= elapsed,
                  "Invalid submit-to-reply or offer-to-reply timing")
         latencies.append(wall * 1000)
+        by_case[name].append(wall * 1000)
         if native and not sequential:
             service_latencies.append(elapsed * 1000)
         errors.append(_check_parity(sample, case, series))
@@ -171,7 +199,10 @@ def _point(directory, entry, engine, cases):
         "source": str(directory), "offered": len(plan), "completed": counts["passed"],
         "rejected": counts["rejected"], "failed": counts["failed"], "served_series": served_series,
         "wall_s": elapsed, "request_s": counts["passed"] / elapsed, "series_s": served_series / elapsed,
-        "realized_offer_s": None if sequential else (len(plan) - 1) / (offsets[-1] - offsets[0]),
+        "realized_offer_s": None if sequential or offsets[-1] == offsets[0]
+        else (len(plan) - 1) / (offsets[-1] - offsets[0]),
+        "_latencies_by_case": dict(by_case), "_offered_by_case": Counter(item["case"] for item in plan),
+        "_series_by_case": {item["case"]: len(item["item_ids"]) for item in plan},
         "slo_met": None if native or entry["workload"] != "W3" else
         counts["passed"] == len(plan) and metrics["p99_ms"] <= SLO_MS,
         "max_abs_error": max(errors, default=None), "_latencies": latencies, "_service_latencies": service_latencies,
@@ -289,6 +320,23 @@ def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
         row.update(_quantiles([latency for repeat in accepted for latency in repeat["_latencies"]]))
         row["request_s"] = row["completed"] / elapsed
         row["series_s"] = sum(repeat["served_series"] for repeat in accepted) / elapsed
+        if workload == "W6":
+            # Short and long requests share each burst. Report each size on its own.
+            # Start from every offered size so a size whose requests were all rejected
+            # stays visible with zero completions and no percentiles.
+            pooled = {name: [] for repeat in accepted for name in repeat["_offered_by_case"]}
+            offered = Counter()
+            for repeat in accepted:
+                offered.update(repeat["_offered_by_case"])
+                for name, values in repeat["_latencies_by_case"].items():
+                    pooled[name].extend(values)
+            # Each size's rates use the same pooled wall time as the overall rates,
+            # so the sizes add up to them. A fully rejected size reports zero.
+            series = {name: count for repeat in accepted for name, count in repeat["_series_by_case"].items()}
+            row["by_case"] = {name: {"offered": offered[name], "completed": len(values),
+                                     "request_s": len(values) / elapsed,
+                                     "series_s": len(values) * series[name] / elapsed, **_quantiles(values)}
+                              for name, values in sorted(pooled.items())}
         row["slo_met"] = complete and all(repeat["slo_met"] for repeat in accepted) if workload == "W3" and not native_fifo else None
         if native_fifo:
             row["service_time"] = _quantiles([sample for repeat in accepted for sample in repeat["_service_latencies"]])
@@ -335,7 +383,7 @@ def summarize(roots, revision):
     sources, issues, startup = [], [], []
     records, identity, plans, native_plans = defaultdict(list), {}, defaultdict(list), defaultdict(list)
     reference_hashes = defaultdict(dict)
-    optional = set()
+    optional, declared = set(), set()
     native_fifo_w3 = False
     cohort = None
     cohort_payload_form = None
@@ -370,6 +418,14 @@ def summarize(roots, revision):
         config = manifest["configuration"]
         native_fifo_w3 |= bool(config.get("native_fifo_w3") or any(
             point["workload"] == "W3" for point in config.get("native_expected_points", ())))
+        # W6 is outside the archived mandatory matrix. A run that schedules it must still complete it.
+        for engines, points in ((("native",), config.get("native_expected_points", ())),
+                                (config.get("engines", ()), config.get("expected_points", ()))):
+            declared.update(
+                (adapter, _engine(engine), _point_key(point)) for point in points if point["workload"] == "W6"
+                for engine in engines if engine in config.get("engines", ()) and engine not in OPTIONAL_ENGINES
+                and (engine == "native") == (point["load"] == "sequential")
+            )
         if COMPILED_ENGINE in config.get("engines", ()):
             optional.update(
                 (adapter, COMPILED_ENGINE, _point_key(point)) for point in config["expected_points"]
@@ -445,7 +501,7 @@ def summarize(roots, revision):
     required = {(adapter, engine, key) for adapter in ADAPTER_ROWS for engine, key in _required(adapter)}
     sort_key = lambda item: (item[0], item[2][0], item[2][1], item[2][2] or 0, item[1])
     rows = [_aggregate(adapter, engine, key, records.get((adapter, engine, key), []), native_fifo_w3)
-            for adapter, engine, key in sorted(required | optional | records.keys(), key=sort_key)]
+            for adapter, engine, key in sorted(required | optional | declared | records.keys(), key=sort_key)]
     highest_rates = {}
     for row in rows:
         if row["workload"] == "W3" and row["engine"] != "native":
@@ -484,9 +540,11 @@ def markdown(report):
         "Toto W4/W5 are outside the mandatory matrix. Triton TorchScript is optional at B1/C2048/H96."
         " Moirai univariate attention is optional on Moirai.",
         "Warmed NVML is sampled after warmup and before timed requests. Peak NVML is sampled device residency.",
-        "Ranges show repeat-to-repeat variation, not confidence intervals.", "",
+        "Ranges show repeat-to-repeat variation, not confidence intervals.",
+        "W6 offers mixed sizes in bursts of 16 every 250 ms. It appears when a source run schedules it.", "",
     ]
-    for workload in ("W1", "W2", "W3", "W4", "W5"):
+    mixed = [cell for cell in report["cells"] if cell["workload"] == "W6"]
+    for workload in ("W1", "W2", "W3", "W4", "W5", *(("W6",) if mixed else ())):
         lines += [f"## {workload}", "",
                   "| Model | Case / offer | Engine | Status | Done/offered | p50 / p95 / p99 ms | req/s (range) | series/s | Warm / peak NVML MiB | Peak allocated / reserved MiB | 500 ms SLO |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
@@ -504,6 +562,17 @@ def markdown(report):
                 f"{val('warmed_nvml_mib')} / {val('peak_nvml_mib')} | "
                 f"{val('peak_allocated_mib')} / {val('peak_reserved_mib')} | {slo} |"
             )
+        lines.append("")
+    if mixed:
+        lines += ["## W6 by request size", "",
+                  "Native rows time one model call at a time. HTTP rows time the scheduled offer through the reply.", "",
+                  "| Model | Engine | Case | Done / offered | Requests/s | Series/s | p50 / p95 / p99 ms |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
+        for row in mixed:
+            for name, shape in row.get("by_case", {}).items():
+                lines.append(f"| {row['adapter']} | {row['engine']} | {name} | {shape['completed']} / {shape['offered']} | "
+                             f"{_value(shape['request_s'])} | {_value(shape['series_s'])} | "
+                             + " / ".join(_value(shape.get(f"p{cut}_ms")) for cut in (50, 95, 99)) + " |")
         lines.append("")
     lines += ["## W3 highest tested passing offer", "",
               "All three repeats must fully complete at a p99 of 500 ms or less.", "",
