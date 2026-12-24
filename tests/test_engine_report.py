@@ -275,3 +275,14 @@ def test_report_rejects_mixed_payload_forms_and_accepts_matched_base64(tmp_path)
     mixed_reverse = summarize([first_b64, json_root], "2e13348")
     assert len(mixed_reverse["sources"]) == 1
     assert "Payload form differs" in mixed_reverse["issues"][0]["error"]
+
+
+def test_wide_servers_never_hide_a_baseline_lead_over_the_four_slot_server(tmp_path):
+    # FastAPI beats the four-slot server; a much faster 16-slot server must not mask that.
+    _run(tmp_path / "run", engines=("vtsfm-whole", "vtsfm-whole-wide", "fastapi"),
+         durations={"vtsfm-whole": .1, "vtsfm-whole-wide": .01, "fastapi": .07})
+    report = summarize([tmp_path / "run"], "2e13348")
+    assert not any(cell["engine"] == "vtsfm-whole-wide" for cell in report["cells"])
+    assert len(report["excluded_servers"]) == 3
+    leads = {(gap["engine"], gap["vtsfm"], gap["metric"]) for gap in report["gap_candidates"]}
+    assert ("fastapi", "vtsfm-whole", "request_s") in leads

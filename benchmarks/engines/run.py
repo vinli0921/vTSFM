@@ -1,8 +1,9 @@
 """Matched independent-native and HTTP forecasts for the TSFM serving comparison."""
 
 from collections import Counter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from copy import deepcopy
+from dataclasses import asdict
 import argparse
 import importlib.metadata
 import hashlib
@@ -34,7 +35,9 @@ from model_integration_support import QUANTILES, compare_response, wire_data  # 
 
 ENGINES = ('vtsfm-whole', 'vtsfm-continuous', 'fastapi', 'ray', 'triton')
 MOIRAI_UNIVARIATE_ENGINE = 'vtsfm-moirai-univariate'
-VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE)
+# Whole forecasts at the adapter's wider eager FP32 admission ceiling (more slots and rows).
+WIDE_ENGINE = 'vtsfm-whole-wide'
+VTSFM_ENGINES = (*ENGINES[:2], MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE)
 BASE64_ENGINES = (*VTSFM_ENGINES, 'fastapi')
 COMPILED_ENGINE = 'triton-compiled'
 RATES = (5., 10., 20., 40., 80., 160.)
@@ -410,14 +413,30 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
     return {**point, 'directory': directory.name, 'status': result['status']}
 
 
+@contextmanager
+def _launch_environment(values):
+    """Set process environment variables while a launch command is built, then restore them."""
+    saved = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def environment(args):
     env = os.environ.copy()
     # Import server modules as benchmarks.engines.* so triton.py cannot shadow
     # the installed Triton compiler when Torch or vLLM imports it.
     env.update(PYTHONPATH=os.pathsep.join(map(str, (ROOT / 'src', ROOT / 'tests', ROOT))),
-               OMP_NUM_THREADS='4', MKL_NUM_THREADS='4', NVIDIA_TF32_OVERRIDE='0', TRITON_DEFAULT_FP_FUSION='0', CUDA_DEVICE_ORDER='PCI_BUS_ID',
-               CUDA_VISIBLE_DEVICES=str(args.gpu), VTSFM_TEST_ADAPTER=args.adapter, VTSFM_TEST_PRECISION='fp32',
-               VTSFM_FORECAST_EXECUTION='eager', VTSFM_PRECISION='fp32',
+               OMP_NUM_THREADS='4', MKL_NUM_THREADS='4',
+               NVIDIA_TF32_OVERRIDE='1' if args.precision == 'tf32' else '0', TRITON_DEFAULT_FP_FUSION='0', CUDA_DEVICE_ORDER='PCI_BUS_ID',
+               CUDA_VISIBLE_DEVICES=str(args.gpu), VTSFM_TEST_ADAPTER=args.adapter, VTSFM_TEST_PRECISION=args.precision,
+               VTSFM_FORECAST_EXECUTION='eager', VTSFM_PRECISION=args.precision,
                HF_HUB_OFFLINE='1', PYTHONUNBUFFERED='1',
                RAY_USAGE_STATS_ENABLED='0', RAY_SERVE_LOG_TO_STDERR='1')
     # Clear inherited options so the baseline cannot enable optimizations by accident.
@@ -480,18 +499,32 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
     if engine == COMPILED_ENGINE:
         workloads = {name: names for name, names in workloads.items() if name in ('w1', 'w3')}
         cases = {name: cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
-    cap = get_adapter(args.adapter).admission_limits.max_execution_rows
-    settings = dict(precision='fp32', execution='eager', TF32_override='0', attention='upstream',
+    spec = get_adapter(args.adapter)
+    wide = engine == WIDE_ENGINE
+    limits = spec.eager_fp32_admission_ceiling if wide else spec.admission_limits
+    cap, slots = limits.max_execution_rows, limits.max_scheduled_requests
+    settings = dict(precision=args.precision, execution='eager', TF32_override=env['NVIDIA_TF32_OVERRIDE'],
+                    attention='upstream',
                     max_active_slots=1, max_model_rows=cap, benchmark_gpu_uuid=monitor.uuid)
     if engine in BASE64_ENGINES:
         settings['payload_form'] = args.payload_form
     ray_runtime = None
     if engine in VTSFM_ENGINES:
         continuous = engine == 'vtsfm-continuous'
-        command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
-            max_num_seqs=4, forecast_batch_rows=cap, forecast_queue_limit=128,
-            continuous_batching=continuous, forecast_execution='eager', forecast_precision='fp32',
-            toto_forecast_graph=toto_forecast_graph)
+        limits_file = None
+        if wide:
+            limits_file = directory / 'forecast-limits.json'
+            _write(limits_file, asdict(limits))
+        if args.adapter == 'moirai2':
+            settings['attention'] = 'univariate' if engine == MOIRAI_UNIVARIATE_ENGINE else 'upstream'
+        # build_vllm_command validates against this process's environment. Give it the
+        # engine's attention so an inherited setting cannot reject or change the launch.
+        with _launch_environment({'VTSFM_MOIRAI_ATTENTION': settings['attention']}
+                                 if args.adapter == 'moirai2' else {}):
+            command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
+                max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
+                continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
+                toto_forecast_graph=toto_forecast_graph)
         if toto_forecast_graph is not None:
             from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
             from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
@@ -505,7 +538,6 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             if key in plugin:
                 env[key] = plugin[key]
         if args.adapter == 'moirai2':
-            settings['attention'] = 'univariate' if engine == MOIRAI_UNIVARIATE_ENGINE else 'upstream'
             env['VTSFM_MOIRAI_ATTENTION'] = settings['attention']
         if args.adapter == 'timesfm25':
             settings['timesfm_flip_layout'] = env['VTSFM_TIMESFM_FLIP_LAYOUT']
@@ -521,7 +553,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
-        settings.update(max_active_slots=4, forecast_batch_rows=cap, forecast_queue_limit=128,
+        settings.update(max_active_slots=slots, forecast_batch_rows=cap, forecast_queue_limit=128,
                         continuous_batching=continuous, launch_environment={k: env.get(k) for k in launch_keys},
                         prefill_group_steps=env.get(PREFILL_GROUP_STEPS_ENV, '0') if continuous else None,
                         vllm='0.33.0', vllm_runner='V1', batch_wait_ms=0, diagnostic_trace=args.diagnostic)
@@ -605,8 +637,8 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             if engine in VTSFM_ENGINES:
                 record['metadata'] = memory(control, url, 'vllm', 'config')
                 ensure_worker_gpu(record['metadata'], monitor.uuid, require_uuid=True)
-                if record['metadata']['cuda_matmul_allow_tf32']:
-                    raise ValueError('vTSFM CUDA matmul TF32 enabled')
+                if record['metadata']['cuda_matmul_allow_tf32'] != (args.precision == 'tf32'):
+                    raise ValueError(f'vTSFM CUDA matmul TF32 setting does not match {args.precision}')
             elif engine in ('fastapi', 'ray'):
                 response = control.get(url + '/metadata', timeout=20)
                 response.raise_for_status()
@@ -699,7 +731,9 @@ def main():
     parser.add_argument('--adapter', choices=ADAPTERS, required=True)
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE))
+    parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE, WIDE_ENGINE))
+    parser.add_argument('--precision', choices=('fp32', 'tf32'), default='fp32',
+                        help='Precision for vTSFM and the native reference; other engines support only fp32')
     parser.add_argument('--payload-form', choices=('json', 'base64'), default='json',
                         help='Use compact FP32 input for eligible FastAPI and vTSFM requests')
     parser.add_argument('--ray-overlay', type=Path)
@@ -728,6 +762,13 @@ def main():
         parser.error('This comparison uses forecast-block scheduling only for TimesFM')
     if MOIRAI_UNIVARIATE_ENGINE in args.engines and args.adapter != 'moirai2':
         parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --adapter moirai2')
+    if not args.native_worker and args.precision != 'fp32' and any(engine not in VTSFM_ENGINES for engine in args.engines):
+        parser.error('Only vTSFM engines support --precision tf32')
+    if MOIRAI_UNIVARIATE_ENGINE in args.engines and args.precision != 'fp32':
+        # The server rejects univariate attention outside FP32; fail before any native round runs.
+        parser.error(f'{MOIRAI_UNIVARIATE_ENGINE} requires --precision fp32')
+    if WIDE_ENGINE in args.engines and args.precision != 'fp32':
+        parser.error(f'{WIDE_ENGINE} requires --precision fp32; no other precision qualifies for the wider ceiling')
     if args.payload_form == 'base64' and any(engine not in BASE64_ENGINES for engine in args.engines):
         parser.error('base64 payloads require FastAPI or vTSFM')
     if not args.native_worker and any(engine.startswith('triton') for engine in args.engines):
@@ -754,6 +795,13 @@ def main():
         parser.error('Requested workloads are missing from the case manifest')
     workloads = {name: declared[name] for name in selected}
     cases = {name: all_cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
+    if args.payload_form == 'base64':
+        # A case that cannot be sent compactly would fail parity and skip its
+        # workload in every HTTP round, after the native rounds already ran.
+        ragged = [name for name, case in cases.items() if wire_data(case['data'], 'b64')[1] != 'b64']
+        if ragged:
+            parser.error('base64 payloads require equal-length finite series with item_ids; use --payload-form json '
+                         f'for these cases (for example mixed W3): {", ".join(ragged)}')
     if len(set(args.rates)) != len(args.rates) or any(not 0 < rate < float('inf') for rate in args.rates):
         parser.error('Use unique positive finite W3 rates')
     spec = get_adapter(args.adapter)
@@ -783,7 +831,7 @@ def main():
         packages=packages, model_id=spec.model_id, model_revision=spec.model_revision,
         case_manifest_sha256=_sha(raw_cases), native_reference_sha256=None,
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
-            rounds=args.rounds, requests=args.requests, payload_form=args.payload_form,
+            rounds=args.rounds, requests=args.requests, payload_form=args.payload_form, precision=args.precision,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
             expected_points=list(configurations(workloads, rates=args.rates)),
             native_expected_points=list(configurations(workloads, native=True, rates=args.rates))), servers=[])
@@ -797,7 +845,7 @@ def main():
             with OwnedProcesses(directory) as owner:
                 command = [sys.executable, '-m', 'benchmarks.engines.run', '--adapter', args.adapter, '--cases', str(args.cases),
                            '--output', str(args.output), '--rounds', str(args.rounds), '--requests', str(args.requests),
-                           '--gpu', str(args.gpu), '--seed', str(args.seed), '--native-worker']
+                           '--gpu', str(args.gpu), '--seed', str(args.seed), '--precision', args.precision, '--native-worker']
                 if args.workloads:
                     command.extend(['--workloads', *args.workloads])
                 command.extend(['--rates', *map(str, args.rates)])
@@ -816,7 +864,8 @@ def main():
                 manifest['servers'].append(json.loads((native_dir / 'server.json').read_bytes()))
         else:
             prior = json.loads((args.reference_dir / 'manifest.json').read_bytes())
-            if prior['commit'] != sha or prior['case_manifest_sha256'] != _sha(raw_cases):
+            if (prior['commit'] != sha or prior['case_manifest_sha256'] != _sha(raw_cases)
+                    or prior['configuration'].get('precision', 'fp32') != args.precision):
                 raise ValueError('Cannot reuse mismatched native reference')
             reference_path = args.reference_dir / 'native-reference.json'
             (args.output / 'native-reference.json').write_bytes(reference_path.read_bytes())

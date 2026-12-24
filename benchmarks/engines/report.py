@@ -18,6 +18,8 @@ MIN_REQUESTS = 100
 HTTP_BASELINES = ("fastapi", "ray", "triton")
 COMPILED_ENGINE = "triton-compiled"
 MOIRAI_UNIVARIATE_ENGINE = "vtsfm-moirai-univariate"
+# Wider-ceiling servers (16 slots) are not matched against four-slot baselines. Summarize them separately.
+WIDE_ENGINE = "vtsfm-whole-wide"
 OPTIONAL_ENGINES = (COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE)
 BASE64_ENGINES = ("vtsfm-whole", "vtsfm-continuous", MOIRAI_UNIVARIATE_ENGINE, "fastapi")
 PAYLOAD_FORMS = ("json", "base64")
@@ -332,7 +334,7 @@ def _gap_candidates(rows):
 
 def summarize(roots, revision):
     """Check the run records and report failed, partial and missing cells alongside valid results."""
-    sources, issues, startup = [], [], []
+    sources, issues, startup, excluded = [], [], [], []
     records, identity, plans, native_plans = defaultdict(list), {}, defaultdict(list), defaultdict(list)
     reference_hashes = defaultdict(dict)
     optional = set()
@@ -399,6 +401,11 @@ def summarize(roots, revision):
             if engine != "native":
                 http_position = order_positions[round_id]
                 order_positions[round_id] += 1
+            if engine == WIDE_ENGINE:
+                # A faster 16-slot result would hide a baseline's lead over the four-slot server.
+                excluded.append({"source": str(directory), "engine": engine,
+                                 "reason": "Wider-ceiling server; summarize separately"})
+                continue
             try:
                 server_error = _server_error(root, server, engine, manifest)
             except (OSError, ValueError, TypeError, KeyError) as error:
@@ -455,7 +462,7 @@ def summarize(roots, revision):
                 highest_rates[key] = max(previous or 0, row["offered_rate"])
     return {
         "target_revision": revision, "payload_form": cohort_payload_form, "sources": sources, "issues": issues,
-        "startup": startup,
+        "excluded_servers": excluded, "startup": startup,
         "w3_highest_passing_rate": [dict(adapter=key[0], engine=key[1], rate=rate)
                                     for key, rate in sorted(highest_rates.items())],
         "cells": rows, "coverage_complete": not any(not issue.get("optional") for issue in issues) and all(

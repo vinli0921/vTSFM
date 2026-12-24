@@ -3,6 +3,7 @@
 import base64
 from contextlib import nullcontext
 import json
+import os
 import struct
 import sys
 from types import SimpleNamespace
@@ -125,21 +126,23 @@ def test_experimental_arms_refuse_incompatible_configuration(monkeypatch, capsys
     assert error in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('adapter,engine,setting,variable,expected', [
-    ('moirai2', 'vtsfm-whole', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'upstream'),
-    ('moirai2', 'vtsfm-moirai-univariate', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'univariate'),
-    ('timesfm25', 'vtsfm-whole', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
-    ('timesfm25', 'vtsfm-continuous', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+@pytest.mark.parametrize('adapter,engines,error', [
+    ('moirai2', ('vtsfm-whole', 'fastapi'), 'Only vTSFM engines support --precision tf32'),
+    ('moirai2', ('vtsfm-whole-wide',), 'vtsfm-whole-wide requires --precision fp32'),
+    ('moirai2', ('vtsfm-moirai-univariate',), 'vtsfm-moirai-univariate requires --precision fp32'),
 ])
-def test_run_http_records_the_launched_model_policy(
-    tmp_path, monkeypatch, adapter, engine, setting, variable, expected,
-):
+def test_tf32_refuses_unmeasured_configurations(monkeypatch, capsys, adapter, engines, error):
+    monkeypatch.setattr('sys.argv', ['run', '--adapter', adapter, '--precision', 'tf32', '--cases', 'unused',
+                                     '--output', 'unused', '--engines', *engines])
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    assert error in capsys.readouterr().err
+
+
+def _launch(tmp_path, monkeypatch, adapter, engine, precision='fp32'):
+    """Run ``run_http`` against a fake server; return the command, environment and settings."""
     from benchmarks import run as benchmarks_run
 
-    # Ambient Moirai attention must not leak into the opposite arm.
-    ambient = 'univariate' if expected == 'upstream' else 'upstream'
-    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
-    monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
     captured = {}
 
     class FakeOwner:
@@ -166,12 +169,12 @@ def test_run_http_records_the_launched_model_policy(
     monkeypatch.setattr(run, 'wait_ready', lambda *args, **kwargs: None)
     monkeypatch.setattr(run, 'ensure_port_free', lambda *args, **kwargs: None)
     monkeypatch.setattr(benchmarks_run, 'memory', lambda *args, **kwargs: {
-        'cuda_matmul_allow_tf32': False, 'gpu': {'uuid': 'GPU-test'},
+        'cuda_matmul_allow_tf32': precision == 'tf32', 'gpu': {'uuid': 'GPU-test'},
     })
     monkeypatch.setattr(benchmarks_run, 'ensure_worker_gpu', lambda *args, **kwargs: None)
 
     args = SimpleNamespace(
-        adapter=adapter, gpu=0, payload_form='json', diagnostic=False, nsys=None,
+        adapter=adapter, gpu=0, precision=precision, payload_form='json', diagnostic=False, nsys=None,
         startup_timeout=5, timeout=5, rates=(), requests=1, seed=0,
     )
     monitor = SimpleNamespace(uuid='GPU-test', assert_idle=lambda: None, wait_idle=lambda: None)
@@ -179,11 +182,69 @@ def test_run_http_records_the_launched_model_policy(
     record = run.run_http(args, engine, directory, monitor, cases={}, workloads={}, model='model',
                           reference={}, number=1)
 
-    assert record['status'] == 'passed'
-    assert captured['env'][variable] == expected
-    server_json = json.loads((directory / 'server.json').read_text())
-    assert server_json['settings'][setting] == expected
-    assert server_json['settings']['launch_environment'][variable] == expected
+    assert record['status'] == 'passed', record.get('error')
+    return captured['command'], captured['env'], json.loads((directory / 'server.json').read_text())['settings']
+
+
+@pytest.mark.parametrize('adapter,engine,setting,variable,expected', [
+    ('moirai2', 'vtsfm-whole', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'upstream'),
+    ('moirai2', 'vtsfm-moirai-univariate', 'attention', 'VTSFM_MOIRAI_ATTENTION', 'univariate'),
+    ('timesfm25', 'vtsfm-whole', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+    ('timesfm25', 'vtsfm-continuous', 'timesfm_flip_layout', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'split-linear'),
+])
+def test_run_http_records_the_launched_model_policy(
+    tmp_path, monkeypatch, adapter, engine, setting, variable, expected,
+):
+    # Ambient Moirai attention must not leak into the opposite arm.
+    ambient = 'univariate' if expected == 'upstream' else 'upstream'
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', ambient)
+    monkeypatch.delenv('VTSFM_TIMESFM_FLIP_LAYOUT', raising=False)
+    _, env, settings = _launch(tmp_path, monkeypatch, adapter, engine)
+    assert env[variable] == expected
+    assert settings[setting] == expected
+    assert settings['launch_environment'][variable] == expected
+
+
+@pytest.mark.parametrize('engine,precision,slots,rows', [
+    ('vtsfm-whole', 'tf32', 4, 8), ('vtsfm-whole-wide', 'fp32', 16, 16),
+])
+def test_run_http_launches_the_requested_precision_and_slots(tmp_path, monkeypatch, engine, precision, slots, rows):
+    # An inherited univariate setting must not reject the TF32 launch, which uses upstream attention.
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'univariate')
+    command, env, settings = _launch(tmp_path, monkeypatch, 'moirai2', engine, precision=precision)
+    assert command[command.index('--max-num-seqs') + 1] == str(slots)
+    assert (env['VTSFM_PRECISION'], env['NVIDIA_TF32_OVERRIDE'], env['VTSFM_FORECAST_BATCH_ROWS']) == (
+        precision, '1' if precision == 'tf32' else '0', str(rows))
+    assert json.loads(env['VTSFM_FORECAST_LIMITS'])['max_scheduled_requests'] == slots
+    assert (settings['precision'], settings['max_active_slots']) == (precision, slots)
+    assert (env['VTSFM_MOIRAI_ATTENTION'], os.environ['VTSFM_MOIRAI_ATTENTION']) == ('upstream', 'univariate')
+
+
+def test_base64_refuses_ragged_cases_before_any_benchmark_work(tmp_path, monkeypatch, capsys):
+    """Mixed W3 holds a (384, 512) request, which the compact payload cannot carry."""
+    def case(name, lengths):
+        inputs = [{'item_id': f'{name}/{row}', 'target': [float(row)] * n} for row, n in enumerate(lengths)]
+        return {'name': name, 'data': {'inputs': inputs, 'parameters': {'prediction_length': 96}}}
+
+    manifest = tmp_path / 'cases.json'
+    manifest.write_text(json.dumps({
+        'adapter': 'moirai2', 'workloads': {'w1': ['even'], 'w3': ['even', 'ragged']},
+        'cases': [case('even', (512, 512)), case('ragged', (384, 512))],
+    }))
+    argv = ['run', '--adapter', 'moirai2', '--engines', 'vtsfm-whole', '--payload-form', 'base64',
+            '--cases', str(manifest), '--output', str(tmp_path / 'out')]
+    monkeypatch.setattr('sys.argv', [*argv, '--workloads', 'w3'])
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    error = capsys.readouterr().err
+    assert 'use --payload-form json' in error and 'ragged' in error and 'even,' not in error
+    assert not (tmp_path / 'out').exists()
+
+    # The equal-length workload passes this check and reaches the next one.
+    monkeypatch.setattr('sys.argv', [*argv, '--workloads', 'w1', '--rates', '1', '1'])
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    assert 'unique positive finite W3 rates' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])
@@ -225,3 +286,18 @@ def test_sequential_interrupt_keeps_finished_samples(tmp_path, monkeypatch, engi
     assert all(sample["latency_s"] >= 0 for sample in result["samples"])
     assert result["peak_resident_gpu_bytes"] == 2048
     assert result["nvml_samples"]
+
+
+def test_mixed_w3_replaces_only_the_offered_load_cases(monkeypatch):
+    import numpy as np
+
+    from benchmarks import model_evaluation
+    from benchmarks.engines import workloads
+
+    histories = np.arange(7 * 5000, dtype=np.float32).reshape(7, 5000)
+    monkeypatch.setattr(model_evaluation, '_assetops_data',
+                        lambda path: (histories, None, [str(i) for i in range(5000)], {'dataset': 'test'}))
+    cases, provenance = workloads.metropt_mixed_cases('unused')
+    lengths = [[len(item['target']) for item in case['data']['inputs']] for case in cases]
+    assert lengths == [[512], [512, 512], [1024] * 4, [2048], [384, 512]]
+    assert len({case['name'] for case in cases}) == 5 and provenance == {'dataset': 'test'}
