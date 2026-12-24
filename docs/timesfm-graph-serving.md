@@ -55,6 +55,34 @@ it runs two decodes per request. The four-slot limit and numerical admission
 checks apply to both routes. Forecast-block scheduling uses a separate
 serving configuration.
 
+## Dynamic graphs (experimental)
+
+`--timesfm-forecast-mode dense-dynamic` captures graphs while serving instead
+of one fixed shape at startup. It takes no `--timesfm-forecast-shape` and
+keeps the ordinary slot count and row limit.
+
+```bash
+./scripts/serve.sh --adapter timesfm25 --timesfm-forecast-mode dense-dynamic \
+  --max-num-seqs 4 --forecast-batch-rows 16 --port 8001
+```
+
+A call layout is the rows of each request in the call, the common finite
+context length and the horizon. A layout runs eagerly twice. Its third call
+builds a dense fixed owner inside that request, which adds the capture time to
+that one request. While calls arrive back to back (less than 20 ms since the
+last call ended), the capture waits for an idle moment or the layout's ninth
+call. The worker keeps the 16 most recently used owners
+(`VTSFM_TIMESFM_FORECAST_GRAPH_LIMIT`, 1 to 64) and closes the least recent
+one first. A capture is skipped when less than 2 GiB of device memory is free
+or when it runs out of memory, and that layout stays eager.
+
+Layouts are not rounded: a graph replays only the exact layout it captured,
+so the route keeps the fixed owner's numerical behavior. Ragged calls (fused
+requests with different history lengths), more than 16 rows, and unseen
+layouts use ordinary eager forecasting. Resident owners hold GPU memory
+outside the numerical admission envelope, and this mode has no measured
+memory ceiling yet.
+
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device
 headroom for owner setup. This is separate from numerical transport admission

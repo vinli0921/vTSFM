@@ -5,7 +5,21 @@ from .admission import forecast_cost
 
 FORECAST_MODE_ENV = 'VTSFM_TIMESFM_FORECAST_MODE'
 FORECAST_SHAPE_ENV = 'VTSFM_TIMESFM_FORECAST_SHAPE'
-FORECAST_MODES = ('dense-graph', 'paged-graph', 'dense-eager', 'paged-eager')
+DYNAMIC_FORECAST_MODE = 'dense-dynamic'
+FORECAST_MODES = ('dense-graph', 'paged-graph', 'dense-eager', 'paged-eager', DYNAMIC_FORECAST_MODE)
+# Experimental dense-dynamic mode: capture a call layout (rows per request,
+# context, horizon) after this many eager calls and keep the most recent graphs.
+DYNAMIC_GRAPH_HITS = 2
+DYNAMIC_GRAPH_LIMIT = 16
+DYNAMIC_GRAPH_LIMIT_ENV = 'VTSFM_TIMESFM_FORECAST_GRAPH_LIMIT'
+# A capture runs inside a request. While calls arrive back to back (less than
+# this many seconds since the last call ended), wait for more hits first.
+DYNAMIC_GRAPH_IDLE_SECONDS = 0.02
+DYNAMIC_GRAPH_BUSY_HITS = 8
+# Skip a capture that would leave less than this much free GPU memory.
+DYNAMIC_GRAPH_FREE_BYTES = 2 * 1024**3
+# FixedForecast accepts at most this many rows, context points and horizon points.
+DYNAMIC_GRAPH_MAX_SHAPE = (16, 8192, 1024)
 # Each tested shape gives the row count, context length and forecast horizon.
 FORECAST_GRAPH_SHAPE = (2, 512, 1024)
 CHILLER_GRAPH_SHAPE = (5, 512, 96)
@@ -13,6 +27,10 @@ FUSED_GRAPH_SHAPE = (4, 2048, 96)
 
 
 def resolve_fixed_forecast_shape(mode, value=None):
+    if mode == DYNAMIC_FORECAST_MODE:
+        if value is not None:
+            raise ValueError('TimesFM dense-dynamic mode captures the served shapes and takes no forecast shape')
+        return None
     if value is None:
         return FORECAST_GRAPH_SHAPE
     if mode is None:
@@ -52,3 +70,12 @@ def validate_fixed_forecast_admission(limits, shape):
     if row_cap < rows:
         raise ValueError(f'TimesFM fixed forecast requires execution capacity for {rows} rows, '
                          f'but only {row_cap} fit the configured execution limits')
+
+
+def dynamic_graph_limit(environment):
+    value = environment.get(DYNAMIC_GRAPH_LIMIT_ENV)
+    if value is None:
+        return DYNAMIC_GRAPH_LIMIT
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 64:
+        raise ValueError(f'{DYNAMIC_GRAPH_LIMIT_ENV} must be an integer from 1 to 64')
+    return int(value)

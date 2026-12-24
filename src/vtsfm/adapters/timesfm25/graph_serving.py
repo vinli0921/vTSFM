@@ -2,10 +2,26 @@
 
 import os
 import threading
+from time import perf_counter
 
 import torch
 
-from .graph_config import FORECAST_GRAPH_SHAPE, FUSED_GRAPH_SHAPE
+from .graph_config import (
+    DYNAMIC_FORECAST_MODE, DYNAMIC_GRAPH_BUSY_HITS, DYNAMIC_GRAPH_FREE_BYTES, DYNAMIC_GRAPH_HITS,
+    DYNAMIC_GRAPH_IDLE_SECONDS, DYNAMIC_GRAPH_LIMIT, DYNAMIC_GRAPH_MAX_SHAPE, FORECAST_GRAPH_SHAPE,
+    FUSED_GRAPH_SHAPE,
+)
+
+
+def _prepare_fp32(runtime):
+    parameter = next(runtime.model.parameters())
+    if (parameter.device.type != 'cuda' or parameter.dtype != torch.float32
+            or os.environ.get('NVIDIA_TF32_OVERRIDE') != '0'):
+        raise ValueError('TimesFM forecast mode requires CUDA FP32 with TF32 disabled')
+    torch.set_float32_matmul_precision('highest')
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    return parameter
 
 
 class ServingFixedForecast:
@@ -56,13 +72,7 @@ class ServingFixedForecast:
     def _create(self, runtime):
         from .full_graph import FixedForecast
 
-        parameter = next(runtime.model.parameters())
-        if (parameter.device.type != 'cuda' or parameter.dtype != torch.float32
-                or os.environ.get('NVIDIA_TF32_OVERRIDE') != '0'):
-            raise ValueError('TimesFM forecast mode requires CUDA FP32 with TF32 disabled')
-        torch.set_float32_matmul_precision('highest')
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+        parameter = _prepare_fp32(runtime)
         # Check free memory after vLLM startup. Apply the same minimum to
         # both backends for one fixed forecast.
         free_bytes, _ = torch.cuda.mem_get_info(parameter.device)
@@ -88,3 +98,125 @@ class ServingFixedForecast:
             if self.owner is not None:
                 self.owner.close()
                 self.owner = None
+
+
+class DynamicFixedForecast:
+    """Capture repeated call layouts while serving and replay them (experimental).
+
+    A layout is the rows of each request in the call, the common finite context
+    length and the horizon. Its third call (or its ninth while requests arrive
+    back to back) builds a dense ``FixedForecast`` inside that request. The
+    `limit` most recently used owners stay resident. Ragged or unseen layouts,
+    layouts beyond the owner limits and failed captures run eagerly.
+    """
+
+    dynamic = True
+
+    def __init__(self, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, owner_type=None):
+        self.mode, self.shape, self.limit, self.clock = DYNAMIC_FORECAST_MODE, None, limit, clock
+        # Tests replace the owner; the default imports the model package on first capture.
+        self.owner_type = owner_type
+        self.runtime = self.last_finished = None
+        self.owners, self.hits, self.failed = {}, {}, set()
+        self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
+        self.evictions = self.deferred = 0
+        self.capture_seconds = 0.
+        self.lock = threading.Lock()
+
+    @torch.inference_mode()
+    def warm(self, runtime):
+        with self.lock:
+            _prepare_fp32(runtime)
+            self.runtime = runtime
+
+    def _owner(self, key, context):
+        """Return the owner for this layout, or None while it should run eagerly."""
+        owner = self.owners.pop(key, None)
+        if owner is None:
+            self.hits[key] = self.hits.get(key, 0) + 1
+            if key in self.failed or self.hits[key] <= DYNAMIC_GRAPH_HITS:
+                return None
+            idle = self.last_finished is None or self.clock() - self.last_finished >= DYNAMIC_GRAPH_IDLE_SECONDS
+            if not idle and self.hits[key] <= DYNAMIC_GRAPH_BUSY_HITS:
+                # Requests are waiting behind this call; capture this layout later.
+                self.deferred += 1
+                return None
+            if len(self.owners) >= self.limit:
+                # Dicts keep insertion order and replays reinsert, so the first is the least recent.
+                oldest = next(iter(self.owners))
+                self.owners.pop(oldest).close()
+                # An evicted layout needs DYNAMIC_GRAPH_HITS eager calls again.
+                self.hits.pop(oldest, None)
+                self.evictions += 1
+            owner = self._capture(key, context)
+            if owner is None:
+                self.failed.add(key)
+                return None
+        self.owners[key] = owner
+        return owner
+
+    def _capture(self, key, context):
+        if self.owner_type is None:
+            from .full_graph import FixedForecast
+
+            self.owner_type = FixedForecast
+        partition, _, horizon = key
+        if torch.cuda.mem_get_info(context.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+            return None
+        self.capture_attempts += 1
+        started = perf_counter()
+        try:
+            # The layout already ran eagerly, so one pass on the capture stream
+            # settles its allocations. The capture delays this request.
+            return self.owner_type(self.runtime, context, horizon, backend='dense', capture=True,
+                                   warmups=1, request_rows=partition)
+        except torch.OutOfMemoryError:
+            # Keep serving this layout eagerly instead of failing the request.
+            torch.cuda.empty_cache()
+            return None
+        finally:
+            self.capture_seconds += perf_counter() - started
+
+    def try_forecast(self, context, horizon, *, prevalidated=False, request_rows=None):
+        """Replay a captured layout or return ``None`` for eager execution."""
+        with self.lock:
+            if self.runtime is None:
+                raise RuntimeError('TimesFM dynamic forecast was not initialized by the routing worker')
+            rows, width = context.shape
+            max_rows, max_width, max_horizon = DYNAMIC_GRAPH_MAX_SHAPE
+            partition = (rows,) if request_rows is None else tuple(request_rows)
+            # Left NaNs mark ragged histories; those keep the ordinary decoder.
+            if (rows > max_rows or width > max_width or horizon > max_horizon
+                    or (not prevalidated and not torch.isfinite(context).all())):
+                self.fallbacks += 1
+                return None
+            context = context.contiguous()
+            owner = self._owner((partition, width, horizon), context)
+            if owner is None:
+                self.fallbacks += 1
+                return None
+            before = owner.replay_count
+            output = owner.run(context, prevalidated=True)
+            self.graph_replays += owner.replay_count - before
+            self.calls += 1
+            self.last_finished = self.clock()
+            return output
+
+    def finished(self):
+        """Record the end of an eager call, so the next call can tell whether the worker was idle."""
+        self.last_finished = self.clock()
+
+    def snapshot(self):
+        with self.lock:
+            return {'mode': self.mode, 'shape': None, 'calls': self.calls, 'fallbacks': self.fallbacks,
+                    'graph_replays': self.graph_replays, 'capture_attempts': self.capture_attempts,
+                    'setup': {'capture_seconds': self.capture_seconds}, 'fixed_pool_bytes': 0,
+                    'leased_cache_bytes': 0, 'dynamic': True, 'resident_graphs': len(self.owners),
+                    'evictions': self.evictions, 'failed_captures': len(self.failed),
+                    'deferred_captures': self.deferred}
+
+    def close(self):
+        with self.lock:
+            owners, self.owners = self.owners, {}
+            for owner in owners.values():
+                owner.close()

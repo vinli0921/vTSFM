@@ -82,7 +82,11 @@ class TimesFMRuntime:
             output = policy.try_forecast(context, horizon)
             if output is not None:
                 return output
-        return self._forecast(context, torch.isfinite(context), horizon)
+        output = self._forecast(context, torch.isfinite(context), horizon)
+        finished = getattr(policy, 'finished', None)
+        if finished is not None:
+            finished()
+        return output
 
     @torch.inference_mode()
     def execute(self, batch: PreparedBatch) -> ExecutionResult:
@@ -108,23 +112,29 @@ class TimesFMRuntime:
         # Extra padding changes normalization even when masked. Keep the
         # history width that each row would have in a separate forecast.
         lengths = [n for request in batch.requests for n in request.context_lengths]
-        length = lengths[0]
-        if all(n == length for n in lengths):
+        length = lengths[0] if len(set(lengths)) == 1 else None
+        if length is not None:
             context = torch.cat([request.context[:, -length:] for request in batch.requests])
             observed = torch.cat([request.observed_mask[:, -length:] for request in batch.requests])
             if not (observed & torch.isfinite(context)).all():
                 raise ValueError('Prepared TimesFM histories must be finite and fully observed after left padding')
         else:
-            if getattr(self, 'fixed_forecast', None) is not None or getattr(self, 'positioned_forecast', None) is not None:
+            # Dynamic graphs leave ragged calls to the eager path below.
+            fixed = getattr(self, 'fixed_forecast', None)
+            if (fixed is not None and not getattr(fixed, 'dynamic', False)
+                    ) or getattr(self, 'positioned_forecast', None) is not None:
                 raise ValueError('TimesFM fixed or positioned forecasts require equal history lengths')
             context, observed = self._patch_padded(batch, lengths)
         request_rows = tuple(request.context.shape[0] for request in batch.requests)
         policy = getattr(self, 'fixed_forecast', None)
         quantiles = None
-        if policy is not None:
+        if policy is not None and length is not None:
             quantiles = policy.try_forecast(context, key.prediction_length, prevalidated=True, request_rows=request_rows)
         if quantiles is None:
             quantiles = self._forecast(context, observed, key.prediction_length, request_rows=request_rows)
+            finished = getattr(policy, 'finished', None)
+            if finished is not None:
+                finished()
         return ExecutionResult(batch, torch.stack([
             quantiles[:, FORECAST_SETTINGS.quantiles.index(level)] for level in key.quantile_levels
         ], dim=1))

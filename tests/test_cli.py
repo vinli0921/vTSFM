@@ -1019,3 +1019,17 @@ def test_moirai_fused_graph_admits_singletons_and_checks_full_call(monkeypatch, 
         policy.write_text(json.dumps(limits | reduction))
         with pytest.raises(ValueError, match=reason):
             build_vllm_command(adapter='moirai2', forecast_limits=policy)
+
+
+def test_timesfm_dynamic_forecast_mode_keeps_slots_and_takes_no_shape():
+    from vtsfm.cli import build_vllm_command
+
+    command, environment = build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-dynamic',
+                                              max_num_seqs=4, forecast_batch_rows=4)
+    assert environment['VTSFM_TIMESFM_FORECAST_MODE'] == 'dense-dynamic'
+    assert 'VTSFM_TIMESFM_FORECAST_SHAPE' not in environment
+    assert environment['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert command[command.index('--max-num-seqs') + 1] == '4' and '--no-async-scheduling' in command
+    with pytest.raises(ValueError, match='takes no forecast shape'):
+        build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-dynamic',
+                           timesfm_forecast_shape=(2, 512, 1024))
