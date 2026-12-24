@@ -115,8 +115,10 @@ The report adds W6 only for source runs that schedule it. It checks every
 history against the pinned sizes, the equal offsets inside each burst, the
 offer each HTTP sample recorded, and the exact case order. It then reports
 requests/s, series/s and scheduled-offer-to-reply p50/p95/p99 overall and for
-each size. A size whose offers were all rejected stays listed with zero
-completions.
+each size. A size's rates divide its completed requests and series by the
+same pooled wall time as the overall rates, so the sizes add up to them. A
+size whose offers were all rejected stays listed with zero completions and
+zero rates.
 Select it with `--workloads w6`. Fixed-shape Triton exports do not apply.
 
 For attribution, use a separate matched run with `--diagnostic` and

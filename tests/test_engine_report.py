@@ -362,9 +362,15 @@ def test_report_adds_w6_by_request_size_only_when_a_run_schedules_it(tmp_path):
         zip(W6_NAMES, (75, 75, 72, 78)))
     assert [ray["by_case"][name]["p99_ms"] for name in W6_NAMES] == pytest.approx([110, 120, 130, 140])
     assert rows["native"]["by_case"][W6_NAMES[0]]["p50_ms"] == pytest.approx(10)
+    # The 78 two-series requests of the longest size finish within the pooled 15 s.
+    longest = ray["by_case"][W6_NAMES[3]]
+    assert (longest["request_s"], longest["series_s"]) == pytest.approx((5.2, 10.4))
+    # The sizes share the overall denominator, so their rates add up to the overall rates.
+    assert sum(shape["request_s"] for shape in ray["by_case"].values()) == pytest.approx(ray["request_s"])
+    assert sum(shape["series_s"] for shape in ray["by_case"].values()) == pytest.approx(ray["series_s"])
     rendered = markdown(report)
     assert "## W6\n" in rendered and "## W6 by request size" in rendered
-    assert f"| moirai2 | ray | {W6_NAMES[3]} | 78 / 78 | 140.00 / 140.00 / 140.00 |" in rendered
+    assert f"| moirai2 | ray | {W6_NAMES[3]} | 78 / 78 | 5.20 | 10.40 | 140.00 / 140.00 / 140.00 |" in rendered
 
 
 def _swap_cases(plan, samples):
@@ -436,5 +442,5 @@ def test_w6_sizes_with_no_completions_stay_visible(tmp_path):
     report = summarize([tmp_path / "run"], "2e13348")
     ray = next(cell for cell in report["cells"] if cell["workload"] == "W6" and cell["engine"] == "ray")
     assert ray["rejected"] == 78
-    assert ray["by_case"][W6_NAMES[3]] == {"offered": 78, "completed": 0}
-    assert f"| moirai2 | ray | {W6_NAMES[3]} | 0 / 78 | — / — / — |" in markdown(report)
+    assert ray["by_case"][W6_NAMES[3]] == {"offered": 78, "completed": 0, "request_s": 0.0, "series_s": 0.0}
+    assert f"| moirai2 | ray | {W6_NAMES[3]} | 0 / 78 | 0.00 | 0.00 | — / — / — |" in markdown(report)

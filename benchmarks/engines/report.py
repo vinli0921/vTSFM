@@ -202,6 +202,7 @@ def _point(directory, entry, engine, cases):
         "realized_offer_s": None if sequential or offsets[-1] == offsets[0]
         else (len(plan) - 1) / (offsets[-1] - offsets[0]),
         "_latencies_by_case": dict(by_case), "_offered_by_case": Counter(item["case"] for item in plan),
+        "_series_by_case": {item["case"]: len(item["item_ids"]) for item in plan},
         "slo_met": None if native or entry["workload"] != "W3" else
         counts["passed"] == len(plan) and metrics["p99_ms"] <= SLO_MS,
         "max_abs_error": max(errors, default=None), "_latencies": latencies, "_service_latencies": service_latencies,
@@ -329,7 +330,12 @@ def _aggregate(adapter, engine, key, repeats, native_fifo_w3):
                 offered.update(repeat["_offered_by_case"])
                 for name, values in repeat["_latencies_by_case"].items():
                     pooled[name].extend(values)
-            row["by_case"] = {name: {"offered": offered[name], "completed": len(values), **_quantiles(values)}
+            # Each size's rates use the same pooled wall time as the overall rates,
+            # so the sizes add up to them. A fully rejected size reports zero.
+            series = {name: count for repeat in accepted for name, count in repeat["_series_by_case"].items()}
+            row["by_case"] = {name: {"offered": offered[name], "completed": len(values),
+                                     "request_s": len(values) / elapsed,
+                                     "series_s": len(values) * series[name] / elapsed, **_quantiles(values)}
                               for name, values in sorted(pooled.items())}
         row["slo_met"] = complete and all(repeat["slo_met"] for repeat in accepted) if workload == "W3" and not native_fifo else None
         if native_fifo:
@@ -560,10 +566,12 @@ def markdown(report):
     if mixed:
         lines += ["## W6 by request size", "",
                   "Native rows time one model call at a time. HTTP rows time the scheduled offer through the reply.", "",
-                  "| Model | Engine | Case | Done / offered | p50 / p95 / p99 ms |", "| --- | --- | --- | --- | --- |"]
+                  "| Model | Engine | Case | Done / offered | Requests/s | Series/s | p50 / p95 / p99 ms |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
         for row in mixed:
             for name, shape in row.get("by_case", {}).items():
                 lines.append(f"| {row['adapter']} | {row['engine']} | {name} | {shape['completed']} / {shape['offered']} | "
+                             f"{_value(shape['request_s'])} | {_value(shape['series_s'])} | "
                              + " / ".join(_value(shape.get(f"p{cut}_ms")) for cut in (50, 95, 99)) + " |")
         lines.append("")
     lines += ["## W3 highest tested passing offer", "",
