@@ -496,6 +496,9 @@ def native_pass(args, output, workloads, cases, model, monitor):
 def run_http(args, engine, directory, monitor, cases, workloads, model, reference, number, *,
              toto_forecast_graph=None):
     timesfm_mode = getattr(args, 'timesfm_forecast_mode', None)
+    moirai_graph = getattr(args, 'moirai_forecast_graph', None)
+    if moirai_graph is not None and (engine not in VTSFM_ENGINES or args.adapter != 'moirai2'):
+        raise ValueError('--moirai-forecast-graph requires a Moirai vTSFM engine')
     if timesfm_mode is not None and (engine not in VTSFM_ENGINES or args.adapter != 'timesfm25'):
         raise ValueError('--timesfm-forecast-mode requires a TimesFM vTSFM engine')
     import requests
@@ -537,7 +540,15 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
             max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
             continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
-            toto_forecast_graph=toto_forecast_graph, timesfm_forecast_mode=timesfm_mode)
+            toto_forecast_graph=toto_forecast_graph, timesfm_forecast_mode=timesfm_mode,
+            moirai_forecast_graph=moirai_graph or False)
+        if moirai_graph is not None:
+            from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV as MOIRAI_GRAPH_ENV
+
+            # Experimental: dynamic captures repeated call shapes on the scheduled slots.
+            env[MOIRAI_GRAPH_ENV] = plugin[MOIRAI_GRAPH_ENV]
+            env['NVIDIA_TF32_OVERRIDE'] = plugin['NVIDIA_TF32_OVERRIDE']
+            settings['moirai_forecast_graph'] = moirai_graph
         if timesfm_mode is not None:
             from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
 
@@ -584,7 +595,7 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                        'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
                        'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'VTSFM_FUSE_HORIZONS',
                        'VTSFM_FUSE_CONTEXTS', 'VTSFM_TOTO_FAST_UNIT_SCALING', 'VTSFM_MOIRAI_REQUEST_SPLIT',
-                       'VTSFM_TOTO_REQUEST_SPLIT')
+                       'VTSFM_TOTO_REQUEST_SPLIT', 'VTSFM_MOIRAI_FORECAST_GRAPH')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
@@ -682,6 +693,10 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
                         from benchmarks.timesfm_chiller_graph_http import _route as timesfm_route
 
                         counters['graph'] = timesfm_route(control, url)
+                    if moirai_graph is not None:
+                        from benchmarks.timesfm_graph_http import _rpc
+
+                        counters['graph'] = _rpc(control, url, 'bench_moirai_forecast')
                     if engine in RAY_ENGINES:
                         # Model-call counters before and after each point give its requests and rows per call.
                         response = control.get(url + '/metadata', timeout=20)
@@ -803,6 +818,8 @@ def main():
                         help='Experimental (#151): vTSFM Moirai runs linear layers once per request in shared calls')
     parser.add_argument('--toto-request-split', action='store_true',
                         help='Experimental (#145): vTSFM Toto runs linear layers once per request in shared calls')
+    parser.add_argument('--moirai-forecast-graph', choices=('dynamic',),
+                        help='Experimental: serve Moirai vTSFM engines with dynamic CUDA graphs for repeated call shapes')
     parser.add_argument('--timesfm-forecast-mode', choices=('dense-dynamic',),
                         help='Experimental: serve TimesFM vTSFM engines with dynamic CUDA graphs for repeated call layouts')
     parser.add_argument('--toto-forecast-graph', nargs='+', metavar='SHAPE',
