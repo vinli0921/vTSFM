@@ -29,7 +29,7 @@ from vtsfm.adapters.toto2.spec import (
     compile_scope as toto_compile_scope, unit_scaling_mode as toto_unit_scaling_mode,
 )
 from vtsfm.adapters.timesfm25.graph_config import (
-    FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
+    DYNAMIC_FORECAST_MODE, FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
     resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
 )
 from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
@@ -122,7 +122,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         if continuous_batching:
             raise ValueError('--timesfm-forecast-mode cannot be combined with --continuous-batching')
     fixed_shape = resolve_fixed_forecast_shape(timesfm_forecast_mode, timesfm_forecast_shape)
-    if timesfm_forecast_mode is not None:
+    timesfm_dynamic = timesfm_forecast_mode == DYNAMIC_FORECAST_MODE
+    if timesfm_forecast_mode is not None and not timesfm_dynamic:
         max_num_seqs = 1 if max_num_seqs is None else max_num_seqs
         if fixed_shape == FUSED_GRAPH_SHAPE:
             if type(max_num_seqs) is not int or not 1 <= max_num_seqs <= FUSED_GRAPH_SHAPE[0]:
@@ -247,7 +248,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
                '--revision', selected.model_revision, '--host', host, '--port', str(port),
                '--io-processor-plugin', plugin, *selected.vllm_args]
     if timesfm_forecast_mode is not None:
-        environment[FORECAST_SHAPE_ENV] = ','.join(map(str, fixed_shape))
+        if not timesfm_dynamic:
+            environment[FORECAST_SHAPE_ENV] = ','.join(map(str, fixed_shape))
         environment[TF32_OVERRIDE_ENV] = '0'
         if timesfm_forecast_mode.startswith('paged-'):
             environment['TRITON_F32_DEFAULT'] = 'ieee'
@@ -287,7 +289,7 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         slots = int(command[command.index('--max-num-seqs') + 1])
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
-        if timesfm_forecast_mode is not None:
+        if timesfm_forecast_mode is not None and not timesfm_dynamic:
             validate_fixed_forecast_admission(limits, fixed_shape)
         limits.validate_launch(slots, forecast_cost(
             limits.max_request_rows, limits.max_context, limits.max_horizon))
@@ -381,7 +383,8 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--timesfm-forecast-mode', choices=FORECAST_MODES,
                        help=f'Experimental TimesFM/vtsfm whole forecast (default: B{rows}/C{context}/H{horizon})')
     serve.add_argument('--timesfm-forecast-shape', nargs=3, type=int, metavar=('ROWS', 'CONTEXT', 'HORIZON'),
-                       help='Dense modes also support 5 512 96 and 4 2048 96 (up to four scheduled requests)')
+                       help='Dense graph/eager modes also support 5 512 96 and 4 2048 96 (up to four scheduled requests); '
+                            'dense-dynamic (experimental) captures repeated call layouts while serving')
     serve.add_argument('--timesfm-eager-patch-stats', action='store_true',
                        help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--toto-forecast-graph', nargs='+', metavar='SHAPE',
