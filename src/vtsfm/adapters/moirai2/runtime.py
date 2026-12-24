@@ -134,13 +134,20 @@ class MoiraiRuntime:
 
     def _forecast_by_length(self, context, observed, padding, horizon, lengths):
         """Use CPU lengths to group device tensors into native batch shapes."""
-        # Check the entire request once. A subgroup of a padded request must
-        # never count as a replay, even if it happens to fit the graph.
         graph = getattr(self, 'fixed_forecast', None)
         if graph is not None:
             result = graph.try_forecast(context, lengths, horizon)
             if result is not None:
                 return result
+        result = self._eager_by_length(context, observed, padding, horizon, lengths)
+        finished = getattr(graph, 'finished', None)
+        if finished is not None:
+            finished()
+        return result
+
+    def _eager_by_length(self, context, observed, padding, horizon, lengths):
+        # The caller checked the entire request once. A subgroup of a padded
+        # request must never count as a replay, even if it happens to fit the graph.
         unique_lengths = sorted(set(lengths))
         if len(unique_lengths) == 1:
             length = unique_lengths[0]

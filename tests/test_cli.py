@@ -1033,3 +1033,15 @@ def test_timesfm_dynamic_forecast_mode_keeps_slots_and_takes_no_shape():
     with pytest.raises(ValueError, match='takes no forecast shape'):
         build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-dynamic',
                            timesfm_forecast_shape=(2, 512, 1024))
+
+
+def test_moirai_dynamic_forecast_graph_keeps_slots_and_fusion_rows():
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV
+    from vtsfm.cli import build_vllm_command
+
+    command, environment = build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic',
+                                              max_num_seqs=4, forecast_batch_rows=8)
+    assert environment[FORECAST_GRAPH_ENV] == 'dynamic' and environment['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert command[command.index('--max-num-seqs') + 1] == '4' and '--no-async-scheduling' in command
+    with pytest.raises(ValueError, match='continuous-batching'):
+        build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic', continuous_batching=True)
