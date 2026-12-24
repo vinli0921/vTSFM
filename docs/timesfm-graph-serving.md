@@ -81,7 +81,10 @@ so the route keeps the fixed owner's numerical behavior. Ragged calls (fused
 requests with different history lengths), more than 16 rows, and unseen
 layouts use ordinary eager forecasting. Resident owners hold GPU memory
 outside the numerical admission envelope, and this mode has no measured
-memory ceiling yet.
+memory ceiling yet. Unlike the fixed modes, it keeps the wider eager FP32
+admission ceiling (for example 16 slots) because replays match the eager
+forecast, although that ceiling's measured peak excludes the resident owners;
+only the 2 GiB free-memory check and the out-of-memory fallback guard them.
 
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device
