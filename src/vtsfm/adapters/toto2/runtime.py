@@ -100,6 +100,11 @@ class TotoRuntime:
             output = self.fixed_forecast.try_forecast(context, observed, horizon)
             if output is not None:
                 return output
+            output = self._forecast(context, observed, horizon)
+            finished = getattr(self.fixed_forecast, 'finished', None)
+            if finished is not None:
+                finished()
+            return output
         return self._forecast(context, observed, horizon)
 
     def _forecast(self, context, observed, horizon):

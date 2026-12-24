@@ -241,6 +241,30 @@ To capture only one shape and use less graph memory, specify its dimensions.
 
 The three values are the series count, context width, and forecast horizon.
 The worker captures one graph at startup and runs other shapes eagerly.
+
+Experimental: `--toto-forecast-graph dynamic` captures graphs while serving
+instead of at startup. A call shape (rows, context width, horizon) runs
+eagerly twice, then the third call captures its graph inside that request,
+which adds the capture time to that one request. While calls arrive back
+to back (the worker was idle for less than 20 ms before the call), the
+capture waits for an idle moment or for the shape's ninth call, so that
+queued requests do not wait behind it. Nearby shapes share a graph
+so that captures repeat: rows round up to a power of two (the extra rows
+repeat the last series and are dropped), and the width pads to a whole
+32-point patch. With `VTSFM_FUSE_CONTEXTS=1` the width also rounds up to a
+power of two with unobserved left padding, and with `VTSFM_FUSE_HORIZONS=1`
+a horizon up to 768 rounds up to a power-of-two number of 32-step patches and
+the output keeps its own steps. These are the same paddings fused calls
+already use, so outputs stay within the fusion tolerance, not bit-identical
+to an unpadded call.
+Rounding stops where the extra rows and patches would cost more than the
+saved kernel launches. The worker keeps the 32 most recently used graphs
+(`VTSFM_TOTO_FORECAST_GRAPH_LIMIT`, 1 to 64) and closes the least
+recently used one to make room. A capture that runs out of memory leaves its
+shape eager. This mode has no measured memory envelope yet: each resident
+graph holds its own buffers on top of the eager peak, so check peak memory
+for your workload before relying on it.
+
 Both modes accept ragged histories through `/pooling`. The widest history
 determines the context width. Each graph uses FP32 and stride-aware unit
 scaling with TF32 disabled. Its private CUDA memory stays resident until

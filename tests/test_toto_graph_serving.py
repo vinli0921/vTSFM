@@ -42,7 +42,7 @@ def toto_model_class(monkeypatch):
     runtime = ModuleType('vtsfm.adapters.toto2.runtime')
     runtime.TotoRuntime = object
     graph_serving = ModuleType('vtsfm.adapters.toto2.graph_serving')
-    graph_serving.TotoForecastGraph = lambda shape: SimpleNamespace(shape=shape)
+    graph_serving.TotoForecastGraph = lambda shape, *args: SimpleNamespace(shape=shape)
 
     adapters_pkg = importlib.import_module('vtsfm.adapters')
     toto_pkg = importlib.import_module('vtsfm.adapters.toto2')
@@ -240,3 +240,169 @@ def test_toto_graph_stages_both_inputs_and_stays_stable_across_streams():
             assert owner.snapshot()['fallbacks'] == 1
     finally:
         owner.close()
+
+
+def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from vtsfm.adapters.toto2 import graph_serving
+    from vtsfm.adapters.toto2.graph_config import parse_graph_shape, validate_graph_shape
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS
+
+    assert parse_graph_shape('dynamic') == 'dynamic'
+    validate_graph_shape('dynamic', DEFAULT_LIMITS)
+    closed, seen = [], []
+
+    class Capture:
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
+            assert warmups == 1 and stream is shared
+            if shape[0] == 9:
+                raise torch.OutOfMemoryError('capture')
+            self.shape = shape
+
+        def replay(self, context, observed):
+            seen.append((tuple(context.shape), bool(observed[:, 0].any())))
+            return torch.full((self.shape[0], 9, self.shape[2]), float(self.shape[1]))
+
+        def close(self):
+            closed.append(self.shape)
+
+    monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    # Every capture of the dynamic cache gets the one stream it makes at warm-up.
+    shared = object()
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: shared)
+    parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
+    runtime = SimpleNamespace(model=SimpleNamespace(
+        parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
+    import itertools
+    ticks = itertools.count()
+    # One second passes between clock reads, so every call finds the worker idle.
+    owner = graph_serving.TotoForecastGraph('dynamic', limit=2, clock=lambda: float(next(ticks)))
+    with pytest.raises(RuntimeError, match='not initialized'):
+        owner.try_forecast(torch.zeros(1, 64), torch.ones(1, 64, dtype=torch.bool), 96)
+    owner.warm(runtime)
+
+    def call(rows, width, horizon=96):
+        return owner.try_forecast(torch.zeros(rows, width), torch.ones(rows, width, dtype=torch.bool), horizon)
+
+    # Two eager calls, then the shape is captured. Widths 40 and 64 pad to one graph.
+    assert call(2, 64) is None and call(2, 40) is None
+    assert call(2, 40).shape == (2, 9, 96)
+    assert seen == [((2, 64), False)]  # Left padding arrives unobserved.
+    assert call(2, 64) is not None
+    for _ in range(3):
+        call(1, 64)
+        call(3, 64)
+    # The limit of two graphs evicted the least recently used shape.
+    assert closed == [(2, 64, 96)] and set(owner.captures) == {(1, 64, 96), (3, 64, 96)}
+    # A capture that runs out of memory keeps that shape eager. Its attempt
+    # had already made room by evicting one graph.
+    assert [call(9, 64) for _ in range(4)] == [None] * 4
+    snapshot = owner.snapshot()
+    assert snapshot['dynamic'] and snapshot['resident_graphs'] == 1 and snapshot['evictions'] == 2
+    assert snapshot['failed_captures'] == 1 and snapshot['capture_attempts'] == 4
+    assert snapshot['graph_replays'] == 4 and snapshot['replays_by_shape']['2x64x96'] == 2
+    # An evicted shape runs eagerly again before it is recaptured.
+    assert call(2, 64) is None and owner.snapshot()['capture_attempts'] == 4
+    owner.close()
+    assert len(closed) == 3
+
+
+def test_dynamic_graph_shapes_round_up_within_the_work_limit(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from dataclasses import replace
+    from vtsfm.adapters.toto2 import graph_serving
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS, forecast_cost
+    from vtsfm.adapters.toto2.graph_config import dynamic_graph_shape
+
+    # Without fusion only the row count rounds; the width pads to a whole patch.
+    assert dynamic_graph_shape(3, 500, 100, DEFAULT_LIMITS) == (4, 512, 100)
+    fused = dict(fuse_contexts=True, fuse_horizons=True)
+    assert dynamic_graph_shape(3, 700, 100, DEFAULT_LIMITS, **fused) == (4, 1024, 128)
+    assert dynamic_graph_shape(1, 2048, 720, DEFAULT_LIMITS, **fused) == (1, 2048, 768)
+    assert dynamic_graph_shape(16, 8192, 900, DEFAULT_LIMITS, **fused)[1:] == (8192, 900)  # Multi-block stays exact.
+    # A rounded shape that exceeds the model-call work limit keeps more of its own dimensions.
+    tight = replace(DEFAULT_LIMITS, max_execution_work=3 * forecast_cost(1, 1024, 128).work_units)
+    assert dynamic_graph_shape(3, 700, 100, tight, **fused) == (4, 704, 128)
+    # Past the free token budget a shape grows by at most a quarter, so rows and width stay.
+    assert dynamic_graph_shape(6, 3000, 336, DEFAULT_LIMITS, **fused) == (6, 3008, 512)
+    from vtsfm.adapters.toto2.graph_config import DYNAMIC_GRAPH_LIMIT_ENV, dynamic_graph_limit
+    assert dynamic_graph_limit({}) == 32 and dynamic_graph_limit({DYNAMIC_GRAPH_LIMIT_ENV: '8'}) == 8
+    with pytest.raises(ValueError, match='1 to 64'):
+        dynamic_graph_limit({DYNAMIC_GRAPH_LIMIT_ENV: '0'})
+
+    class Capture:
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
+            self.shape = shape
+
+        def replay(self, context, observed):
+            assert tuple(context.shape) == self.shape[:2]
+            # Padded rows repeat the last series; left padding is unobserved.
+            assert torch.equal(context[-1], context[2]) and not observed[:, 0].any()
+            return torch.arange(self.shape[0] * 9 * self.shape[2], dtype=torch.float32).reshape(self.shape[0], 9, -1)
+
+        def close(self):
+            pass
+
+    import functools
+    parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
+    runtime = SimpleNamespace(model=SimpleNamespace(
+        parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
+    import itertools
+    ticks = itertools.count()
+    owner = graph_serving.TotoForecastGraph(
+        'dynamic', functools.partial(dynamic_graph_shape, limits=DEFAULT_LIMITS, **fused),
+        clock=lambda: float(next(ticks)))
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: None)
+    original = graph_serving._Capture
+    graph_serving._Capture = Capture
+    try:
+        owner.warm(runtime)
+        context = torch.arange(3 * 700, dtype=torch.float32).reshape(3, 700)
+        outputs = [owner.try_forecast(context, torch.ones(3, 700, dtype=torch.bool), 100) for _ in range(3)]
+    finally:
+        graph_serving._Capture = original
+    assert outputs[:2] == [None, None]
+    expected = torch.arange(4 * 9 * 128, dtype=torch.float32).reshape(4, 9, 128)[:3, :, :100]
+    assert torch.equal(outputs[2], expected)
+    assert outputs[2].untyped_storage().nbytes() == outputs[2].numel() * 4  # Compact, not a view.
+    assert owner.snapshot()['replays_by_shape'] == {'4x1024x128': 1}
+
+
+def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from vtsfm.adapters.toto2 import graph_serving
+
+    class Capture:
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
+            self.shape = shape
+
+        def replay(self, context, observed):
+            return torch.zeros(self.shape[0], 9, self.shape[2])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: None)
+    now = [100.0]
+    parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
+    runtime = SimpleNamespace(model=SimpleNamespace(
+        parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
+    owner = graph_serving.TotoForecastGraph('dynamic', clock=lambda: now[0])
+    owner.warm(runtime)
+
+    def call(rows):
+        output = owner.try_forecast(torch.zeros(rows, 64), torch.ones(rows, 64, dtype=torch.bool), 96)
+        if output is None:
+            owner.finished()  # The runtime reports the end of the eager call.
+        return output
+
+    # Back-to-back calls mean requests are waiting: the shape stays eager until its ninth call.
+    assert [call(2) is None for _ in range(9)] == [True] * 8 + [False]
+    assert owner.snapshot()['deferred_captures'] == 6
+    # After an idle gap the third call of a new shape captures.
+    assert call(3) is None and call(3) is None
+    now[0] += 0.05
+    assert call(3) is not None
+    assert owner.snapshot()['capture_attempts'] == 2
