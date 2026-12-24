@@ -253,8 +253,8 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
     closed, seen = [], []
 
     class Capture:
-        def __init__(self, runtime, device, shape, warmups=3):
-            assert warmups == 1
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
+            assert warmups == 1 and stream is shared
             if shape[0] == 9:
                 raise torch.OutOfMemoryError('capture')
             self.shape = shape
@@ -268,6 +268,9 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    # Every capture of the dynamic cache gets the one stream it makes at warm-up.
+    shared = object()
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: shared)
     parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
     runtime = SimpleNamespace(model=SimpleNamespace(
         parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
@@ -305,7 +308,7 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
     assert len(closed) == 3
 
 
-def test_dynamic_graph_shapes_round_up_within_the_work_limit():
+def test_dynamic_graph_shapes_round_up_within_the_work_limit(monkeypatch):
     torch = pytest.importorskip('torch')
     from dataclasses import replace
     from vtsfm.adapters.toto2 import graph_serving
@@ -329,7 +332,7 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit():
         dynamic_graph_limit({DYNAMIC_GRAPH_LIMIT_ENV: '0'})
 
     class Capture:
-        def __init__(self, runtime, device, shape, warmups=3):
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
             self.shape = shape
 
         def replay(self, context, observed):
@@ -350,6 +353,7 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit():
     owner = graph_serving.TotoForecastGraph(
         'dynamic', functools.partial(dynamic_graph_shape, limits=DEFAULT_LIMITS, **fused),
         clock=lambda: float(next(ticks)))
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: None)
     original = graph_serving._Capture
     graph_serving._Capture = Capture
     try:
@@ -370,7 +374,7 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
     from vtsfm.adapters.toto2 import graph_serving
 
     class Capture:
-        def __init__(self, runtime, device, shape, warmups=3):
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
             self.shape = shape
 
         def replay(self, context, observed):
@@ -380,6 +384,7 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
             pass
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: None)
     now = [100.0]
     parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
     runtime = SimpleNamespace(model=SimpleNamespace(

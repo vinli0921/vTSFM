@@ -15,10 +15,11 @@ from .spec import DECODE_BLOCK_SIZE
 class _Capture:
     """Own one graph and the buffers whose addresses it uses."""
 
-    def __init__(self, runtime, device, shape, warmups=3):
+    def __init__(self, runtime, device, shape, warmups=3, stream=None):
         self.device = device
         self.warmups = warmups
-        self.stream = torch.cuda.Stream(device=device)
+        # The dynamic cache passes one stream for all of its captures.
+        self.stream = torch.cuda.Stream(device=device) if stream is None else stream
         self.decode_cache = None
         rows, width, horizon = shape
         model = runtime.model
@@ -98,7 +99,7 @@ class TotoForecastGraph:
         self.captures = {}
         self.setup = None
         self.fallbacks = self.capture_attempts = 0
-        self.runtime = self.device = None
+        self.runtime = self.device = self.stream = None
         self.hits = {}
         self.failed = set()
         self.evictions = 0
@@ -113,6 +114,11 @@ class TotoForecastGraph:
             if device.type != 'cuda' or parameter.dtype != torch.float32:
                 raise ValueError('Toto CUDA graph replay requires CUDA FP32 weights')
             if self.dynamic:
+                # One side stream for every capture. New torch.cuda.Stream objects come
+                # from a pool of 32 handles, so separate captures can alias each other's
+                # stream, and closing one of two aliased captures broke later replays of
+                # the other in the TimesFM dynamic cache.
+                self.stream = torch.cuda.Stream(device=device)
                 self.runtime, self.device = runtime, device
                 self.setup = {'seconds': 0.0, 'capture_seconds': 0.0}
                 return
@@ -164,7 +170,7 @@ class TotoForecastGraph:
             try:
                 # The shape already ran eagerly, so one pass on the capture stream
                 # is enough to settle its allocations. Captures delay this request.
-                capture = _Capture(self.runtime, self.device, shape, warmups=1)
+                capture = _Capture(self.runtime, self.device, shape, warmups=1, stream=self.stream)
             except torch.OutOfMemoryError:
                 # Keep serving this shape eagerly instead of failing the request.
                 self.failed.add(shape)
