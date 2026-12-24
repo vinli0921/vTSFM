@@ -172,6 +172,11 @@ class MoiraiForecastGraph:
                 # Requests are waiting behind this call; capture this shape later.
                 self.deferred += 1
                 return None
+            if len(self.captures) >= self.limit and self.hits[shape] <= DYNAMIC_GRAPH_BUSY_HITS:
+                # A full cache evicts only for a shape that keeps coming back, so a
+                # trace with more shapes than the limit does not churn captures.
+                self.deferred += 1
+                return None
             if len(self.captures) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.captures))

@@ -213,7 +213,8 @@ count and row limit. A call shape runs eagerly
 twice. Its third call captures the graph inside that request, which adds
 the capture time to that one request. While calls arrive back to back (less
 than 20 ms since the last call ended), the capture waits for an idle moment
-or the shape's ninth call. The worker keeps the 32 most recently used
+or the shape's ninth call. When the cache is full, a new shape evicts the
+least recently used graph only on its ninth call. The worker keeps the 32 most recently used
 graphs (`VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT`, 1 to 64). A capture is skipped
 when less than 2 GiB of device memory is free or when it runs out of memory.
 

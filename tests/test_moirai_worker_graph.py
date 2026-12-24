@@ -224,14 +224,15 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
     owner.try_forecast(context, [64] * 3, 16)
     assert owner.captures[3, 64, 16].inputs == ('converted', 64, 16)
     assert built == [(3, 64, 16)]
-    for horizon in (32, 48):
-        for _ in range(3):
-            owner.try_forecast(context, [64] * 3, horizon)
-    # The third shape evicted the first, which needs two eager calls again.
+    for _ in range(3):
+        owner.try_forecast(context, [64] * 3, 32)
+    # With the cache full, the third shape captures on its ninth call and evicts the first.
+    for _ in range(9):
+        owner.try_forecast(context, [64] * 3, 48)
     assert built == [(3, 64, 16), (3, 64, 32), (3, 64, 48)]
     assert owner.try_forecast(context, [64] * 3, 16) is None
     # A capture that runs out of memory keeps its shape eager.
-    for _ in range(5):
+    for _ in range(10):
         assert owner.try_forecast(torch.ones(1, 96), [96], 16) is None
     snapshot = owner.snapshot()
     assert (snapshot['resident_graphs'], snapshot['evictions'], snapshot['failed_captures']) == (1, 2, 1)
@@ -245,12 +246,27 @@ def test_dynamic_graph_builds_every_capture_on_its_one_stream(monkeypatch):
     owner, built, torch = _dynamic_graph(monkeypatch, limit=1)
     owner.stream = stream = object()
     captures = []
-    for width in (64, 128):
-        for _ in range(3):
+    # The first shape captures on its third call; the second, with the cache full, on its ninth.
+    for width, calls in ((64, 3), (128, 9)):
+        for _ in range(calls):
             owner.try_forecast(torch.ones(1, width), [width], 16)
         captures.append(next(iter(owner.captures.values())))
     # The second shape evicted the first, and both were built on the owner's stream.
     assert [capture.stream for capture in captures] == [stream, stream] and captures[0].closed
+
+
+def test_dynamic_graph_full_cache_evicts_only_for_a_shape_on_its_ninth_call(monkeypatch):
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=2)
+    for width in (64, 128):
+        for _ in range(3):
+            owner.try_forecast(torch.ones(1, width), [width], 16)
+    assert built == [(1, 64, 16), (1, 128, 16)]
+    # With the cache full, a third shape stays eager through its eighth call, even when idle.
+    for _ in range(8):
+        assert owner.try_forecast(torch.ones(1, 160), [160], 16) is None
+    assert owner.snapshot()['deferred_captures'] == 6 and owner.snapshot()['evictions'] == 0
+    assert owner.try_forecast(torch.ones(1, 160), [160], 16) is not None
+    assert built[-1] == (1, 160, 16) and owner.snapshot()['evictions'] == 1
 
 
 def test_dynamic_graph_defers_captures_while_busy_and_respects_free_memory(monkeypatch):
