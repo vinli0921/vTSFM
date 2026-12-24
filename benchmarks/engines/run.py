@@ -1,7 +1,7 @@
 """Matched independent-native and HTTP forecasts for the TSFM serving comparison."""
 
 from collections import Counter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict
 import argparse
@@ -413,6 +413,21 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
     return {**point, 'directory': directory.name, 'status': result['status']}
 
 
+@contextmanager
+def _launch_environment(values):
+    """Set process environment variables while a launch command is built, then restore them."""
+    saved = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def environment(args):
     env = os.environ.copy()
     # Import server modules as benchmarks.engines.* so triton.py cannot shadow
@@ -500,10 +515,16 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
         if wide:
             limits_file = directory / 'forecast-limits.json'
             _write(limits_file, asdict(limits))
-        command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
-            max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
-            continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
-            toto_forecast_graph=toto_forecast_graph)
+        if args.adapter == 'moirai2':
+            settings['attention'] = 'univariate' if engine == MOIRAI_UNIVARIATE_ENGINE else 'upstream'
+        # build_vllm_command validates against this process's environment. Give it the
+        # engine's attention so an inherited setting cannot reject or change the launch.
+        with _launch_environment({'VTSFM_MOIRAI_ATTENTION': settings['attention']}
+                                 if args.adapter == 'moirai2' else {}):
+            command, plugin = build_vllm_command(adapter=args.adapter, port=port, benchmark=True,
+                max_num_seqs=slots, forecast_batch_rows=cap, forecast_queue_limit=128, forecast_limits=limits_file,
+                continuous_batching=continuous, forecast_execution='eager', forecast_precision=args.precision,
+                toto_forecast_graph=toto_forecast_graph)
         if toto_forecast_graph is not None:
             from vtsfm.adapters.toto2.graph_config import GRAPH_SHAPE_ENV
             from vtsfm.adapters.toto2.spec import UNIT_SCALING_ENV
@@ -517,7 +538,6 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             if key in plugin:
                 env[key] = plugin[key]
         if args.adapter == 'moirai2':
-            settings['attention'] = 'univariate' if engine == MOIRAI_UNIVARIATE_ENGINE else 'upstream'
             env['VTSFM_MOIRAI_ATTENTION'] = settings['attention']
         if args.adapter == 'timesfm25':
             settings['timesfm_flip_layout'] = env['VTSFM_TIMESFM_FLIP_LAYOUT']
@@ -775,6 +795,13 @@ def main():
         parser.error('Requested workloads are missing from the case manifest')
     workloads = {name: declared[name] for name in selected}
     cases = {name: all_cases[name] for name in dict.fromkeys(name for names in workloads.values() for name in names)}
+    if args.payload_form == 'base64':
+        # A case that cannot be sent compactly would fail parity and skip its
+        # workload in every HTTP round, after the native rounds already ran.
+        ragged = [name for name, case in cases.items() if wire_data(case['data'], 'b64')[1] != 'b64']
+        if ragged:
+            parser.error('base64 payloads require equal-length finite series with item_ids; use --payload-form json '
+                         f'for these cases (for example mixed W3): {", ".join(ragged)}')
     if len(set(args.rates)) != len(args.rates) or any(not 0 < rate < float('inf') for rate in args.rates):
         parser.error('Use unique positive finite W3 rates')
     spec = get_adapter(args.adapter)

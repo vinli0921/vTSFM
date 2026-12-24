@@ -3,6 +3,7 @@
 import base64
 from contextlib import nullcontext
 import json
+import os
 import struct
 import sys
 from types import SimpleNamespace
@@ -208,13 +209,42 @@ def test_run_http_records_the_launched_model_policy(
     ('vtsfm-whole', 'tf32', 4, 8), ('vtsfm-whole-wide', 'fp32', 16, 16),
 ])
 def test_run_http_launches_the_requested_precision_and_slots(tmp_path, monkeypatch, engine, precision, slots, rows):
-    monkeypatch.delenv('VTSFM_MOIRAI_ATTENTION', raising=False)
+    # An inherited univariate setting must not reject the TF32 launch, which uses upstream attention.
+    monkeypatch.setenv('VTSFM_MOIRAI_ATTENTION', 'univariate')
     command, env, settings = _launch(tmp_path, monkeypatch, 'moirai2', engine, precision=precision)
     assert command[command.index('--max-num-seqs') + 1] == str(slots)
     assert (env['VTSFM_PRECISION'], env['NVIDIA_TF32_OVERRIDE'], env['VTSFM_FORECAST_BATCH_ROWS']) == (
         precision, '1' if precision == 'tf32' else '0', str(rows))
     assert json.loads(env['VTSFM_FORECAST_LIMITS'])['max_scheduled_requests'] == slots
     assert (settings['precision'], settings['max_active_slots']) == (precision, slots)
+    assert (env['VTSFM_MOIRAI_ATTENTION'], os.environ['VTSFM_MOIRAI_ATTENTION']) == ('upstream', 'univariate')
+
+
+def test_base64_refuses_ragged_cases_before_any_benchmark_work(tmp_path, monkeypatch, capsys):
+    """Mixed W3 holds a (384, 512) request, which the compact payload cannot carry."""
+    def case(name, lengths):
+        inputs = [{'item_id': f'{name}/{row}', 'target': [float(row)] * n} for row, n in enumerate(lengths)]
+        return {'name': name, 'data': {'inputs': inputs, 'parameters': {'prediction_length': 96}}}
+
+    manifest = tmp_path / 'cases.json'
+    manifest.write_text(json.dumps({
+        'adapter': 'moirai2', 'workloads': {'w1': ['even'], 'w3': ['even', 'ragged']},
+        'cases': [case('even', (512, 512)), case('ragged', (384, 512))],
+    }))
+    argv = ['run', '--adapter', 'moirai2', '--engines', 'vtsfm-whole', '--payload-form', 'base64',
+            '--cases', str(manifest), '--output', str(tmp_path / 'out')]
+    monkeypatch.setattr('sys.argv', [*argv, '--workloads', 'w3'])
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    error = capsys.readouterr().err
+    assert 'use --payload-form json' in error and 'ragged' in error and 'even,' not in error
+    assert not (tmp_path / 'out').exists()
+
+    # The equal-length workload passes this check and reaches the next one.
+    monkeypatch.setattr('sys.argv', [*argv, '--workloads', 'w1', '--rates', '1', '1'])
+    with pytest.raises(SystemExit, match='2'):
+        run.main()
+    assert 'unique positive finite W3 rates' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("engine", ["native", "vtsfm-whole"])

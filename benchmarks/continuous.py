@@ -331,6 +331,19 @@ def _cases(data_dir, count):
     return [cases[index % len(cases)] for index in range(count)]
 
 
+def _launch_command(args, mode):
+    """Return the vLLM command and environment for one scheduling mode."""
+    from vtsfm.cli import build_vllm_command
+
+    return build_vllm_command(
+        adapter=args.adapter, port=args.port, benchmark=True,
+        max_num_seqs=1 if mode == 'single' else args.whole_slots,
+        forecast_batch_rows=None if mode == 'single' else args.whole_batch_rows,
+        continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit,
+        forecast_precision=args.forecast_precision,
+        forecast_limits=str(args.forecast_limits) if args.forecast_limits else None)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--adapter', choices=('timesfm25', 'toto2', 'moirai2'), default='timesfm25')
@@ -384,6 +397,13 @@ def main(argv=None):
                 parser.error('TimesFM split flips require independent whole-forecast serving in FP32')
         except ValueError as error:
             parser.error(str(error))
+    # Check every selected mode before writing output or starting a server, so a
+    # setting that only a later mode rejects cannot waste the earlier replays.
+    for mode in modes:
+        try:
+            _launch_command(args, mode)
+        except ValueError as error:
+            parser.error(f'{mode} mode rejects these settings: {error}')
     args.output = args.output.resolve()
     args.data_dir = args.data_dir.resolve()
     cases = _cases(args.data_dir, 4)
@@ -394,7 +414,6 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=False)
     from .run import GpuMonitor, OwnedProcesses, ensure_port_free, wait_ready
     from vtsfm.adapters import get_adapter
-    from vtsfm.cli import build_vllm_command
     from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
     import requests
 
@@ -449,13 +468,7 @@ def main(argv=None):
         monitor.wait_idle()
         ensure_port_free('127.0.0.1', args.port)
         trace = directory / 'steps.jsonl'
-        command, environment = build_vllm_command(
-            adapter=args.adapter, port=args.port, benchmark=True,
-            max_num_seqs=1 if mode == 'single' else args.whole_slots,
-            forecast_batch_rows=None if mode == 'single' else args.whole_batch_rows,
-            continuous_batching=mode == 'continuous', forecast_queue_limit=args.queue_limit,
-            forecast_precision=args.forecast_precision,
-            forecast_limits=str(args.forecast_limits) if args.forecast_limits else None)
+        command, environment = _launch_command(args, mode)
         if args.adapter == 'timesfm25' and environment[FLIP_LAYOUT_ENV] != metadata['timesfm_flip_layout']:
             raise RuntimeError('TimesFM flip layout changed between scheduling modes')
         if '--no-async-scheduling' not in command:
