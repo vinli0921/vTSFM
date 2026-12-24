@@ -511,13 +511,17 @@ def run_http(args, engine, directory, monitor, cases, workloads, model, referenc
             settings['timesfm_flip_layout'] = env['VTSFM_TIMESFM_FLIP_LAYOUT']
         for key in TRACE_VARIABLES:
             env.pop(key, None)
+        # environment() drops inherited VTSFM options, so set these explicitly.
+        env['VTSFM_FUSE_HORIZONS'] = '1' if args.fuse_horizons else '0'
+        env['VTSFM_FUSE_CONTEXTS'] = '1' if args.fuse_contexts else '0'
         if '--no-async-scheduling' not in command:
             command.append('--no-async-scheduling')
         command += ['--gpu-memory-utilization', '.35', '--mm-processor-cache-gb', '0']
         launch_keys = ('VTSFM_CONTINUOUS_BATCHING', 'VTSFM_FORECAST_EXECUTION', 'VTSFM_PRECISION',
                        'VTSFM_FORECAST_BATCH_ROWS', 'VTSFM_FORECAST_LIMITS', 'VLLM_USE_V2_MODEL_RUNNER',
                        'NVIDIA_TF32_OVERRIDE', 'TRITON_DEFAULT_FP_FUSION', 'VTSFM_TIMESFM_FORECAST_MODE',
-                       'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT')
+                       'VTSFM_MOIRAI_ATTENTION', 'VTSFM_TIMESFM_FLIP_LAYOUT', 'VTSFM_FUSE_HORIZONS',
+                       'VTSFM_FUSE_CONTEXTS')
         if args.diagnostic:
             trace_var = 'VTSFM_CONTINUOUS_TRACE' if continuous else 'VTSFM_FORECAST_BATCH_TRACE'
             env[trace_var] = str(directory / 'execution-trace.jsonl')
@@ -700,6 +704,10 @@ def main():
     parser.add_argument('--cases', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--engines', nargs='+', choices=(*ENGINES, COMPILED_ENGINE, MOIRAI_UNIVARIATE_ENGINE))
+    parser.add_argument('--fuse-horizons', action='store_true',
+                        help='Start vTSFM with VTSFM_FUSE_HORIZONS=1 (TimesFM, Toto and Moirai whole forecasts)')
+    parser.add_argument('--fuse-contexts', action='store_true',
+                        help='Start vTSFM with VTSFM_FUSE_CONTEXTS=1 (Toto whole forecasts)')
     parser.add_argument('--payload-form', choices=('json', 'base64'), default='json',
                         help='Use compact FP32 input for eligible FastAPI and vTSFM requests')
     parser.add_argument('--ray-overlay', type=Path)
@@ -784,6 +792,7 @@ def main():
         case_manifest_sha256=_sha(raw_cases), native_reference_sha256=None,
         configuration=dict(engines=(['native'] if args.reference_dir is None else []) + args.engines,
             rounds=args.rounds, requests=args.requests, payload_form=args.payload_form,
+            fuse_horizons=args.fuse_horizons, fuse_contexts=args.fuse_contexts,
             seed=args.seed, diagnostic=args.diagnostic, native_fifo_w3=True,
             expected_points=list(configurations(workloads, rates=args.rates)),
             native_expected_points=list(configurations(workloads, native=True, rates=args.rates))), servers=[])

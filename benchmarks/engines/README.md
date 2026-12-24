@@ -68,6 +68,12 @@ compare eligible compact FP32 inputs against the default JSON lists. Each
 form needs its own output directory and report. See the
 [Moirai W1 study](../../docs/baselines/2026-12-03-moirai-w1/README.md).
 
+The harness drops inherited `VTSFM_*` options, so shared-call fusion is chosen
+with flags: `--fuse-horizons` starts the vTSFM servers with
+`VTSFM_FUSE_HORIZONS=1` and `--fuse-contexts` with `VTSFM_FUSE_CONTEXTS=1`.
+Both default to off, are recorded in the manifest and each server's launch
+environment, and need their own output directory per setting.
+
 For TimesFM and Toto, build and parity-check a fixed-shape artifact on the
 same GPU first. Add `triton-compiled` to the explicit `--engines` list and
 pass the resulting directory as `--export-directory`. Use the same workload
