@@ -211,7 +211,7 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
     assert owner.try_forecast(context, [64] * 3, 16) is None
     torch.testing.assert_close(owner.try_forecast(context, [64] * 3, 16), context[:, None, :1].expand(-1, -1, 16) + 16)
     assert built == [(3, 64, 16)]
-    assert owner.captures[3, 64, 16].inputs is None
+    assert owner.captures[3, 64, 16].inputs == ('converted', 64, 16)
     # Padded histories never count toward a capture.
     for _ in range(4):
         assert owner.try_forecast(context, [64, 64, 48], 16) is None
@@ -219,6 +219,9 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
     result = owner.try_forecast(torch.ones(3, 50), [50] * 3, 9)
     assert result.shape == (3, 1, 9) and result.untyped_storage().nbytes() == result.numel() * 4
     assert owner.captures[3, 64, 16].inputs == ('converted', 50, 9)
+    # A later call on the grid must not reuse the masks the off-grid call left behind.
+    owner.try_forecast(context, [64] * 3, 16)
+    assert owner.captures[3, 64, 16].inputs == ('converted', 64, 16)
     assert built == [(3, 64, 16)]
     for horizon in (32, 48):
         for _ in range(3):
@@ -231,7 +234,7 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
         assert owner.try_forecast(torch.ones(1, 96), [96], 16) is None
     snapshot = owner.snapshot()
     assert (snapshot['resident_graphs'], snapshot['evictions'], snapshot['failed_captures']) == (1, 2, 1)
-    assert (snapshot['capture_attempts'], snapshot['graph_replays']) == (4, 4)
+    assert (snapshot['capture_attempts'], snapshot['graph_replays']) == (4, 5)
     captures = list(owner.captures.values())
     owner.close()
     assert all(capture.closed for capture in captures) and not owner.captures

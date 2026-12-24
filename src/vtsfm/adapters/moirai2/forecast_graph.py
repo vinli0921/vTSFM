@@ -208,7 +208,9 @@ class MoiraiForecastGraph:
                 capture = None
                 if all(n == width for n in lengths):
                     capture = self._capture_dynamic(shape)
-                if capture is not None and shape != (rows, width, horizon):
+                if capture is not None:
+                    # Copy all six native inputs on every replay, on the grid too: an
+                    # earlier off-grid call left its partial-patch masks in the buffers.
                     inputs = self.convert(self.runtime, context, horizon)
             elif shape not in self.replays or any(n != context.size(1) for n in lengths):
                 capture = None
