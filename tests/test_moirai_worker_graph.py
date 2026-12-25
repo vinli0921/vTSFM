@@ -167,7 +167,7 @@ def _dynamic_graph(monkeypatch, limit, clock=None, free=8 * 1024**3):
     """Load the graph router with stub captures, without uni2ts or CUDA."""
     import itertools
 
-    import torch
+    torch = pytest.importorskip('torch')
 
     monkeypatch.setitem(sys.modules, 'vtsfm.adapters.moirai2.attention', SimpleNamespace(fixed_attention=None))
     monkeypatch.setitem(sys.modules, 'vtsfm.adapters.moirai2.stepping',
