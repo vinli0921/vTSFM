@@ -1019,3 +1019,15 @@ def test_moirai_fused_graph_admits_singletons_and_checks_full_call(monkeypatch, 
         policy.write_text(json.dumps(limits | reduction))
         with pytest.raises(ValueError, match=reason):
             build_vllm_command(adapter='moirai2', forecast_limits=policy)
+
+
+def test_moirai_dynamic_forecast_graph_keeps_slots_and_fusion_rows():
+    from vtsfm.adapters.moirai2.spec import FORECAST_GRAPH_ENV
+    from vtsfm.cli import build_vllm_command
+
+    command, environment = build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic',
+                                              max_num_seqs=4, forecast_batch_rows=8)
+    assert environment[FORECAST_GRAPH_ENV] == 'dynamic' and environment['NVIDIA_TF32_OVERRIDE'] == '0'
+    assert command[command.index('--max-num-seqs') + 1] == '4' and '--no-async-scheduling' in command
+    with pytest.raises(ValueError, match='continuous-batching'):
+        build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic', continuous_batching=True)

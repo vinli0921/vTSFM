@@ -17,7 +17,19 @@ FORECAST_GRAPH_SHAPE = (5, 512, 96)
 MIXED_GRAPH_HORIZON = 1024
 BATCHED_GRAPH_SLOTS = 4
 BATCHED_GRAPH_ROWS = 8
+# Experimental dynamic mode: capture a call shape after this many eager calls
+# and keep the most recently used graphs.
+DYNAMIC_GRAPH_HITS = 2
+DYNAMIC_GRAPH_LIMIT = 32
+DYNAMIC_GRAPH_LIMIT_ENV = 'VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT'
+# A capture runs inside a request. While calls arrive back to back (less than
+# this many seconds since the last call ended), wait for more hits first.
+DYNAMIC_GRAPH_IDLE_SECONDS = 0.02
+DYNAMIC_GRAPH_BUSY_HITS = 8
+# Skip a capture that would leave less than this much free GPU memory.
+DYNAMIC_GRAPH_FREE_BYTES = 2 * 1024**3
 GRAPH_SHAPES = {
+    'dynamic': (),
     'fixed': (FORECAST_GRAPH_SHAPE,),
     'mixed': tuple((rows, 512, MIXED_GRAPH_HORIZON) for rows in (2, 4, 6, 8)),
     'fused': tuple((rows, 2048, 96) for rows in range(1, BATCHED_GRAPH_SLOTS + 1)),
@@ -65,9 +77,18 @@ MOIRAI_ATTENTION_MODES = ('upstream', 'univariate')
 
 def forecast_graph_mode(environ=None):
     value = (os.environ if environ is None else environ).get(FORECAST_GRAPH_ENV, '0')
-    if value not in ('0', '1', 'mixed', 'fused'):
-        raise ValueError(f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed or fused')
-    return {'0': None, '1': 'fixed', 'mixed': 'mixed', 'fused': 'fused'}[value]
+    if value not in ('0', '1', 'mixed', 'fused', 'dynamic'):
+        raise ValueError(f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed or fused or dynamic')
+    return {'0': None, '1': 'fixed'}.get(value, value)
+
+
+def dynamic_graph_limit(environ=None):
+    value = (os.environ if environ is None else environ).get(DYNAMIC_GRAPH_LIMIT_ENV)
+    if value is None:
+        return DYNAMIC_GRAPH_LIMIT
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 64:
+        raise ValueError(f'{DYNAMIC_GRAPH_LIMIT_ENV} must be an integer from 1 to 64')
+    return int(value)
 
 
 def validate_forecast_graph_admission(limits, mode):
@@ -75,6 +96,9 @@ def validate_forecast_graph_admission(limits, mode):
     for field in fields(DEFAULT_LIMITS):
         if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
             raise ValueError(f'Moirai CUDA graphs require the default numerical admission ceiling ({field.name})')
+    if mode == 'dynamic':
+        # Dynamic graphs capture only calls that already passed admission.
+        return
     rows, width, horizon = GRAPH_SHAPES[mode][-1]
     if mode == 'fused':
         # The largest capture must fit a model call even with a one-row request limit.
@@ -104,7 +128,11 @@ def resolve_attention_config(execution: str, precision: str | None, environ=None
     attention = resolve_attention_mode(environ, default='univariate' if eligible else 'upstream')
     graph = forecast_graph_mode(environ)
     rows = environ.get(FORECAST_BATCH_ROWS_ENV, '0')
-    if graph in ('mixed', 'fused'):
+    if graph == 'dynamic':
+        if not eligible:
+            raise ValueError('Moirai dynamic CUDA graphs require eager FP32 whole forecasts')
+        precision = 'fp32'
+    elif graph in ('mixed', 'fused'):
         if not eligible or rows != str(BATCHED_GRAPH_ROWS):
             raise ValueError(f'Moirai {graph} CUDA graphs require eager FP32 whole forecasts and eight batch rows')
         if graph == 'fused' and attention != 'univariate':
