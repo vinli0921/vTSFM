@@ -117,22 +117,46 @@ def _dynamic_router(monkeypatch, limit, clock=None, free=8 * 1024**3):
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
     # By default every call follows an idle gap, so the third call of a layout captures.
     router = DynamicFixedForecast(limit, clock=clock or itertools.count().__next__, owner_type=Owner)
+    # Stand-in private streams: record which were created.
+    router.created = []
+
+    def new_stream(device):
+        router.created.append(object())
+        return router.created[-1]
+
+    router.new_stream = new_stream
     with pytest.raises(RuntimeError, match='not initialized'):
         router.try_forecast(torch.ones(1, 64), 128)
     router.runtime = Mock(model=Mock(p=32, o=128))
     return router, built
 
 
-def test_dynamic_forecast_builds_every_owner_on_its_one_stream(monkeypatch):
-    router, built = _dynamic_router(monkeypatch, limit=1)
-    router.stream = stream = object()
+def test_dynamic_forecast_gives_live_owners_their_own_streams_and_reuses_closed_ones(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=2)
     owners = []
-    for width in (64, 96 + 32):
+    for width in (64, 128, 160, 192, 224):
         for _ in range(3):
             router.try_forecast(torch.ones(1, width), 128)
-        owners.append(next(iter(router.owners.values())))
-    # The second layout evicted the first, and both were built on the policy's stream.
-    assert [owner.stream for owner in owners] == [stream, stream] and owners[0].closed
+        owners.append(router.owners[((1,), width, 128)])
+        # Destroying a graph clears the cuBLAS workspace of its capture stream, so live owners never share one.
+        live = [owner.stream for owner in router.owners.values()]
+        assert len(set(map(id, live))) == len(live)
+    # The third capture reused the stream of the first owner, evicted just before it; at most limit + 1 streams exist.
+    assert owners[0].closed and owners[2].stream is owners[0].stream
+    assert len(router.created) <= router.limit + 1 and router.snapshot()['private_streams'] == len(router.created)
+    router.close()
+    assert sorted(map(id, router.free_streams)) == sorted(map(id, router.created))
+
+
+def test_dynamic_forecast_returns_the_stream_of_a_failed_capture(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=2)
+    for _ in range(3):
+        assert router.try_forecast(torch.ones(1, 96), 128) is None
+    # The stub owner runs out of memory at width 96: the layout stays eager and its stream is free again.
+    assert len(router.created) == 1 and router.free_streams == router.created and not router.owners
+    for _ in range(3):
+        router.try_forecast(torch.ones(1, 64), 128)
+    assert router.owners[((1,), 64, 128)].stream is router.created[0] and len(router.created) == 1
 
 
 def test_dynamic_forecast_captures_repeated_layouts_and_evicts_the_least_recent(monkeypatch):

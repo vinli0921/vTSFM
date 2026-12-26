@@ -147,7 +147,7 @@ class FixedForecast:
         self.runtime, self.backend, self.horizon = runtime, backend, horizon
         self.request_rows = (example.shape[0],) if request_rows is None else request_rows
         self.shape, self.device = tuple(example.shape), example.device
-        # The dynamic policy passes one stream for all of its owners.
+        # The dynamic policy passes a private stream per owner (see graph_serving.new_private_stream).
         self.stream = torch.cuda.Stream(device=self.device) if stream is None else stream
         self.graph = self.stepper = self.static_output = self.input = None
         self.replay_count = 0

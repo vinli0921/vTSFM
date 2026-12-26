@@ -76,6 +76,12 @@ call. The worker keeps the 16 most recently used owners
 (`VTSFM_TIMESFM_FORECAST_GRAPH_LIMIT`, 1 to 64) and closes the least recent
 one first. A capture is skipped when less than 2 GiB of device memory is free
 or when it runs out of memory, and that layout stays eager.
+Each owner captures and replays on a CUDA stream of its own, created outside
+PyTorch's pool of 32 stream handles. PyTorch caches a cuBLAS workspace per
+stream, and destroying a graph clears the workspaces of its capture stream, so
+owners that shared a stream lost the workspace their graphs still used when one
+of them was evicted. A closed owner's stream goes back to a free list for the
+next capture, so at most the owner limit plus one streams are created.
 
 Nearby calls share an owner without changing the arithmetic of a request.
 A shorter history pads on the left to a whole patch, as it does alone, and
