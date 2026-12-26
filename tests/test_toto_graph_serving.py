@@ -269,6 +269,8 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
             closed.append(self.shape)
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    free = [8 * 1024**3]
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free[0], free[0]))
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
     # Stand-in private streams: record which were created.
     created = []
@@ -358,6 +360,7 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit(monkeypatch):
         'dynamic', functools.partial(dynamic_graph_shape, limits=DEFAULT_LIMITS, **fused),
         clock=lambda: float(next(ticks)))
     monkeypatch.setattr(graph_serving, 'new_private_stream', lambda device: object())
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (8 * 1024**3, 8 * 1024**3))
     original = graph_serving._Capture
     graph_serving._Capture = Capture
     try:
@@ -388,6 +391,8 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
             pass
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    free = [8 * 1024**3]
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free[0], free[0]))
     monkeypatch.setattr(graph_serving, 'new_private_stream', lambda device: object())
     now = [100.0]
     parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
@@ -410,3 +415,18 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
     now[0] += 0.05
     assert call(3) is not None
     assert owner.snapshot()['capture_attempts'] == 2
+    # With less than 2 GiB free, a shape due for capture keeps the resident graphs and is retried later.
+    free[0] = 1024**3
+    for _ in range(3):
+        now[0] += 0.05
+        assert call(4) is None
+    snapshot = owner.snapshot()
+    assert (snapshot['low_memory_skips'], snapshot['failed_captures'], snapshot['capture_attempts']) == (1, 0, 2)
+    assert snapshot['resident_graphs'] == 2 and snapshot['evictions'] == 0
+    # Once memory frees up, the shape captures after the usual eager calls.
+    free[0] = 8 * 1024**3
+    for expected in (None, None):
+        now[0] += 0.05
+        assert call(4) is expected
+    now[0] += 0.05
+    assert call(4) is not None and owner.snapshot()['capture_attempts'] == 3

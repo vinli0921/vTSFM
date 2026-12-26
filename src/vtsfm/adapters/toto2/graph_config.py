@@ -19,6 +19,9 @@ DYNAMIC_GRAPH_LIMIT = 32
 DYNAMIC_GRAPH_IDLE_SECONDS = 0.02
 DYNAMIC_GRAPH_BUSY_HITS = 8
 DYNAMIC_GRAPH_LIMIT_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_LIMIT'
+# A capture is put off while less than this much device memory is free, so graphs do
+# not take the memory that other servers sharing the GPU need.
+DYNAMIC_GRAPH_FREE_BYTES = 2 * 1024**3
 # Rounding a call up to a shared graph adds tokens (rows x patches). Replays on an
 # L40S took about 6 ms plus 0.03 ms per token against about 31 ms for an eager call,
 # so small graphs round freely and larger ones may grow by at most this ratio

@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from .graph_config import (
-    DYNAMIC_GRAPH_BUSY_HITS, DYNAMIC_GRAPH_HITS, DYNAMIC_GRAPH_IDLE_SECONDS, DYNAMIC_GRAPH_LIMIT, FUSED_GRAPH_SHAPES,
+    DYNAMIC_GRAPH_BUSY_HITS, DYNAMIC_GRAPH_FREE_BYTES, DYNAMIC_GRAPH_HITS, DYNAMIC_GRAPH_IDLE_SECONDS, DYNAMIC_GRAPH_LIMIT, FUSED_GRAPH_SHAPES,
 )
 from .spec import DECODE_BLOCK_SIZE
 
@@ -140,7 +140,7 @@ class TotoForecastGraph:
         self.free_streams, self.streams_created = [], 0
         self.hits = {}
         self.failed = set()
-        self.evictions = 0
+        self.evictions = self.low_memory_skips = 0
 
     @torch.inference_mode()
     def warm(self, runtime):
@@ -190,6 +190,13 @@ class TotoForecastGraph:
                 # Requests are waiting behind this call; capture this shape later.
                 self.deferred += 1
                 return None
+            if torch.cuda.mem_get_info(self.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                # Too little free memory to capture. Keep the resident captures (evicting one first
+                # would drain the cache on every retry while memory stays short) and retry this
+                # shape after the usual eager calls, since memory may free up later.
+                self.hits.pop(shape, None)
+                self.low_memory_skips += 1
+                return None
             if len(self.captures) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.captures))
@@ -207,7 +214,7 @@ class TotoForecastGraph:
                 # Captures delay this request.
                 capture = _Capture(self.runtime, self.device, shape, warmups=1, stream=stream)
             except torch.OutOfMemoryError:
-                # Keep serving this shape eagerly instead of failing the request.
+                # Keep serving this shape eagerly, for good, instead of failing the request.
                 self.free_streams.append(stream)
                 self.failed.add(shape)
                 torch.cuda.empty_cache()
@@ -273,7 +280,7 @@ class TotoForecastGraph:
             if self.dynamic:
                 snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
                                 failed_captures=len(self.failed), deferred_captures=self.deferred,
-                                private_streams=self.streams_created)
+                                low_memory_skips=self.low_memory_skips, private_streams=self.streams_created)
             return snapshot
 
     def _take_stream(self):
