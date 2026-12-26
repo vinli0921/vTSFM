@@ -152,7 +152,7 @@ class MoiraiForecastGraph:
         # Tests replace new_stream.
         self.new_stream, self.free_streams, self.streams_created = new_private_stream, [], 0
         self.hits, self.failed = {}, set()
-        self.evictions = self.deferred = 0
+        self.evictions = self.deferred = self.low_memory_skips = 0
         self.replays = dict.fromkeys(GRAPH_SHAPES[mode], 0)
         self.captures = {}
         self.setup = None
@@ -211,6 +211,13 @@ class MoiraiForecastGraph:
                 # trace with more shapes than the limit does not churn captures.
                 self.deferred += 1
                 return None
+            if torch.cuda.mem_get_info(self.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                # Too little free memory to capture. Keep the resident captures (evicting one first
+                # would drain the cache on every retry while memory stays short) and retry this
+                # shape after the usual eager calls, since memory may free up later.
+                self.hits.pop(shape, None)
+                self.low_memory_skips += 1
+                return None
             if len(self.captures) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.captures))
@@ -218,9 +225,6 @@ class MoiraiForecastGraph:
                 # An evicted shape needs DYNAMIC_GRAPH_HITS eager calls again.
                 self.hits.pop(oldest, None)
                 self.evictions += 1
-            if torch.cuda.mem_get_info(self.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
-                self.failed.add(shape)
-                return None
             self.capture_attempts += 1
             started = perf_counter()
             stream = self._take_stream()
@@ -230,7 +234,7 @@ class MoiraiForecastGraph:
                 # The capture delays this request.
                 capture = self.capture_type(self.runtime, self.device, shape, warmups=1, stream=stream)
             except torch.OutOfMemoryError:
-                # Keep serving this shape eagerly instead of failing the request.
+                # Keep serving this shape eagerly, for good, instead of failing the request.
                 self.free_streams.append(stream)
                 self.failed.add(shape)
                 torch.cuda.empty_cache()
@@ -297,7 +301,7 @@ class MoiraiForecastGraph:
             if self.dynamic:
                 snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
                                 failed_captures=len(self.failed), deferred_captures=self.deferred,
-                                private_streams=self.streams_created)
+                                low_memory_skips=self.low_memory_skips, private_streams=self.streams_created)
             return snapshot
 
     def _take_stream(self):

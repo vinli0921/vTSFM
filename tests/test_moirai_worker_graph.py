@@ -314,4 +314,30 @@ def test_dynamic_graph_defers_captures_while_busy_and_respects_free_memory(monke
     low, built, _ = _dynamic_graph(monkeypatch, limit=4, free=1024**3)
     for _ in range(4):
         assert low.try_forecast(context, [64], 16) is None
-    assert not built and low.snapshot()['failed_captures'] == 1 and low.snapshot()['capture_attempts'] == 0
+    assert not built and low.snapshot()['capture_attempts'] == 0
+    # Low free memory is not a failed capture: the shape is retried after the usual eager calls.
+    assert low.snapshot()['failed_captures'] == 0 and low.snapshot()['low_memory_skips'] == 1
+
+
+def test_dynamic_graph_keeps_captures_while_memory_is_short_and_retries_later(monkeypatch):
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=2)
+    free = [8 * 1024**3]
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free[0], free[0]))
+    for width in (64, 128):
+        for _ in range(3):
+            owner.try_forecast(torch.ones(1, width), [width], 16)
+    resident = list(owner.captures)
+    free[0] = 1024**3
+    # Repeated retries of a new shape while memory is short never evict the resident captures.
+    for _ in range(40):
+        assert owner.try_forecast(torch.ones(1, 160), [160], 16) is None
+    snapshot = owner.snapshot()
+    assert list(owner.captures) == resident and snapshot['evictions'] == 0
+    assert snapshot['low_memory_skips'] >= 2 and snapshot['failed_captures'] == 0
+    assert snapshot['capture_attempts'] == 2
+    # Once memory frees up, the shape captures after the usual calls, evicting the least recent capture.
+    free[0] = 8 * 1024**3
+    for _ in range(40):
+        if owner.try_forecast(torch.ones(1, 160), [160], 16) is not None:
+            break
+    assert owner.snapshot()['evictions'] == 1 and (1, 160, 16) in owner.captures

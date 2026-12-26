@@ -215,8 +215,10 @@ the capture time to that one request. While calls arrive back to back (less
 than 20 ms since the last call ended), the capture waits for an idle moment
 or the shape's ninth call. When the cache is full, a new shape evicts the
 least recently used graph only on its ninth call. The worker keeps the 32 most recently used
-graphs (`VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT`, 1 to 64). A capture is skipped
-when less than 2 GiB of device memory is free or when it runs out of memory.
+graphs (`VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT`, 1 to 64). When less than 2 GiB of
+device memory is free, a shape due for capture keeps the resident graphs, runs
+eagerly and is tried again after the usual eager calls. A capture that runs
+out of memory keeps its shape eager for the life of the server.
 Each live graph captures and replays on a CUDA stream of its own, created
 outside PyTorch's pool of 32 stream handles and reused after eviction, so at
 most the limit plus one streams exist. Destroying a graph clears the cuBLAS
