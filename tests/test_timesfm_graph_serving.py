@@ -217,7 +217,32 @@ def test_dynamic_forecast_defers_captures_while_busy_and_respects_free_memory(mo
     low, built = _dynamic_router(monkeypatch, limit=4, free=1024**3)
     for _ in range(4):
         assert low.try_forecast(context, 128) is None
-    assert not built and low.snapshot()['failed_captures'] == 1 and low.snapshot()['capture_attempts'] == 0
+    assert not built and low.snapshot()['capture_attempts'] == 0
+    # Low free memory is not a failed capture: the layout is retried after the usual eager calls.
+    assert low.snapshot()['failed_captures'] == 0 and low.snapshot()['low_memory_skips'] == 1
+
+
+def test_dynamic_forecast_keeps_owners_while_memory_is_short_and_retries_later(monkeypatch):
+    free = [8 * 1024**3]
+    router, built = _dynamic_router(monkeypatch, limit=2)
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free[0], free[0]))
+    for width in (64, 128):
+        for _ in range(3):
+            router.try_forecast(torch.ones(1, width), 128)
+    resident = list(router.owners)
+    free[0] = 1024**3
+    # Repeated retries of a new layout while memory is short never evict the resident owners.
+    for _ in range(9):
+        assert router.try_forecast(torch.ones(1, 160), 128) is None
+    snapshot = router.snapshot()
+    assert list(router.owners) == resident and snapshot['evictions'] == 0
+    assert (snapshot['low_memory_skips'], snapshot['failed_captures'], snapshot['capture_attempts']) == (3, 0, 2)
+    # Once memory frees up, the layout captures after the usual eager calls, evicting the least recent owner.
+    free[0] = 8 * 1024**3
+    for _ in range(2):
+        assert router.try_forecast(torch.ones(1, 160), 128) is None
+    assert router.try_forecast(torch.ones(1, 160), 128) is not None
+    assert router.snapshot()['evictions'] == 1 and ((1,), 160, 128) in router.owners
 
 
 def test_dynamic_forecast_shares_owners_across_nearby_layouts(monkeypatch):

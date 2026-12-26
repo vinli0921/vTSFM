@@ -162,7 +162,7 @@ class DynamicFixedForecast:
         self.new_stream, self.free_streams, self.streams_created = new_private_stream, [], 0
         self.owners, self.hits, self.failed = {}, {}, set()
         self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
-        self.evictions = self.deferred = 0
+        self.evictions = self.deferred = self.low_memory_skips = 0
         self.capture_seconds = 0.
         self.lock = threading.Lock()
 
@@ -184,6 +184,13 @@ class DynamicFixedForecast:
                 # Requests are waiting behind this call; capture this layout later.
                 self.deferred += 1
                 return None
+            if torch.cuda.mem_get_info(context.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                # Too little free memory to capture. Keep the resident owners (evicting one first
+                # would drain the cache on every retry while memory stays short) and retry this
+                # layout after the usual eager calls, since memory may free up later.
+                self.hits.pop(key, None)
+                self.low_memory_skips += 1
+                return None
             if len(self.owners) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.owners))
@@ -193,6 +200,7 @@ class DynamicFixedForecast:
                 self.evictions += 1
             owner = self._capture(key, context)
             if owner is None:
+                # The capture itself ran out of memory: keep this layout eager for good.
                 self.failed.add(key)
                 return None
         self.owners[key] = owner
@@ -204,8 +212,6 @@ class DynamicFixedForecast:
 
             self.owner_type = FixedForecast
         partition, _, horizon = key
-        if torch.cuda.mem_get_info(context.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
-            return None
         self.capture_attempts += 1
         started = perf_counter()
         stream = self._take_stream(context.device)
@@ -300,7 +306,8 @@ class DynamicFixedForecast:
                     'setup': {'capture_seconds': self.capture_seconds}, 'fixed_pool_bytes': 0,
                     'leased_cache_bytes': 0, 'dynamic': True, 'resident_graphs': len(self.owners),
                     'evictions': self.evictions, 'failed_captures': len(self.failed),
-                    'deferred_captures': self.deferred, 'private_streams': self.streams_created}
+                    'deferred_captures': self.deferred,
+                    'low_memory_skips': self.low_memory_skips, 'private_streams': self.streams_created}
 
     def close(self):
         with self.lock:

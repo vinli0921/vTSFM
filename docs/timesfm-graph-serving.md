@@ -83,7 +83,10 @@ owners that shared a stream lost the workspace their graphs still used when one
 of them was evicted. A closed owner's stream goes back to a free list for the
 next capture, so at most the owner limit plus one streams are created.
 
-Nearby calls share an owner without changing the arithmetic of a request.
+Nearby calls share an owner and keep each request's own padding and
+normalization. Replays were bit-identical to eager forecasts in isolated
+checks; after many captures and evictions, some differed from eager by up to
+1.7e-5 (inside the 1e-4 parity tolerance), for a reason not yet known.
 A shorter history pads on the left to a whole patch, as it does alone, and
 the owner reads that padding as NaN. A horizon rounds up to whole output
 blocks and the response keeps its own steps. Single-series requests round up
@@ -94,8 +97,12 @@ eager forecasting. Resident owners hold GPU memory
 outside the numerical admission envelope, and this mode has no measured
 memory ceiling yet. Unlike the fixed modes, it keeps the wider eager FP32
 admission ceiling (for example 16 slots) because replays match the eager
-forecast, although that ceiling's measured peak excludes the resident owners;
+forecast within the parity tolerance, although that ceiling's measured peak excludes the resident owners;
 only the 2 GiB free-memory check and the out-of-memory fallback guard them.
+When free memory is below 2 GiB, a layout due for capture keeps the resident
+owners, runs eagerly and is retried after the usual eager calls; only a
+capture that runs out of memory keeps its layout eager for the life of the
+server.
 
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device
