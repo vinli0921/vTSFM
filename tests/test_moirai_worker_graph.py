@@ -202,6 +202,14 @@ def _dynamic_graph(monkeypatch, limit, clock=None, free=8 * 1024**3):
     with pytest.raises(RuntimeError, match='not initialized'):
         owner.try_forecast(torch.ones(1, 64), [64], 16)
     owner.runtime, owner.device, owner.setup = object(), 'cuda', {'seconds': 0.0, 'capture_seconds': 0.0}
+    # Stand-in private streams: record which were created.
+    owner.created = []
+
+    def new_stream(device):
+        owner.created.append(object())
+        return owner.created[-1]
+
+    owner.new_stream = new_stream
     return owner, built, torch
 
 
@@ -242,17 +250,33 @@ def test_dynamic_graph_captures_repeated_shapes_and_evicts_the_least_recent(monk
     assert all(capture.closed for capture in captures) and not owner.captures
 
 
-def test_dynamic_graph_builds_every_capture_on_its_one_stream(monkeypatch):
-    owner, built, torch = _dynamic_graph(monkeypatch, limit=1)
-    owner.stream = stream = object()
+def test_dynamic_graph_gives_live_captures_their_own_streams_and_reuses_closed_ones(monkeypatch):
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=2)
     captures = []
-    # The first shape captures on its third call; the second, with the cache full, on its ninth.
-    for width, calls in ((64, 3), (128, 9)):
+    # Two shapes capture on their third call; with the cache full, later shapes capture on their ninth.
+    for width, calls in ((64, 3), (128, 3), (160, 9), (192, 9), (224, 9)):
         for _ in range(calls):
             owner.try_forecast(torch.ones(1, width), [width], 16)
-        captures.append(next(iter(owner.captures.values())))
-    # The second shape evicted the first, and both were built on the owner's stream.
-    assert [capture.stream for capture in captures] == [stream, stream] and captures[0].closed
+        captures.append(owner.captures[1, width, 16])
+        # Destroying a graph clears the cuBLAS workspace of its capture stream, so live captures never share one.
+        live = [capture.stream for capture in owner.captures.values()]
+        assert len(set(map(id, live))) == len(live)
+    # The third capture reused the stream of the first, evicted just before it; at most limit + 1 streams exist.
+    assert captures[0].closed and captures[2].stream is captures[0].stream
+    assert len(owner.created) <= owner.limit + 1 and owner.snapshot()['private_streams'] == len(owner.created)
+    owner.close()
+    assert sorted(map(id, owner.free_streams)) == sorted(map(id, owner.created))
+
+
+def test_dynamic_graph_returns_the_stream_of_a_failed_capture(monkeypatch):
+    owner, built, torch = _dynamic_graph(monkeypatch, limit=2)
+    for _ in range(3):
+        assert owner.try_forecast(torch.ones(1, 96), [96], 16) is None
+    # The stub capture runs out of memory at width 96: the shape stays eager and its stream is free again.
+    assert len(owner.created) == 1 and owner.free_streams == owner.created and not owner.captures
+    for _ in range(3):
+        owner.try_forecast(torch.ones(1, 64), [64], 16)
+    assert owner.captures[1, 64, 16].stream is owner.created[0] and len(owner.created) == 1
 
 
 def test_dynamic_graph_full_cache_evicts_only_for_a_shape_on_its_ninth_call(monkeypatch):
