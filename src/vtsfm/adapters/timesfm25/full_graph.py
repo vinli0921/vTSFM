@@ -131,7 +131,8 @@ class FixedForecast:
     """
 
     @torch.inference_mode()
-    def __init__(self, runtime, example, horizon, *, backend='dense', capture=True, warmups=3, request_rows=None):
+    def __init__(self, runtime, example, horizon, *, backend='dense', capture=True, warmups=3, request_rows=None,
+                 stream=None):
         if backend not in ('dense', 'paged') or type(capture) is not bool:
             raise ValueError('Require dense/paged backend and boolean capture')
         if (not isinstance(example, torch.Tensor) or example.ndim != 2 or example.dtype != torch.float32
@@ -146,7 +147,8 @@ class FixedForecast:
         self.runtime, self.backend, self.horizon = runtime, backend, horizon
         self.request_rows = (example.shape[0],) if request_rows is None else request_rows
         self.shape, self.device = tuple(example.shape), example.device
-        self.stream = torch.cuda.Stream(device=self.device)
+        # The dynamic policy passes a private stream per owner (see graph_serving.new_private_stream).
+        self.stream = torch.cuda.Stream(device=self.device) if stream is None else stream
         self.graph = self.stepper = self.static_output = self.input = None
         self.replay_count = 0
         self._closed = False

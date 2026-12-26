@@ -192,11 +192,16 @@ def resolve_adapter_limits(spec, environment) -> ForecastLimits | None:
             and environment.get(CONTINUOUS_ENV) != '1'):
         ceiling = spec.eager_fp32_admission_ceiling
         if ceiling is not None and spec.name == 'timesfm25':
-            from vtsfm.adapters.timesfm25.graph_config import FORECAST_MODE_ENV
+            from vtsfm.adapters.timesfm25.graph_config import DYNAMIC_FORECAST_MODE, FORECAST_MODE_ENV
             from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV
             from vtsfm.adapters.timesfm25.spec import COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV
 
-            if (FORECAST_MODE_ENV in environment or environment.get(EAGER_PATCH_STATS_ENV) == '1'
+            # Dense-dynamic graphs replay the same operations as the eager forecast of a
+            # call (measured differences up to 1.7e-5, inside the 1e-4 parity tolerance)
+            # and leave every other call eager, so they keep the eager FP32 ceiling. Their
+            # resident graph memory is not yet part of that ceiling's measured peak.
+            mode = environment.get(FORECAST_MODE_ENV)
+            if ((mode is not None and mode != DYNAMIC_FORECAST_MODE) or environment.get(EAGER_PATCH_STATS_ENV) == '1'
                     or environment.get(COMPILE_SCOPE_ENV, 'core') != 'core'
                     or environment.get(FLIP_LAYOUT_ENV, 'split-linear') != 'split-linear'):
                 ceiling = None

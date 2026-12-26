@@ -55,6 +55,55 @@ it runs two decodes per request. The four-slot limit and numerical admission
 checks apply to both routes. Forecast-block scheduling uses a separate
 serving configuration.
 
+## Dynamic graphs (experimental)
+
+`--timesfm-forecast-mode dense-dynamic` captures graphs while serving instead
+of one fixed shape at startup. It takes no `--timesfm-forecast-shape` and
+keeps the ordinary slot count and row limit.
+
+```bash
+./scripts/serve.sh --adapter timesfm25 --timesfm-forecast-mode dense-dynamic \
+  --max-num-seqs 4 --forecast-batch-rows 16 --port 8001
+```
+
+A call layout is the rows of each request in the call, the context length
+in whole 32-point patches and the horizon in whole 128-step output blocks.
+A layout runs eagerly twice. Its third call
+builds a dense fixed owner inside that request, which adds the capture time to
+that one request. While calls arrive back to back (less than 20 ms since the
+last call ended), the capture waits for an idle moment or the layout's ninth
+call. The worker keeps the 16 most recently used owners
+(`VTSFM_TIMESFM_FORECAST_GRAPH_LIMIT`, 1 to 64) and closes the least recent
+one first. A capture is skipped when less than 2 GiB of device memory is free
+or when it runs out of memory, and that layout stays eager.
+Each owner captures and replays on a CUDA stream of its own, created outside
+PyTorch's pool of 32 stream handles. PyTorch caches a cuBLAS workspace per
+stream, and destroying a graph clears the workspaces of its capture stream, so
+owners that shared a stream lost the workspace their graphs still used when one
+of them was evicted. A closed owner's stream goes back to a free list for the
+next capture, so at most the owner limit plus one streams are created.
+
+Nearby calls share an owner and keep each request's own padding and
+normalization. Replays were bit-identical to eager forecasts in isolated
+checks; after many captures and evictions, some differed from eager by up to
+1.7e-5 (inside the 1e-4 parity tolerance), for a reason not yet known.
+A shorter history pads on the left to a whole patch, as it does alone, and
+the owner reads that padding as NaN. A horizon rounds up to whole output
+blocks and the response keeps its own steps. Single-series requests round up
+to a power of two by repeating one history. Context lengths in different
+patch counts never share an owner, because extra left padding changes
+TimesFM normalization. More than 16 rows and unseen layouts use ordinary
+eager forecasting. Resident owners hold GPU memory
+outside the numerical admission envelope, and this mode has no measured
+memory ceiling yet. Unlike the fixed modes, it keeps the wider eager FP32
+admission ceiling (for example 16 slots) because replays match the eager
+forecast within the parity tolerance, although that ceiling's measured peak excludes the resident owners;
+only the 2 GiB free-memory check and the out-of-memory fallback guard them.
+When free memory is below 2 GiB, a layout due for capture keeps the resident
+owners, runs eagerly and is retried after the usual eager calls; only a
+capture that runs out of memory keeps its layout eager for the life of the
+server.
+
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device
 headroom for owner setup. This is separate from numerical transport admission

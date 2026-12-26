@@ -2,10 +2,65 @@
 
 import os
 import threading
+from time import perf_counter
 
 import torch
 
-from .graph_config import FORECAST_GRAPH_SHAPE, FUSED_GRAPH_SHAPE
+from .graph_config import (
+    DYNAMIC_FORECAST_MODE, DYNAMIC_GRAPH_BUSY_HITS, DYNAMIC_GRAPH_FREE_BYTES, DYNAMIC_GRAPH_HITS,
+    DYNAMIC_GRAPH_IDLE_SECONDS, DYNAMIC_GRAPH_LIMIT, DYNAMIC_GRAPH_MAX_SHAPE, FORECAST_GRAPH_SHAPE,
+    FUSED_GRAPH_SHAPE,
+)
+
+
+def _prepare_fp32(runtime):
+    parameter = next(runtime.model.parameters())
+    if (parameter.device.type != 'cuda' or parameter.dtype != torch.float32
+            or os.environ.get('NVIDIA_TF32_OVERRIDE') != '0'):
+        raise ValueError('TimesFM forecast mode requires CUDA FP32 with TF32 disabled')
+    torch.set_float32_matmul_precision('highest')
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    return parameter
+
+
+def _cudart():
+    """Return the CUDA runtime library this process already loaded (Linux only)."""
+    import ctypes
+
+    with open('/proc/self/maps') as maps:
+        paths = {line.split()[-1] for line in maps if 'libcudart.so' in line and line.split()[-1].startswith('/')}
+    if not paths:
+        raise RuntimeError('TimesFM dynamic forecast could not find the loaded CUDA runtime')
+    library = ctypes.CDLL(sorted(paths)[0])
+    library.cudaStreamCreateWithFlags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
+    return library
+
+
+def new_private_stream(device):
+    """Create a CUDA stream outside PyTorch's pool, so no other owner can share it.
+
+    PyTorch caches one cuBLAS (and cuBLASLt) workspace per handle and stream, and destroying a
+    CUDA graph clears every workspace cached for its capture stream (``CUDAGraph::reset`` in
+    PyTorch 2.14). Owners that share a stream therefore lose the workspace their graphs still
+    use when another owner on that stream is evicted, and the next capture's ``empty_cache``
+    can unmap it. ``torch.cuda.Stream`` hands out 32 pooled handles, so only a stream of its
+    own keeps each workspace alive exactly as long as the one graph that uses it.
+
+    The stream is never destroyed: caller tensors recorded on it may be freed later, and the
+    caching allocator then records an event on it. The dynamic policy reuses closed owners'
+    streams instead, so it creates at most its owner limit plus one.
+    """
+    import ctypes
+
+    handle = ctypes.c_void_p()
+    with torch.cuda.device(device):
+        # 1 is cudaStreamNonBlocking, as for PyTorch's pooled side streams.
+        error = _cudart().cudaStreamCreateWithFlags(ctypes.byref(handle), 1)
+    if error:
+        raise RuntimeError(f'cudaStreamCreateWithFlags failed with CUDA error {error}')
+    return torch.cuda.ExternalStream(handle.value, device=device)
+
 
 
 class ServingFixedForecast:
@@ -56,13 +111,7 @@ class ServingFixedForecast:
     def _create(self, runtime):
         from .full_graph import FixedForecast
 
-        parameter = next(runtime.model.parameters())
-        if (parameter.device.type != 'cuda' or parameter.dtype != torch.float32
-                or os.environ.get('NVIDIA_TF32_OVERRIDE') != '0'):
-            raise ValueError('TimesFM forecast mode requires CUDA FP32 with TF32 disabled')
-        torch.set_float32_matmul_precision('highest')
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+        parameter = _prepare_fp32(runtime)
         # Check free memory after vLLM startup. Apply the same minimum to
         # both backends for one fixed forecast.
         free_bytes, _ = torch.cuda.mem_get_info(parameter.device)
@@ -88,3 +137,181 @@ class ServingFixedForecast:
             if self.owner is not None:
                 self.owner.close()
                 self.owner = None
+
+
+class DynamicFixedForecast:
+    """Capture repeated call layouts while serving and replay them (experimental).
+
+    A layout is the rows of each request in the call, the context length in
+    whole patches and the horizon in whole output blocks. Its third call (or its ninth while requests arrive
+    back to back) builds a dense ``FixedForecast`` inside that request. The
+    `limit` most recently used owners stay resident. Unseen layouts, layouts
+    beyond the owner limits and failed captures run eagerly. Every owner
+    captures and replays on a CUDA stream of its own (see ``new_private_stream``).
+    """
+
+    dynamic = True
+
+    def __init__(self, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, owner_type=None):
+        self.mode, self.shape, self.limit, self.clock = DYNAMIC_FORECAST_MODE, None, limit, clock
+        # Tests replace the owner; the default imports the model package on first capture.
+        self.owner_type = owner_type
+        self.runtime = self.last_finished = None
+        # Each live owner has a private stream that no other live owner uses. Streams of closed
+        # owners wait in free_streams for the next capture. Tests replace new_stream.
+        self.new_stream, self.free_streams, self.streams_created = new_private_stream, [], 0
+        self.owners, self.hits, self.failed = {}, {}, set()
+        self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
+        self.evictions = self.deferred = self.low_memory_skips = 0
+        self.capture_seconds = 0.
+        self.lock = threading.Lock()
+
+    @torch.inference_mode()
+    def warm(self, runtime):
+        with self.lock:
+            _prepare_fp32(runtime)
+            self.runtime = runtime
+
+    def _owner(self, key, context):
+        """Return the owner for this layout, or None while it should run eagerly."""
+        owner = self.owners.pop(key, None)
+        if owner is None:
+            self.hits[key] = self.hits.get(key, 0) + 1
+            if key in self.failed or self.hits[key] <= DYNAMIC_GRAPH_HITS:
+                return None
+            idle = self.last_finished is None or self.clock() - self.last_finished >= DYNAMIC_GRAPH_IDLE_SECONDS
+            if not idle and self.hits[key] <= DYNAMIC_GRAPH_BUSY_HITS:
+                # Requests are waiting behind this call; capture this layout later.
+                self.deferred += 1
+                return None
+            if torch.cuda.mem_get_info(context.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                # Too little free memory to capture. Keep the resident owners (evicting one first
+                # would drain the cache on every retry while memory stays short) and retry this
+                # layout after the usual eager calls, since memory may free up later.
+                self.hits.pop(key, None)
+                self.low_memory_skips += 1
+                return None
+            if len(self.owners) >= self.limit:
+                # Dicts keep insertion order and replays reinsert, so the first is the least recent.
+                oldest = next(iter(self.owners))
+                self._close_owner(self.owners.pop(oldest))
+                # An evicted layout needs DYNAMIC_GRAPH_HITS eager calls again.
+                self.hits.pop(oldest, None)
+                self.evictions += 1
+            owner = self._capture(key, context)
+            if owner is None:
+                # The capture itself ran out of memory: keep this layout eager for good.
+                self.failed.add(key)
+                return None
+        self.owners[key] = owner
+        return owner
+
+    def _capture(self, key, context):
+        if self.owner_type is None:
+            from .full_graph import FixedForecast
+
+            self.owner_type = FixedForecast
+        partition, _, horizon = key
+        self.capture_attempts += 1
+        started = perf_counter()
+        stream = self._take_stream(context.device)
+        try:
+            # The layout already ran eagerly, so one pass on the capture stream
+            # settles its allocations, including this stream's cuBLAS workspace.
+            # The capture delays this request.
+            # The owner needs a finite example; replays then carry the left padding as NaN.
+            return self.owner_type(self.runtime, torch.nan_to_num(context), horizon, backend='dense',
+                                   capture=True, warmups=1, request_rows=partition, stream=stream)
+        except torch.OutOfMemoryError:
+            # Keep serving this layout eagerly instead of failing the request.
+            # A failed owner has already synchronized and closed its partial setup.
+            self.free_streams.append(stream)
+            torch.cuda.empty_cache()
+            return None
+        except BaseException:
+            self.free_streams.append(stream)
+            raise
+        finally:
+            self.capture_seconds += perf_counter() - started
+
+    def _take_stream(self, device):
+        if self.free_streams:
+            return self.free_streams.pop()
+        self.streams_created += 1
+        return self.new_stream(device)
+
+    def _close_owner(self, owner):
+        # close synchronizes the owner's stream and destroys its graph (clearing this stream's cuBLAS
+        # workspace) before the next capture reuses the stream.
+        owner.close()
+        self.free_streams.append(owner.stream)
+
+    def try_forecast(self, context, horizon, *, prevalidated=False, request_rows=None, observed=None):
+        """Replay a captured layout or return ``None`` for eager execution.
+
+        ``observed`` marks a patch-padded call: histories of unequal length
+        that pad to the same patch count. Nearby calls share one owner. The
+        width pads on the left to a whole patch with NaN, which the stepper
+        masks exactly as it pads a shorter history. The horizon rounds up to
+        whole output blocks and the output keeps its own steps. Single-row
+        requests round up to a power of two by repeating the first history.
+        """
+        with self.lock:
+            if self.runtime is None:
+                raise RuntimeError('TimesFM dynamic forecast was not initialized by the routing worker')
+            rows, width = context.shape
+            max_rows, max_width, max_horizon = DYNAMIC_GRAPH_MAX_SHAPE
+            partition = (rows,) if request_rows is None else tuple(request_rows)
+            patch, block = self.runtime.model.p, self.runtime.model.o
+            graph_width = -(-width // patch) * patch
+            graph_horizon = min(-(-horizon // block) * block, max_horizon)
+            graph_rows = rows
+            if all(n == 1 for n in partition):
+                graph_rows = 1 << (rows - 1).bit_length()
+            if (graph_rows > max_rows or graph_width > max_width or horizon > max_horizon
+                    or (observed is None and not prevalidated and not torch.isfinite(context).all())):
+                self.fallbacks += 1
+                return None
+            if observed is not None:
+                # The caller checked that padding is on the left and inside the first patch.
+                context = context.masked_fill(~observed, torch.nan)
+            if graph_width > width:
+                context = torch.nn.functional.pad(context, (graph_width - width, 0), value=torch.nan)
+            if graph_rows > rows:
+                context = torch.cat((context, context[:1].expand(graph_rows - rows, -1)))
+                partition = (1,) * graph_rows
+            context = context.contiguous()
+            owner = self._owner((partition, graph_width, graph_horizon), context)
+            if owner is None:
+                self.fallbacks += 1
+                return None
+            before = owner.replay_count
+            output = owner.run(context, prevalidated=True)
+            self.graph_replays += owner.replay_count - before
+            self.calls += 1
+            self.last_finished = self.clock()
+            if graph_rows > rows or graph_horizon > horizon:
+                # Own compact storage instead of a view into the larger result.
+                output = output[:rows, :, :horizon].clone()
+            return output
+
+    def finished(self):
+        """Record the end of an eager call, so the next call can tell whether the worker was idle."""
+        self.last_finished = self.clock()
+
+    def snapshot(self):
+        with self.lock:
+            return {'mode': self.mode, 'shape': None, 'calls': self.calls, 'fallbacks': self.fallbacks,
+                    'graph_replays': self.graph_replays, 'capture_attempts': self.capture_attempts,
+                    'setup': {'capture_seconds': self.capture_seconds}, 'fixed_pool_bytes': 0,
+                    'leased_cache_bytes': 0, 'dynamic': True, 'resident_graphs': len(self.owners),
+                    'evictions': self.evictions, 'failed_captures': len(self.failed),
+                    'deferred_captures': self.deferred,
+                    'low_memory_skips': self.low_memory_skips, 'private_streams': self.streams_created}
+
+    def close(self):
+        with self.lock:
+            owners, self.owners = self.owners, {}
+            for owner in owners.values():
+                self._close_owner(owner)
+            # The streams stay alive until the process exits (see new_private_stream).

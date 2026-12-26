@@ -1,5 +1,6 @@
 """Route actual CPU tensors to a fake fixed forecast owner, without CUDA or weights."""
 
+import itertools
 from unittest.mock import Mock
 
 import pytest
@@ -86,3 +87,194 @@ def test_fixed_graph_declines_incompatible_request_partitions(shape, rows, parti
     kwargs = {} if partition is None else {'request_rows': partition}
     assert router.try_forecast(context, shape[2], prevalidated=True, **kwargs) is None
     assert (router.calls, router.graph_replays, router.fallbacks) == (0, 0, 1)
+
+
+def _dynamic_router(monkeypatch, limit, clock=None, free=8 * 1024**3):
+    """Return a dynamic router with stub owners and the list of captured layouts."""
+    from vtsfm.adapters.timesfm25.graph_serving import DynamicFixedForecast
+
+    built = []
+
+    class Owner:
+        def __init__(self, runtime, example, horizon, *, backend, capture, warmups, request_rows, stream=None):
+            assert (backend, capture, warmups) == ('dense', True, 1)
+            self.stream = stream
+            if example.shape[1] == 96:
+                raise torch.OutOfMemoryError('capture')
+            assert torch.isfinite(example).all()
+            self.key, self.replay_count, self.closed = (request_rows, example.shape[1], horizon), 0, False
+            built.append(self.key)
+
+        def run(self, context, *, prevalidated):
+            assert prevalidated and context.is_contiguous() and not self.closed
+            self.replay_count += 1
+            return context[:, None, :1] + self.key[2]
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free, free))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    # By default every call follows an idle gap, so the third call of a layout captures.
+    router = DynamicFixedForecast(limit, clock=clock or itertools.count().__next__, owner_type=Owner)
+    # Stand-in private streams: record which were created.
+    router.created = []
+
+    def new_stream(device):
+        router.created.append(object())
+        return router.created[-1]
+
+    router.new_stream = new_stream
+    with pytest.raises(RuntimeError, match='not initialized'):
+        router.try_forecast(torch.ones(1, 64), 128)
+    router.runtime = Mock(model=Mock(p=32, o=128))
+    return router, built
+
+
+def test_dynamic_forecast_gives_live_owners_their_own_streams_and_reuses_closed_ones(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=2)
+    owners = []
+    for width in (64, 128, 160, 192, 224):
+        for _ in range(3):
+            router.try_forecast(torch.ones(1, width), 128)
+        owners.append(router.owners[((1,), width, 128)])
+        # Destroying a graph clears the cuBLAS workspace of its capture stream, so live owners never share one.
+        live = [owner.stream for owner in router.owners.values()]
+        assert len(set(map(id, live))) == len(live)
+    # The third capture reused the stream of the first owner, evicted just before it; at most limit + 1 streams exist.
+    assert owners[0].closed and owners[2].stream is owners[0].stream
+    assert len(router.created) <= router.limit + 1 and router.snapshot()['private_streams'] == len(router.created)
+    router.close()
+    assert sorted(map(id, router.free_streams)) == sorted(map(id, router.created))
+
+
+def test_dynamic_forecast_returns_the_stream_of_a_failed_capture(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=2)
+    for _ in range(3):
+        assert router.try_forecast(torch.ones(1, 96), 128) is None
+    # The stub owner runs out of memory at width 96: the layout stays eager and its stream is free again.
+    assert len(router.created) == 1 and router.free_streams == router.created and not router.owners
+    for _ in range(3):
+        router.try_forecast(torch.ones(1, 64), 128)
+    assert router.owners[((1,), 64, 128)].stream is router.created[0] and len(router.created) == 1
+
+
+def test_dynamic_forecast_captures_repeated_layouts_and_evicts_the_least_recent(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=2)
+    context = torch.ones(3, 64)
+
+    # The first two calls of a layout run eagerly; the third captures and replays.
+    assert router.try_forecast(context, 128, request_rows=(1, 2)) is None
+    assert router.try_forecast(context, 128, request_rows=(1, 2)) is None
+    torch.testing.assert_close(router.try_forecast(context, 128, request_rows=(1, 2)), context[:, None, :1] + 128)
+    assert built == [((1, 2), 64, 128)]
+    # The same rows split across requests differently is another layout.
+    assert router.try_forecast(context, 128, request_rows=(2, 1)) is None
+    # Ragged, oversized and unvalidated non-finite inputs never count toward a capture.
+    ragged = context.clone()
+    ragged[0, 0] = torch.nan
+    for _ in range(4):
+        assert router.try_forecast(ragged, 128) is None
+        assert router.try_forecast(torch.ones(17, 64), 128) is None
+        assert router.try_forecast(context, 1025) is None
+    assert built == [((1, 2), 64, 128)]
+
+    for horizon in (256, 384):
+        for _ in range(3):
+            router.try_forecast(context, horizon)
+    # The third layout evicted the first, which needs two eager calls again.
+    assert built == [((1, 2), 64, 128), ((3,), 64, 256), ((3,), 64, 384)]
+    assert router.try_forecast(context, 128, request_rows=(1, 2)) is None
+    # A capture that runs out of memory keeps its layout eager.
+    for _ in range(5):
+        assert router.try_forecast(torch.ones(1, 96), 128) is None
+    snapshot = router.snapshot()
+    assert (snapshot['resident_graphs'], snapshot['evictions'], snapshot['failed_captures']) == (1, 2, 1)
+    assert (snapshot['capture_attempts'], snapshot['graph_replays'], snapshot['calls']) == (4, 3, 3)
+    owners = list(router.owners.values())
+    router.close()
+    assert all(owner.closed for owner in owners) and not router.owners
+
+
+def test_dynamic_forecast_defers_captures_while_busy_and_respects_free_memory(monkeypatch):
+    now = [0.0]
+    router, built = _dynamic_router(monkeypatch, limit=4, clock=lambda: now[0])
+    context = torch.ones(1, 64)
+    # Back-to-back calls: the capture waits for the ninth hit.
+    for call in range(8):
+        assert router.try_forecast(context, 128) is None
+        router.finished()
+        now[0] += 0.001
+    assert not built and router.snapshot()['deferred_captures'] == 6
+    assert router.try_forecast(context, 128) is not None
+    # After an idle gap the third call captures.
+    for call in range(3):
+        now[0] += 1.0
+        result = router.try_forecast(context, 256)
+        router.finished()
+    assert result is not None and built == [((1,), 64, 128), ((1,), 64, 256)]
+
+    low, built = _dynamic_router(monkeypatch, limit=4, free=1024**3)
+    for _ in range(4):
+        assert low.try_forecast(context, 128) is None
+    assert not built and low.snapshot()['capture_attempts'] == 0
+    # Low free memory is not a failed capture: the layout is retried after the usual eager calls.
+    assert low.snapshot()['failed_captures'] == 0 and low.snapshot()['low_memory_skips'] == 1
+
+
+def test_dynamic_forecast_keeps_owners_while_memory_is_short_and_retries_later(monkeypatch):
+    free = [8 * 1024**3]
+    router, built = _dynamic_router(monkeypatch, limit=2)
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free[0], free[0]))
+    for width in (64, 128):
+        for _ in range(3):
+            router.try_forecast(torch.ones(1, width), 128)
+    resident = list(router.owners)
+    free[0] = 1024**3
+    # Repeated retries of a new layout while memory is short never evict the resident owners.
+    for _ in range(9):
+        assert router.try_forecast(torch.ones(1, 160), 128) is None
+    snapshot = router.snapshot()
+    assert list(router.owners) == resident and snapshot['evictions'] == 0
+    assert (snapshot['low_memory_skips'], snapshot['failed_captures'], snapshot['capture_attempts']) == (3, 0, 2)
+    # Once memory frees up, the layout captures after the usual eager calls, evicting the least recent owner.
+    free[0] = 8 * 1024**3
+    for _ in range(2):
+        assert router.try_forecast(torch.ones(1, 160), 128) is None
+    assert router.try_forecast(torch.ones(1, 160), 128) is not None
+    assert router.snapshot()['evictions'] == 1 and ((1,), 160, 128) in router.owners
+
+
+def test_dynamic_forecast_shares_owners_across_nearby_layouts(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=4)
+    # Widths in one 32-point patch bucket and horizons in one 128-step block share an owner.
+    for width, horizon in ((500, 100), (490, 128), (512, 97)):
+        result = router.try_forecast(torch.ones(1, width), horizon)
+    assert built == [((1,), 512, 128)]
+    # The replay sees NaN left padding up to the patch and returns only the requested steps.
+    assert torch.isnan(result).sum() == 0 and result.shape == (1, 1, 1)
+    owner = router.owners[(1,), 512, 128]
+    seen = []
+    owner.run = lambda context, *, prevalidated: seen.append(context.clone()) or torch.zeros(len(context), 9, 128)
+    result = router.try_forecast(torch.ones(1, 500), 100)
+    assert result.shape == (1, 9, 100) and result.untyped_storage().nbytes() == result.numel() * 4
+    assert torch.isnan(seen[0][0, :12]).all() and torch.isfinite(seen[0][0, 12:]).all()
+
+    # Single-row requests round up to a power of two by repeating the first history.
+    context = torch.arange(3 * 64, dtype=torch.float32).reshape(3, 64)
+    for _ in range(3):
+        result = router.try_forecast(context, 128, request_rows=(1, 1, 1))
+    assert built[-1] == ((1, 1, 1, 1), 64, 128) and result.shape[0] == 3
+    # A multi-row request keeps its own layout.
+    for _ in range(3):
+        router.try_forecast(context, 128, request_rows=(3,))
+    assert built[-1] == ((3,), 64, 128)
+
+    # A patch-padded call replays with its unobserved left values as NaN.
+    owner = router.owners[(1, 1, 1, 1), 64, 128]
+    owner.run = lambda context, *, prevalidated: seen.append(context.clone()) or torch.zeros(len(context), 9, 128)
+    observed = torch.ones(3, 64, dtype=torch.bool)
+    observed[1, :5] = False
+    router.try_forecast(context, 128, request_rows=(1, 1, 1), observed=observed)
+    assert torch.isnan(seen[-1][1, :5]).all() and torch.isfinite(seen[-1][[0, 2, 3]]).all()
+    torch.testing.assert_close(seen[-1][3], context[0])

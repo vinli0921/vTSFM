@@ -9,7 +9,7 @@ from .runtime import TimesFMRuntime
 from .spec import FORECAST_SETTINGS, TIMESFM25
 from .admission import forecast_cost
 from .graph_config import (
-    FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE, resolve_fixed_forecast_shape,
+    DYNAMIC_FORECAST_MODE, FORECAST_MODE_ENV, FORECAST_MODES, dynamic_graph_limit, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE, resolve_fixed_forecast_shape,
     validate_fixed_forecast_admission,
 )
 from vtsfm.stepping import CONTINUOUS_ENV, validate_block_configuration
@@ -35,7 +35,9 @@ class VTSFMTimesFMForForecasting(ForecastModel):
             shape = resolve_fixed_forecast_shape(mode, os.environ.get(FORECAST_SHAPE_ENV))
             scheduler = vllm_config.scheduler_config
             model_config = vllm_config.model_config
-            max_slots = shape[0] if shape == FUSED_GRAPH_SHAPE else 1
+            dynamic = mode == DYNAMIC_FORECAST_MODE
+            # Dynamic graphs follow whatever the scheduler groups into one call.
+            max_slots = scheduler.max_num_seqs if dynamic else shape[0] if shape == FUSED_GRAPH_SHAPE else 1
             if (continuous or not 1 <= scheduler.max_num_seqs <= max_slots
                     or scheduler.async_scheduling or not model_config.enforce_eager
                     or model_config.enable_sleep_mode or vllm_config.use_v2_model_runner
@@ -46,12 +48,15 @@ class VTSFMTimesFMForForecasting(ForecastModel):
                                  f'{max_slots} slot(s), eager runner, fixed weights and no sleep mode')
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if mode is not None:
-            if self.forecast_batch_rows and shape != FUSED_GRAPH_SHAPE:
-                raise ValueError('TimesFM forecast mode requires whole forecasts in one slot')
-            from .graph_serving import ServingFixedForecast
+            from .graph_serving import DynamicFixedForecast, ServingFixedForecast
 
-            validate_fixed_forecast_admission(self.forecast_limits, shape)
-            self.runtime.fixed_forecast = ServingFixedForecast(mode, shape)
+            if dynamic:
+                self.runtime.fixed_forecast = DynamicFixedForecast(dynamic_graph_limit(os.environ))
+            else:
+                if self.forecast_batch_rows and shape != FUSED_GRAPH_SHAPE:
+                    raise ValueError('TimesFM forecast mode requires whole forecasts in one slot')
+                validate_fixed_forecast_admission(self.forecast_limits, shape)
+                self.runtime.fixed_forecast = ServingFixedForecast(mode, shape)
         if continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
             from .stepping import TimesFMStepper
