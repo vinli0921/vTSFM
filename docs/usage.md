@@ -261,7 +261,9 @@ Rounding stops where the extra rows and patches would cost more than the
 saved kernel launches. The worker keeps the 32 most recently used graphs
 (`VTSFM_TOTO_FORECAST_GRAPH_LIMIT`, 1 to 64) and closes the least
 recently used one to make room. A capture that runs out of memory leaves its
-shape eager. This mode has no measured memory envelope yet: each resident
+shape eager. Each live graph captures and replays on a CUDA stream of its own,
+reused after eviction, because destroying a graph clears the cuBLAS workspaces
+PyTorch caches for its capture stream. This mode has no measured memory envelope yet: each resident
 graph holds its own buffers on top of the eager peak, so check peak memory
 for your workload before relying on it.
 

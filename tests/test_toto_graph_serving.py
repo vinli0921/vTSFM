@@ -254,10 +254,12 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
 
     class Capture:
         def __init__(self, runtime, device, shape, warmups=3, stream=None):
-            assert warmups == 1 and stream is shared
+            assert warmups == 1 and stream in created
             if shape[0] == 9:
                 raise torch.OutOfMemoryError('capture')
-            self.shape = shape
+            self.shape, self.stream = shape, stream
+            # Destroying a graph clears the cuBLAS workspace of its capture stream, so live captures never share one.
+            assert all(capture.stream is not stream for capture in owner.captures.values())
 
         def replay(self, context, observed):
             seen.append((tuple(context.shape), bool(observed[:, 0].any())))
@@ -268,9 +270,9 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
-    # Every capture of the dynamic cache gets the one stream it makes at warm-up.
-    shared = object()
-    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: shared)
+    # Stand-in private streams: record which were created.
+    created = []
+    monkeypatch.setattr(graph_serving, 'new_private_stream', lambda device: created.append(object()) or created[-1])
     parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
     runtime = SimpleNamespace(model=SimpleNamespace(
         parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
@@ -304,8 +306,10 @@ def test_dynamic_graphs_capture_repeated_shapes_and_evict_least_recent(monkeypat
     assert snapshot['graph_replays'] == 4 and snapshot['replays_by_shape']['2x64x96'] == 2
     # An evicted shape runs eagerly again before it is recaptured.
     assert call(2, 64) is None and owner.snapshot()['capture_attempts'] == 4
+    # Closed captures returned their streams: at most limit + 1 were created, and an evicted one was reused.
+    assert len(created) == 2 and owner.snapshot()['private_streams'] == 2
     owner.close()
-    assert len(closed) == 3
+    assert len(closed) == 3 and sorted(map(id, owner.free_streams)) == sorted(map(id, created))
 
 
 def test_dynamic_graph_shapes_round_up_within_the_work_limit(monkeypatch):
@@ -333,7 +337,7 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit(monkeypatch):
 
     class Capture:
         def __init__(self, runtime, device, shape, warmups=3, stream=None):
-            self.shape = shape
+            self.shape, self.stream = shape, stream
 
         def replay(self, context, observed):
             assert tuple(context.shape) == self.shape[:2]
@@ -353,7 +357,7 @@ def test_dynamic_graph_shapes_round_up_within_the_work_limit(monkeypatch):
     owner = graph_serving.TotoForecastGraph(
         'dynamic', functools.partial(dynamic_graph_shape, limits=DEFAULT_LIMITS, **fused),
         clock=lambda: float(next(ticks)))
-    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: None)
+    monkeypatch.setattr(graph_serving, 'new_private_stream', lambda device: object())
     original = graph_serving._Capture
     graph_serving._Capture = Capture
     try:
@@ -375,7 +379,7 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
 
     class Capture:
         def __init__(self, runtime, device, shape, warmups=3, stream=None):
-            self.shape = shape
+            self.shape, self.stream = shape, stream
 
         def replay(self, context, observed):
             return torch.zeros(self.shape[0], 9, self.shape[2])
@@ -384,7 +388,7 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
             pass
 
     monkeypatch.setattr(graph_serving, '_Capture', Capture)
-    monkeypatch.setattr(torch.cuda, 'Stream', lambda device=None: None)
+    monkeypatch.setattr(graph_serving, 'new_private_stream', lambda device: object())
     now = [100.0]
     parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
     runtime = SimpleNamespace(model=SimpleNamespace(

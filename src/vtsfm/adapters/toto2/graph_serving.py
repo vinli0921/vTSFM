@@ -12,13 +12,49 @@ from .graph_config import (
 from .spec import DECODE_BLOCK_SIZE
 
 
+def _cudart():
+    """Return the CUDA runtime library this process already loaded (Linux only)."""
+    import ctypes
+
+    with open('/proc/self/maps') as maps:
+        paths = {line.split()[-1] for line in maps if 'libcudart.so' in line and line.split()[-1].startswith('/')}
+    if not paths:
+        raise RuntimeError('Dynamic CUDA graphs could not find the loaded CUDA runtime')
+    library = ctypes.CDLL(sorted(paths)[0])
+    library.cudaStreamCreateWithFlags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
+    return library
+
+
+def new_private_stream(device):
+    """Create a CUDA stream outside PyTorch's pool, so no other live capture can share it.
+
+    PyTorch caches one cuBLAS (and cuBLASLt) workspace per handle and stream, and destroying a
+    CUDA graph clears every workspace cached for its capture stream (``CUDAGraph::reset`` in
+    PyTorch 2.14). Captures that share a stream therefore lose the workspace their graphs still
+    use when another capture on that stream is evicted, and the next capture's ``empty_cache``
+    can unmap it. ``torch.cuda.Stream`` hands out 32 pooled handles, so only a stream of its
+    own keeps each workspace alive exactly as long as the one graph that uses it. The stream is
+    never destroyed: caller tensors recorded on it may be freed later. The dynamic cache reuses
+    closed captures' streams instead, so it creates at most its limit plus one.
+    """
+    import ctypes
+
+    handle = ctypes.c_void_p()
+    with torch.cuda.device(device):
+        # 1 is cudaStreamNonBlocking, as for PyTorch's pooled side streams.
+        error = _cudart().cudaStreamCreateWithFlags(ctypes.byref(handle), 1)
+    if error:
+        raise RuntimeError(f'cudaStreamCreateWithFlags failed with CUDA error {error}')
+    return torch.cuda.ExternalStream(handle.value, device=device)
+
+
 class _Capture:
     """Own one graph and the buffers whose addresses it uses."""
 
     def __init__(self, runtime, device, shape, warmups=3, stream=None):
         self.device = device
         self.warmups = warmups
-        # The dynamic cache passes one stream for all of its captures.
+        # The dynamic cache passes a private stream per live capture (see new_private_stream).
         self.stream = torch.cuda.Stream(device=device) if stream is None else stream
         self.decode_cache = None
         rows, width, horizon = shape
@@ -99,7 +135,9 @@ class TotoForecastGraph:
         self.captures = {}
         self.setup = None
         self.fallbacks = self.capture_attempts = 0
-        self.runtime = self.device = self.stream = None
+        self.runtime = self.device = None
+        # Each live dynamic capture has a private stream; closed captures return theirs here.
+        self.free_streams, self.streams_created = [], 0
         self.hits = {}
         self.failed = set()
         self.evictions = 0
@@ -114,11 +152,6 @@ class TotoForecastGraph:
             if device.type != 'cuda' or parameter.dtype != torch.float32:
                 raise ValueError('Toto CUDA graph replay requires CUDA FP32 weights')
             if self.dynamic:
-                # One side stream for every capture. New torch.cuda.Stream objects come
-                # from a pool of 32 handles, so separate captures can alias each other's
-                # stream, and closing one of two aliased captures broke later replays of
-                # the other in the TimesFM dynamic cache.
-                self.stream = torch.cuda.Stream(device=device)
                 self.runtime, self.device = runtime, device
                 self.setup = {'seconds': 0.0, 'capture_seconds': 0.0}
                 return
@@ -160,22 +193,28 @@ class TotoForecastGraph:
             if len(self.captures) >= self.limit:
                 # Dicts keep insertion order and replays reinsert, so the first is the least recent.
                 oldest = next(iter(self.captures))
-                self.captures.pop(oldest).close()
+                self._close_capture(self.captures.pop(oldest))
                 # An evicted shape needs DYNAMIC_GRAPH_HITS eager calls again, so
                 # more hot shapes than the limit do not recapture on every call.
                 self.hits.pop(oldest, None)
                 self.evictions += 1
             self.capture_attempts += 1
             started = perf_counter()
+            stream = self._take_stream()
             try:
-                # The shape already ran eagerly, so one pass on the capture stream
-                # is enough to settle its allocations. Captures delay this request.
-                capture = _Capture(self.runtime, self.device, shape, warmups=1, stream=self.stream)
+                # The shape already ran eagerly, so one pass on the capture stream is enough
+                # to settle its allocations, including this stream's cuBLAS workspace.
+                # Captures delay this request.
+                capture = _Capture(self.runtime, self.device, shape, warmups=1, stream=stream)
             except torch.OutOfMemoryError:
                 # Keep serving this shape eagerly instead of failing the request.
+                self.free_streams.append(stream)
                 self.failed.add(shape)
                 torch.cuda.empty_cache()
                 return None
+            except BaseException:
+                self.free_streams.append(stream)
+                raise
             self.setup['capture_seconds'] += perf_counter() - started
             self.replays.setdefault(shape, 0)
         self.captures[shape] = capture
@@ -233,11 +272,25 @@ class TotoForecastGraph:
             }
             if self.dynamic:
                 snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
-                                failed_captures=len(self.failed), deferred_captures=self.deferred)
+                                failed_captures=len(self.failed), deferred_captures=self.deferred,
+                                private_streams=self.streams_created)
             return snapshot
+
+    def _take_stream(self):
+        if self.free_streams:
+            return self.free_streams.pop()
+        self.streams_created += 1
+        return new_private_stream(self.device)
+
+    def _close_capture(self, capture):
+        # close synchronizes the capture's stream and destroys its graph (clearing this stream's
+        # cuBLAS workspace) before the next capture reuses the stream.
+        capture.close()
+        if self.dynamic:
+            self.free_streams.append(capture.stream)
 
     def close(self):
         with self.lock:
             for capture in self.captures.values():
-                capture.close()
+                self._close_capture(capture)
             self.captures.clear()
