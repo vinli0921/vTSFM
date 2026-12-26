@@ -225,6 +225,23 @@ most the limit plus one streams exist. Destroying a graph clears the cuBLAS
 workspaces PyTorch caches for its capture stream, so graphs that shared a
 stream could lose the workspace they still used, as the TimesFM dynamic cache did.
 
+To avoid capturing inside the first requests, an operator can list shapes to
+capture before the worker is ready: `VTSFM_MOIRAI_FORECAST_GRAPH_WARM`, for
+example `1x512x96,2x1024x128`. Each entry is a cache key in the form the
+snapshot's `replays_by_shape` uses (rows, context width and horizon, both
+multiples of 16), so the most replayed shapes of one run can seed the next
+launch. The list needs the dynamic mode, may not repeat a shape or exceed the
+graph limit, and every shape must pass the numerical admission limits; an
+invalid list fails at launch. Startup captures use the request capture path
+with three warmups, since no eager call has settled their allocations. With less
+than 2 GiB free, a shape is skipped and may be captured later in serving; a
+capture that runs out of memory marks that shape failed (it then runs
+eagerly). Either way the rest are still captured; any other error fails the launch. The snapshot counts them
+as `startup_captures`, and the startup time is in `setup.seconds`. Afterwards
+they are ordinary cache entries: the first listed shape is the least recently
+used, and an evicted one needs the usual eager calls before it is captured
+again.
+
 Calls in the same patch counts share a graph: a shape is the rows, the
 context in 16-point patches and the horizon in 16-point patches. Every
 replay replaces all six native input tensors of the graph with the call's

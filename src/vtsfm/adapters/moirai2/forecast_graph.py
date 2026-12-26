@@ -139,11 +139,18 @@ class MoiraiForecastGraph:
     """
 
     def __init__(self, *, mode='fixed', limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, capture_type=None,
-                 convert=_convert):
+                 convert=_convert, warm_shapes=()):
         self.lock = Lock()
         self.mode = mode
         self.dynamic = mode == 'dynamic'
         self.limit, self.clock = limit, clock
+        # Dynamic mode only: shapes to capture at startup, in this order (the first is evicted first).
+        if warm_shapes and mode != 'dynamic':
+            raise ValueError('Moirai startup graph shapes require the dynamic graph mode')
+        if len(warm_shapes) > limit:
+            raise ValueError(f'{len(warm_shapes)} startup graph shapes exceed the graph limit {limit}')
+        self.warm_shapes = tuple(warm_shapes)
+        self.startup_captures = 0
         # Tests replace the capture.
         self.capture_type = capture_type or _Capture
         self.convert = convert
@@ -174,6 +181,7 @@ class MoiraiForecastGraph:
             if self.dynamic:
                 self.runtime, self.device = runtime, device
                 self.setup = {'seconds': 0.0, 'capture_seconds': 0.0}
+                self._capture_startup_shapes()
                 return
             with torch.cuda.device(device):
                 started = perf_counter()
@@ -225,26 +233,11 @@ class MoiraiForecastGraph:
                 # An evicted shape needs DYNAMIC_GRAPH_HITS eager calls again.
                 self.hits.pop(oldest, None)
                 self.evictions += 1
-            self.capture_attempts += 1
-            started = perf_counter()
-            stream = self._take_stream()
-            try:
-                # The shape already ran eagerly, so one pass on the capture stream
-                # settles its allocations, including this stream's cuBLAS workspace.
-                # The capture delays this request.
-                capture = self.capture_type(self.runtime, self.device, shape, warmups=1, stream=stream)
-            except torch.OutOfMemoryError:
-                # Keep serving this shape eagerly, for good, instead of failing the request.
-                self.free_streams.append(stream)
-                self.failed.add(shape)
-                torch.cuda.empty_cache()
+            # The shape already ran eagerly, so one pass on the capture stream settles its
+            # allocations. The capture delays this request.
+            capture = self._new_capture(shape, warmups=1)
+            if capture is None:
                 return None
-            except BaseException:
-                self.free_streams.append(stream)
-                raise
-            finally:
-                self.setup['capture_seconds'] += perf_counter() - started
-            self.replays.setdefault(shape, 0)
         self.captures[shape] = capture
         return capture
 
@@ -301,8 +294,54 @@ class MoiraiForecastGraph:
             if self.dynamic:
                 snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
                                 failed_captures=len(self.failed), deferred_captures=self.deferred,
-                                low_memory_skips=self.low_memory_skips, private_streams=self.streams_created)
+                                low_memory_skips=self.low_memory_skips, private_streams=self.streams_created,
+                                startup_captures=self.startup_captures)
             return snapshot
+
+    def _capture_startup_shapes(self):
+        """Capture the listed shapes before the worker is ready, in order, so the first is evicted first."""
+        started = perf_counter()
+        try:
+            for shape in self.warm_shapes:
+                if torch.cuda.mem_get_info(self.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                    # Too little free memory: the shape runs eagerly and may be captured later.
+                    self.low_memory_skips += 1
+                    continue
+                # No eager call has settled this shape's allocations yet, so use three warmups.
+                # A capture that runs out of memory marks the shape failed; it then runs eagerly.
+                capture = self._new_capture(shape, warmups=3)
+                if capture is not None:
+                    self.captures[shape] = capture
+                    self.startup_captures += 1
+        except BaseException:
+            # Any other error fails the launch with nothing left resident.
+            self._release()
+            self.runtime = self.device = None
+            raise
+        finally:
+            self.setup['seconds'] = perf_counter() - started
+
+    def _new_capture(self, shape, warmups):
+        """Capture one dynamic shape, or mark it failed and return None when the capture runs out of memory."""
+        self.capture_attempts += 1
+        started = perf_counter()
+        stream = self._take_stream()
+        try:
+            # The warmups also settle this stream's cuBLAS workspace before capture.
+            capture = self.capture_type(self.runtime, self.device, shape, warmups=warmups, stream=stream)
+        except torch.OutOfMemoryError:
+            # Keep serving this shape eagerly instead of failing the request (or the launch).
+            self.free_streams.append(stream)
+            self.failed.add(shape)
+            torch.cuda.empty_cache()
+            return None
+        except BaseException:
+            self.free_streams.append(stream)
+            raise
+        finally:
+            self.setup['capture_seconds'] += perf_counter() - started
+        self.replays.setdefault(shape, 0)
+        return capture
 
     def _take_stream(self):
         if self.free_streams:

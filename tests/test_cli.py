@@ -1031,3 +1031,41 @@ def test_moirai_dynamic_forecast_graph_keeps_slots_and_fusion_rows():
     assert command[command.index('--max-num-seqs') + 1] == '4' and '--no-async-scheduling' in command
     with pytest.raises(ValueError, match='continuous-batching'):
         build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic', continuous_batching=True)
+
+
+@pytest.mark.parametrize(('value', 'reason'), [
+    ('1x512', 'ROWSxWIDTHxHORIZON'),
+    ('1x512x96,abc', 'ROWSxWIDTHxHORIZON'),
+    ('0x512x96', 'positive integers'),
+    ('1x500x96', 'multiples of 16'),
+    ('1x512x100', 'multiples of 16'),
+    ('9x512x96', 'admission limits'),
+    ('1x8192x96', 'admission limits'),
+    ('1x512x96,1x512x96', 'twice'),
+])
+def test_moirai_startup_graph_list_is_validated_at_launch(monkeypatch, value, reason):
+    from vtsfm.adapters.moirai2.spec import DYNAMIC_GRAPH_WARM_ENV
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv(DYNAMIC_GRAPH_WARM_ENV, value)
+    with pytest.raises(ValueError, match=reason):
+        build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic', max_num_seqs=4)
+
+
+def test_moirai_startup_graph_list_needs_dynamic_mode_and_fits_the_limit(monkeypatch):
+    from vtsfm.adapters.moirai2.admission import DEFAULT_LIMITS
+    from vtsfm.adapters.moirai2.spec import (
+        DYNAMIC_GRAPH_LIMIT_ENV, DYNAMIC_GRAPH_WARM_ENV, FORECAST_GRAPH_ENV, dynamic_graph_warm_shapes,
+    )
+    from vtsfm.cli import build_vllm_command
+
+    environ = {FORECAST_GRAPH_ENV: 'dynamic', DYNAMIC_GRAPH_WARM_ENV: ' 1x512x96 , 2x1024x128 '}
+    assert dynamic_graph_warm_shapes(DEFAULT_LIMITS, environ) == ((1, 512, 96), (2, 1024, 128))
+    assert dynamic_graph_warm_shapes(DEFAULT_LIMITS, {FORECAST_GRAPH_ENV: 'dynamic'}) == ()
+    with pytest.raises(ValueError, match='more than the graph limit 1'):
+        dynamic_graph_warm_shapes(DEFAULT_LIMITS, {**environ, DYNAMIC_GRAPH_LIMIT_ENV: '1'})
+    monkeypatch.setenv(DYNAMIC_GRAPH_WARM_ENV, '1x512x96')
+    with pytest.raises(ValueError, match='requires VTSFM_MOIRAI_FORECAST_GRAPH=dynamic'):
+        build_vllm_command(adapter='moirai2')
+    command, environment = build_vllm_command(adapter='moirai2', moirai_forecast_graph='dynamic', max_num_seqs=4)
+    assert environment[DYNAMIC_GRAPH_WARM_ENV] == '1x512x96'

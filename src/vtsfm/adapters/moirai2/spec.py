@@ -22,6 +22,9 @@ BATCHED_GRAPH_ROWS = 8
 DYNAMIC_GRAPH_HITS = 2
 DYNAMIC_GRAPH_LIMIT = 32
 DYNAMIC_GRAPH_LIMIT_ENV = 'VTSFM_MOIRAI_FORECAST_GRAPH_LIMIT'
+# Optional shapes to capture at startup, in the ROWSxWIDTHxHORIZON form of the
+# snapshot's replays_by_shape, comma-separated, for example 1x512x96,2x1024x128.
+DYNAMIC_GRAPH_WARM_ENV = 'VTSFM_MOIRAI_FORECAST_GRAPH_WARM'
 # A capture runs inside a request. While calls arrive back to back (less than
 # this many seconds since the last call ended), wait for more hits first.
 DYNAMIC_GRAPH_IDLE_SECONDS = 0.02
@@ -89,6 +92,41 @@ def dynamic_graph_limit(environ=None):
     if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 64:
         raise ValueError(f'{DYNAMIC_GRAPH_LIMIT_ENV} must be an integer from 1 to 64')
     return int(value)
+
+
+def dynamic_graph_warm_shapes(limits, environ=None):
+    """Parse the dynamic startup capture list without importing Torch; return () when unset.
+
+    Each entry is a dynamic cache key: rows, context width and horizon, with width and
+    horizon on the 16-point patch grid, and the whole shape within the admission limits.
+    """
+    environ = os.environ if environ is None else environ
+    value = environ.get(DYNAMIC_GRAPH_WARM_ENV, '').strip()
+    if not value:
+        return ()
+    if forecast_graph_mode(environ) != 'dynamic':
+        raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} requires {FORECAST_GRAPH_ENV}=dynamic')
+    shapes = []
+    for entry in value.split(','):
+        parts = entry.strip().split('x')
+        if len(parts) != 3 or not all(part.isascii() and part.isdecimal() and int(part) > 0 for part in parts):
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry.strip()!r} must be ROWSxWIDTHxHORIZON '
+                             'with positive integers, for example 1x512x96')
+        shape = tuple(map(int, parts))
+        if shape[1] % PATCH_SIZE or shape[2] % PATCH_SIZE:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry.strip()!r} needs a width and horizon '
+                             f'that are multiples of {PATCH_SIZE}')
+        try:
+            limits.validate_request(forecast_cost(*shape))
+        except ValueError as error:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry.strip()!r} exceeds the admission limits: {error}')
+        if shape in shapes:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} lists {entry.strip()!r} twice')
+        shapes.append(shape)
+    limit = dynamic_graph_limit(environ)
+    if len(shapes) > limit:
+        raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} lists {len(shapes)} shapes, more than the graph limit {limit}')
+    return tuple(shapes)
 
 
 def validate_forecast_graph_admission(limits, mode):
