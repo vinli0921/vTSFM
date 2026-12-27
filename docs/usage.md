@@ -264,7 +264,18 @@ recently used one to make room. When less than 2 GiB of device memory is free, a
 shape due for capture keeps the resident graphs, runs eagerly and is tried
 again after the usual eager calls, so graphs do not take memory that other
 servers on the GPU need. A capture that runs out of memory leaves its shape
-eager for the life of the server. Each live graph captures and replays on a CUDA stream of its own,
+eager for the life of the server. To skip the capture delay inside the first
+requests, `VTSFM_TOTO_FORECAST_GRAPH_WARM` lists shapes to capture before the
+worker is ready, in the form of the snapshot's `replays_by_shape` (for example
+`1x512x128,4x1024x128`), so one run's most replayed shapes can seed the next
+launch. Each shape must be one that the dynamic rounding produces for an
+admissible request under this server's limits and `VTSFM_FUSE_CONTEXTS` /
+`VTSFM_FUSE_HORIZONS` settings; with horizon fusion, for example, a 96-step
+graph never replays because 96 rounds up to 128. The list may not repeat a shape
+or exceed the graph limit; an invalid list fails at launch. Startup captures use
+three warmups; below 2 GiB free a shape is skipped, a capture that runs out of
+memory leaves its shape eager, and any other error fails the launch. The
+snapshot counts them as `startup_captures`. Each live graph captures and replays on a CUDA stream of its own,
 reused after eviction, because destroying a graph clears the cuBLAS workspaces
 PyTorch caches for its capture stream. This mode has no measured memory envelope yet: each resident
 graph holds its own buffers on top of the eager peak, so check peak memory

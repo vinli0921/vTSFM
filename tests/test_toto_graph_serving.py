@@ -430,3 +430,94 @@ def test_dynamic_graphs_defer_captures_while_requests_are_waiting(monkeypatch):
         assert call(4) is expected
     now[0] += 0.05
     assert call(4) is not None and owner.snapshot()['capture_attempts'] == 3
+
+
+def test_toto_warm_shapes_are_checked_against_the_dynamic_rounding():
+    from dataclasses import replace
+    from vtsfm.adapters.toto2.admission import DEFAULT_LIMITS
+    from vtsfm.adapters.toto2.graph_config import dynamic_graph_warm_shapes
+
+    env = {'VTSFM_TOTO_FORECAST_GRAPH_SHAPE': 'dynamic'}
+    fused = dict(fuse_contexts=True, fuse_horizons=True)
+
+    def parse(value, limits=DEFAULT_LIMITS, fusion=fused, **extra):
+        return dynamic_graph_warm_shapes(limits, {**env, 'VTSFM_TOTO_FORECAST_GRAPH_WARM': value, **extra}, **fusion)
+
+    assert dynamic_graph_warm_shapes(DEFAULT_LIMITS, env) == ()
+    assert parse(' 1x512x128, 4x1024x128,6x3008x512 ') == ((1, 512, 128), (4, 1024, 128), (6, 3008, 512))
+    # Without fusion the width and horizon stay; rows still round to a power of two.
+    assert parse('4x544x100', fusion={}) == ((4, 544, 100),)
+    for value, fusion, message in (('3x512x128', fused, 'never produced'), ('3x512x96', {}, 'never produced'),
+                                   ('1x512x96', fused, 'never produced'), ('1x500x128', fused, 'multiple of 32'),
+                                   ('17x512x128', fused, 'admission limits'), ('1x512', fused, 'ROWSxWIDTHxHORIZON'),
+                                   ('1x512x128,1x512x128', fused, 'twice')):
+        with pytest.raises(ValueError, match=message):
+            parse(value, fusion=fusion)
+    with pytest.raises(ValueError, match='more than the graph limit 1'):
+        parse('1x512x128,2x512x128', VTSFM_TOTO_FORECAST_GRAPH_LIMIT='1')
+    with pytest.raises(ValueError, match='requires VTSFM_TOTO_FORECAST_GRAPH_SHAPE=dynamic'):
+        dynamic_graph_warm_shapes(DEFAULT_LIMITS, {'VTSFM_TOTO_FORECAST_GRAPH_WARM': '1x512x128'})
+    # A power-of-two width wider than any admissible request is produced only by narrower calls.
+    tight = replace(DEFAULT_LIMITS, max_context=992)
+    assert parse('1x992x128', tight) == ((1, 992, 128),)
+    with pytest.raises(ValueError, match='admission limits'):
+        parse('1x1024x128', tight)
+
+
+def test_toto_dynamic_graph_captures_the_startup_list(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from vtsfm.adapters.toto2 import graph_serving
+
+    built, closed = [], []
+
+    class Capture:
+        def __init__(self, runtime, device, shape, warmups=3, stream=None):
+            if shape[0] == 9:
+                raise torch.OutOfMemoryError('capture')
+            if shape[0] == 7:
+                raise RuntimeError('capture broke')
+            self.shape, self.stream, self.warmups = shape, stream, warmups
+            built.append(shape)
+
+        def replay(self, context, observed):
+            return torch.zeros(self.shape[0], 9, self.shape[2])
+
+        def close(self):
+            closed.append(self.shape)
+
+    monkeypatch.setattr(graph_serving, '_Capture', Capture)
+    monkeypatch.setattr(graph_serving, 'new_private_stream', lambda device: object())
+    free = [8 * 1024**3]
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free[0], free[0]))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    parameter = SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype=torch.float32)
+    runtime = SimpleNamespace(model=SimpleNamespace(
+        parameters=lambda: iter([parameter]), config=SimpleNamespace(patch_size=32)))
+
+    def owner(shapes, limit=4):
+        return graph_serving.TotoForecastGraph('dynamic', limit=limit, clock=lambda: 100.0, warm_shapes=shapes)
+
+    graph = owner(((1, 64, 96), (9, 64, 96), (2, 64, 96)))
+    graph.warm(runtime)
+    # The out-of-memory shape stays eager; the others are captured in order with three warmups.
+    assert list(graph.captures) == [(1, 64, 96), (2, 64, 96)] and (9, 64, 96) in graph.failed
+    assert all(capture.warmups == 3 for capture in graph.captures.values())
+    assert graph.try_forecast(torch.zeros(2, 64), torch.ones(2, 64, dtype=torch.bool), 96) is not None
+    snapshot = graph.snapshot()
+    assert (snapshot['startup_captures'], snapshot['capture_attempts'], snapshot['graph_replays']) == (2, 3, 1)
+    assert snapshot['replays_by_shape'] == {'1x64x96': 0, '2x64x96': 1}
+
+    free[0] = 1024**3
+    low = owner(((1, 64, 96),))
+    low.warm(runtime)
+    assert not low.captures and low.snapshot()['low_memory_skips'] == 1 and not low.failed
+    free[0] = 8 * 1024**3
+
+    broken = owner(((1, 64, 96), (7, 64, 96)))
+    with pytest.raises(RuntimeError, match='capture broke'):
+        broken.warm(runtime)
+    assert not broken.captures and broken.runtime is None and (1, 64, 96) in closed
+    with pytest.raises(ValueError, match='exceed the graph limit 1'):
+        owner(((1, 64, 96), (2, 64, 96)), limit=1)
+    with pytest.raises(ValueError, match='requires the dynamic graph mode'):
+        graph_serving.TotoForecastGraph('fused', warm_shapes=((1, 64, 96),))

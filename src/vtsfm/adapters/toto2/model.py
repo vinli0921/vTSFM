@@ -12,7 +12,7 @@ from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_c
 
 from .graph_config import (
     FUSED_GRAPH_ROWS, FUSED_GRAPH_SLOTS, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
-    dynamic_graph_limit, dynamic_graph_shape, parse_graph_shape, validate_graph_execution, validate_graph_shape,
+    dynamic_graph_limit, dynamic_graph_shape, dynamic_graph_warm_shapes, parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from .runtime import TotoRuntime
 from .spec import BLOCK_GRAPH_ENV, FORECAST_SETTINGS, TOTO2, unit_scaling_mode
@@ -78,13 +78,13 @@ class VTSFMTotoForForecasting(ForecastModel):
                 from functools import partial
                 from vtsfm.adapters.execution_batch import context_fusion_enabled, horizon_fusion_enabled
 
-                dynamic_shape = partial(
-                    dynamic_graph_shape, limits=self.forecast_limits,
-                    fuse_contexts=context_fusion_enabled(TOTO2, os.environ),
-                    fuse_horizons=horizon_fusion_enabled(TOTO2, os.environ))
+                fusion = dict(fuse_contexts=context_fusion_enabled(TOTO2, os.environ),
+                              fuse_horizons=horizon_fusion_enabled(TOTO2, os.environ))
+                dynamic_shape = partial(dynamic_graph_shape, limits=self.forecast_limits, **fusion)
+                warm_shapes = dynamic_graph_warm_shapes(self.forecast_limits, os.environ, **fusion)
             self.runtime.fixed_forecast = (
-                TotoForecastGraph(shape, dynamic_shape, dynamic_graph_limit(os.environ)) if shape == 'dynamic'
-                else TotoForecastGraph(shape))
+                TotoForecastGraph(shape, dynamic_shape, dynamic_graph_limit(os.environ), warm_shapes=warm_shapes)
+                if shape == 'dynamic' else TotoForecastGraph(shape))
         if continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
             from .stepping import TotoStepper

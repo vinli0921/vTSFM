@@ -120,8 +120,15 @@ class TotoForecastGraph:
     inside the request that triggers it.
     """
 
-    def __init__(self, shape, dynamic_shape=None, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter):
+    def __init__(self, shape, dynamic_shape=None, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, warm_shapes=()):
         self.limit = limit
+        # Dynamic shapes to capture in warm(), in order, so the first listed is the least recently used.
+        self.warm_shapes = tuple(warm_shapes)
+        if self.warm_shapes and shape != 'dynamic':
+            raise ValueError('A Toto startup graph list requires the dynamic graph mode')
+        if len(self.warm_shapes) > limit:
+            raise ValueError(f'{len(self.warm_shapes)} startup shapes exceed the graph limit {limit}')
+        self.startup_captures = 0
         self.clock = clock
         self.last_finished = None
         self.deferred = 0
@@ -154,6 +161,8 @@ class TotoForecastGraph:
             if self.dynamic:
                 self.runtime, self.device = runtime, device
                 self.setup = {'seconds': 0.0, 'capture_seconds': 0.0}
+                if self.warm_shapes:
+                    self._capture_startup_shapes()
                 return
 
             with torch.cuda.device(device):
@@ -205,26 +214,59 @@ class TotoForecastGraph:
                 # more hot shapes than the limit do not recapture on every call.
                 self.hits.pop(oldest, None)
                 self.evictions += 1
-            self.capture_attempts += 1
-            started = perf_counter()
-            stream = self._take_stream()
-            try:
-                # The shape already ran eagerly, so one pass on the capture stream is enough
-                # to settle its allocations, including this stream's cuBLAS workspace.
-                # Captures delay this request.
-                capture = _Capture(self.runtime, self.device, shape, warmups=1, stream=stream)
-            except torch.OutOfMemoryError:
-                # Keep serving this shape eagerly, for good, instead of failing the request.
-                self.free_streams.append(stream)
-                self.failed.add(shape)
-                torch.cuda.empty_cache()
+            # The shape already ran eagerly, so one pass on the capture stream is enough
+            # to settle its allocations. Captures delay this request.
+            capture = self._new_capture(shape, warmups=1)
+            if capture is None:
                 return None
-            except BaseException:
-                self.free_streams.append(stream)
-                raise
-            self.setup['capture_seconds'] += perf_counter() - started
-            self.replays.setdefault(shape, 0)
         self.captures[shape] = capture
+        return capture
+
+    def _capture_startup_shapes(self):
+        """Capture the listed shapes before the worker is ready, in order; see DYNAMIC_GRAPH_WARM_ENV."""
+        started = perf_counter()
+        try:
+            for shape in self.warm_shapes:
+                if torch.cuda.mem_get_info(self.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                    # Too little free memory: the shape runs eagerly and may be captured later.
+                    self.low_memory_skips += 1
+                    continue
+                # No eager call has settled this shape's allocations yet, so use three warmups.
+                # A capture that runs out of memory marks the shape failed; it then runs eagerly.
+                capture = self._new_capture(shape, warmups=3)
+                if capture is not None:
+                    self.captures[shape] = capture
+                    self.startup_captures += 1
+        except BaseException:
+            # Any other error fails the launch with nothing left resident.
+            captures, self.captures = self.captures, {}
+            for capture in captures.values():
+                self._close_capture(capture)
+            self.runtime = self.device = None
+            raise
+        finally:
+            self.setup['seconds'] = perf_counter() - started
+
+    def _new_capture(self, shape, warmups):
+        """Capture one dynamic shape, or mark it failed and return None when the capture runs out of memory."""
+        self.capture_attempts += 1
+        started = perf_counter()
+        stream = self._take_stream()
+        try:
+            # The warmups also settle this stream's cuBLAS workspace before capture.
+            capture = _Capture(self.runtime, self.device, shape, warmups=warmups, stream=stream)
+        except torch.OutOfMemoryError:
+            # Keep serving this shape eagerly, for good, instead of failing the request (or the launch).
+            self.free_streams.append(stream)
+            self.failed.add(shape)
+            torch.cuda.empty_cache()
+            return None
+        except BaseException:
+            self.free_streams.append(stream)
+            raise
+        finally:
+            self.setup['capture_seconds'] += perf_counter() - started
+        self.replays.setdefault(shape, 0)
         return capture
 
     def try_forecast(self, context, observed, horizon):
@@ -280,7 +322,8 @@ class TotoForecastGraph:
             if self.dynamic:
                 snapshot.update(dynamic=True, resident_graphs=len(self.captures), evictions=self.evictions,
                                 failed_captures=len(self.failed), deferred_captures=self.deferred,
-                                low_memory_skips=self.low_memory_skips, private_streams=self.streams_created)
+                                low_memory_skips=self.low_memory_skips, private_streams=self.streams_created,
+                                startup_captures=self.startup_captures)
             return snapshot
 
     def _take_stream(self):

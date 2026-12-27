@@ -118,3 +118,71 @@ def dynamic_graph_limit(environment):
     if not value.isdigit() or not 1 <= int(value) <= 64:
         raise ValueError(f'{DYNAMIC_GRAPH_LIMIT_ENV} must be an integer from 1 to 64')
     return int(value)
+
+
+# Optional shapes to capture at startup in dynamic mode, in the ROWSxWIDTHxHORIZON form of
+# the snapshot's replays_by_shape, comma-separated, for example 1x512x96,4x2048x128.
+DYNAMIC_GRAPH_WARM_ENV = 'VTSFM_TOTO_FORECAST_GRAPH_WARM'
+
+
+def _graph_preimage(shape, limits, fuse_contexts, fuse_horizons):
+    """Return the smallest-cost call (rows, width, horizon) that dynamic rounding maps to shape, or None.
+
+    Only calls whose own request would pass admission count: each row may be its own request.
+    """
+    rows, width, horizon = shape
+    widths = [width]
+    if fuse_contexts:
+        # A narrower padded width rounds up to this power of two (or to the context limit).
+        widths += [w for w in range(32, width, 32) if min(_power_of_two(w), limits.max_context) == width]
+    horizons = [horizon]
+    if fuse_horizons and horizon <= 768:
+        # Horizons in one 32-step class round alike; the shortest of each class is the cheapest.
+        horizons += [32 * (k - 1) + 1 for k in range(1, -(-horizon // 32) + 1)
+                     if 32 * (k - 1) + 1 < horizon and min(_power_of_two(k) * 32, 768) == horizon]
+    for width0 in widths:
+        for horizon0 in horizons:
+            try:
+                limits.validate_request(forecast_cost(1, width0, horizon0))
+            except ValueError:
+                continue
+            for rows0 in range(rows, 0, -1):
+                if dynamic_graph_shape(rows0, width0, horizon0, limits, fuse_contexts=fuse_contexts,
+                                       fuse_horizons=fuse_horizons) == shape:
+                    return rows0, width0, horizon0
+    return None
+
+
+def dynamic_graph_warm_shapes(limits, environment, *, fuse_contexts=False, fuse_horizons=False):
+    """Parse the dynamic startup capture list without importing Torch; return () when unset.
+
+    Each entry is a dynamic cache key. A shape that the dynamic rounding never produces
+    for an admissible call (with this server's limits and fusion settings) would never
+    replay, so it is refused.
+    """
+    value = environment.get(DYNAMIC_GRAPH_WARM_ENV, '').strip()
+    if not value:
+        return ()
+    if environment.get(GRAPH_SHAPE_ENV) != 'dynamic':
+        raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} requires {GRAPH_SHAPE_ENV}=dynamic')
+    shapes = []
+    for entry in (part.strip() for part in value.split(',')):
+        parts = entry.split('x')
+        if len(parts) != 3 or not all(p.isascii() and p.isdecimal() and int(p) > 0 for p in parts):
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry!r} must be ROWSxWIDTHxHORIZON '
+                             'with positive integers, for example 1x512x96')
+        shape = tuple(map(int, parts))
+        if shape[1] % 32:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry!r} needs a width that is a multiple of 32')
+        if shape[0] > limits.max_execution_rows or shape[1] > limits.max_context or shape[2] > limits.max_horizon:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry!r} exceeds the admission limits')
+        if _graph_preimage(shape, limits, fuse_contexts, fuse_horizons) is None:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} entry {entry!r} is never produced by dynamic rounding '
+                             'for an admissible call with these limits and fusion settings')
+        if shape in shapes:
+            raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} lists {entry!r} twice')
+        shapes.append(shape)
+    limit = dynamic_graph_limit(environment)
+    if len(shapes) > limit:
+        raise ValueError(f'{DYNAMIC_GRAPH_WARM_ENV} lists {len(shapes)} shapes, more than the graph limit {limit}')
+    return tuple(shapes)

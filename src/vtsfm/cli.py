@@ -35,7 +35,7 @@ from vtsfm.adapters.timesfm25.graph_config import (
 from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.adapters.toto2.graph_config import (
     FUSED_GRAPH_ROWS, FUSED_GRAPH_SLOTS, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
-    parse_graph_shape, validate_graph_execution, validate_graph_shape,
+    dynamic_graph_warm_shapes as toto_warm_shapes, parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from vtsfm.admission import FORECAST_LIMITS_ENV, resolve_adapter_limits, resolve_cost
 from vtsfm.compilation import EXECUTION_ENV, EXECUTION_MODES, execution_mode
@@ -282,6 +282,11 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         limits = resolve_adapter_limits(selected, environment)
         if toto_graph_shape is not None:
             validate_graph_shape(toto_graph_shape, limits)
+        if selected.name == 'toto2':
+            # An invalid startup capture list fails here, before vLLM starts. The worker reads
+            # the same fusion settings (VTSFM_FUSE_CONTEXTS / VTSFM_FUSE_HORIZONS) for its rounding.
+            toto_warm_shapes(limits, environment, fuse_contexts=environment.get('VTSFM_FUSE_CONTEXTS') == '1',
+                             fuse_horizons=environment.get('VTSFM_FUSE_HORIZONS') == '1')
         if moirai_forecast_graph:
             validate_forecast_graph_admission(limits, moirai_forecast_graph)
         slots = int(command[command.index('--max-num-seqs') + 1])
