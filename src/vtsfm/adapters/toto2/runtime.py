@@ -1,5 +1,6 @@
 """Tensor forecasting around the official Toto 2 decoder."""
 
+from dataclasses import replace
 import os
 
 import torch
@@ -74,7 +75,8 @@ class TotoRuntime:
             raise ValueError('Batch key does not match the Toto checkpoint')
         capabilities = TOTO2.execution_capabilities
         capabilities.validate_key(key)
-        if batch.requests[0].capabilities != capabilities:
+        # Opt-in context fusion prepares ragged batches; masks below keep rows independent.
+        if replace(batch.requests[0].capabilities, supports_ragged_batching=False) != capabilities:
             raise ValueError('Prepared batch must use the Toto execution capabilities')
         # A group with multiple rows lets variate attention mix independent series.
         if any(size != 1 for request in batch.requests for size in request.metadata.group_sizes):

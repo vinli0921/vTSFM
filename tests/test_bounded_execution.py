@@ -136,3 +136,186 @@ def test_live_planner_fuses_matching_shapes_that_are_not_adjacent(torch, adapter
     assert len(outputs) == len(requests)
     for request, result in zip(requests, outputs, strict=True):
         assert torch.equal(result, runtime._values(request.context, request.horizon))
+
+
+@pytest.mark.parametrize('adapter', ['timesfm25', 'toto2'])
+def test_horizon_fusion_shares_one_call_within_an_output_block(torch, adapter, tmp_path):
+    """Opt-in: horizons in one output block run at the longest one; outputs are cropped copies."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter(adapter)
+    cost = resolve_cost(spec)
+    block = spec.execution_capabilities.output_block_size
+    requests = [_request(torch, 'A', rows=1, horizon=17), _request(torch, 'B', rows=1, horizon=block),
+                _request(torch, 'C', rows=1, horizon=block + 1),  # Next block: stays separate.
+                _request(torch, 'D', rows=1, horizon=96)]
+    runtime = _Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 4, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=cost, fuse_horizons=True))
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(event['kind'], event['request_ids'], event['horizon']) for event in events] == [
+        ('batch', ['A', 'B', 'D'], block), ('single', ['C'], block + 1)]
+    assert events[0]['execution_work'] == cost(3, 32, block).work_units
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+        assert result.shape[-1] == request.horizon and result.is_contiguous()
+
+    # The longest member, not the block ceiling, sets the executed horizon.
+    runtime = _Runtime(torch)
+    short = [_request(torch, 'A', rows=1, horizon=17), _request(torch, 'B', rows=1, horizon=33)]
+    list(execute_scheduled(runtime, spec, short, 4, limits=spec.admission_limits,
+                           cost_for_shape=cost, fuse_horizons=True))
+    assert runtime.calls == [('batch', 2, 33)]
+    # Default behaviour is unchanged.
+    runtime = _Runtime(torch)
+    list(execute_scheduled(runtime, spec, short, 4, limits=spec.admission_limits, cost_for_shape=cost))
+    assert sorted(runtime.calls) == [('single', 1, 17), ('single', 1, 33)]
+
+
+def test_moirai_horizon_fusion_stops_at_its_measured_limit(torch, tmp_path):
+    """Moirai blocks that end by step 192 fuse. Longer blocks share a call only at equal horizons."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_LIMITS, execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter('moirai2')
+    cost = resolve_cost(spec)
+    assert HORIZON_FUSION_LIMITS['moirai2'] == 192 and spec.execution_capabilities.output_block_size == 64
+    requests = [_request(torch, name, rows=1, horizon=horizon) for name, horizon in (
+        ('A', 129), ('B', 192),   # Block 129 to 192: fused at 192.
+        ('C', 193), ('D', 256),   # Block 193 to 256 ends past the limit: separate.
+        ('E', 256),               # Equal horizons still share a call.
+        ('F', 96), ('G', 65))]    # Block 65 to 128: fused at 96, not at the block ceiling.
+    runtime = _Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 8, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=cost, fuse_horizons=True))
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(event['kind'], event['request_ids'], event['horizon']) for event in events] == [
+        ('batch', ['A', 'B'], 192), ('single', ['C'], 193), ('batch', ['D', 'E'], 256), ('batch', ['F', 'G'], 96)]
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+        assert result.shape[-1] == request.horizon
+
+
+def test_horizon_fusion_charges_the_longest_scheduled_horizon(torch):
+    """A tight work limit that fits the scheduled horizons must not be charged at the block ceiling."""
+    from dataclasses import replace
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import execute_scheduled
+    from vtsfm.admission import resolve_cost
+
+    spec = get_adapter('toto2')
+    cost = resolve_cost(spec)
+    limits = replace(spec.admission_limits, max_execution_work=cost(4, 32, 64).work_units)
+    ceiling = spec.execution_capabilities.output_block_size
+    assert limits.execution_row_cap(cost(1, 32, ceiling).work_units) < 4
+    requests = [_request(torch, name, rows=1, horizon=horizon)
+                for name, horizon in (('A', 33), ('B', 64), ('C', 48), ('D', 64))]
+    runtime = _Runtime(torch)
+    list(execute_scheduled(runtime, spec, requests, 16, limits=limits, cost_for_shape=cost, fuse_horizons=True))
+    assert runtime.calls == [('batch', 4, 64)]
+
+
+def test_horizon_fusion_is_opt_in_and_limited_to_probed_adapters(torch):
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, horizon_fusion_enabled
+
+    for adapter in ('timesfm25', 'toto2', 'moirai2'):
+        assert not horizon_fusion_enabled(get_adapter(adapter), {})
+        assert horizon_fusion_enabled(get_adapter(adapter), {HORIZON_FUSION_ENV: '1'})
+    with pytest.raises(ValueError, match='supports only'):
+        horizon_fusion_enabled(None, {HORIZON_FUSION_ENV: '1'})
+    with pytest.raises(ValueError, match='must be 0 or 1'):
+        horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: 'yes'})
+    for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
+                    {'NVIDIA_TF32_OVERRIDE': '1'}):
+        with pytest.raises(ValueError, match='requires FP32'):
+            horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', **reduced})
+        assert not horizon_fusion_enabled(get_adapter('toto2'), reduced)
+    assert horizon_fusion_enabled(get_adapter('toto2'), {HORIZON_FUSION_ENV: '1', 'VTSFM_PRECISION': 'fp32',
+                                                         'NVIDIA_TF32_OVERRIDE': '0'})
+
+
+def test_context_fusion_pads_and_masks_shorter_histories(torch, tmp_path):
+    """Opt-in (Toto): widths in one power-of-two bucket share a call with masked left padding."""
+    from vtsfm.adapters import get_adapter
+    from vtsfm.adapters.execution_batch import (
+        CONTEXT_FUSION_ENV, context_fusion_enabled, execute_scheduled)
+    from vtsfm.admission import resolve_cost
+    from vtsfm.execution import ExecutionResult
+
+    spec = get_adapter('toto2')
+    cost = resolve_cost(spec)
+
+    class Runtime(_Runtime):
+        def execute(self, batch):
+            width = batch.plan.key.context_length
+            rows = []
+            for request in batch.requests:
+                assert request.context.shape[1] == width and request.capabilities.supports_ragged_batching
+                for row, mask, length in zip(request.context, request.observed_mask, request.context_lengths):
+                    assert mask.tolist() == [False] * (width - length) + [True] * length
+                    assert torch.isnan(row[~mask]).all() and torch.isfinite(row[mask]).all()
+                rows.append(request.context)
+            context = torch.cat(rows)
+            self.calls.append(('batch', len(context), width, batch.plan.key.prediction_length))
+            return ExecutionResult(batch, self._values(context, batch.plan.key.prediction_length))
+
+    requests = [_request(torch, 'A', rows=1, lengths=(100,)), _request(torch, 'B', rows=1, lengths=(128,)),
+                _request(torch, 'C', rows=2, lengths=(70, 90)),  # Ragged joins the same bucket.
+                _request(torch, 'D', rows=1, lengths=(129,))]  # Next power of two: separate.
+    runtime = Runtime(torch)
+    trace = tmp_path / 'calls.jsonl'
+    outputs = list(execute_scheduled(runtime, spec, requests, 8, str(trace), limits=spec.admission_limits,
+                                     cost_for_shape=cost, fuse_contexts=True))
+    assert runtime.calls == [('batch', 4, 128, 129), ('single', 1, 129)]
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert events[0]['request_ids'] == ['A', 'B', 'C'] and events[0]['context_length'] == 128
+    assert events[0]['execution_work'] == cost(4, 128, 129).work_units
+    for request, result in zip(requests, outputs, strict=True):
+        assert torch.equal(result, runtime._values(request.context, request.horizon))
+
+    assert context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1'}) and not context_fusion_enabled(spec, {})
+    with pytest.raises(ValueError, match='supports only'):
+        context_fusion_enabled(get_adapter('timesfm25'), {CONTEXT_FUSION_ENV: '1'})
+    for reduced in ({'VTSFM_PRECISION': 'bf16'}, {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'},
+                    {'NVIDIA_TF32_OVERRIDE': '1'}):
+        with pytest.raises(ValueError, match='requires FP32'):
+            context_fusion_enabled(spec, {CONTEXT_FUSION_ENV: '1', **reduced})
+        assert not context_fusion_enabled(spec, reduced)
+
+
+def test_fusion_pins_strict_fp32_even_when_the_worker_inherited_tf32(torch):
+    from vtsfm.adapters.execution_batch import HORIZON_FUSION_ENV, enforce_fp32_for_fusion
+
+    saved = (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
+             torch.backends.cudnn.allow_tf32)
+    try:
+        # Both precision variables unset: configure_precision() keeps these inherited settings.
+        torch.set_float32_matmul_precision('high')
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        enforce_fp32_for_fusion(SimpleNamespace(precision='fp32'), HORIZON_FUSION_ENV)
+        assert torch.get_float32_matmul_precision() == 'highest'
+        assert not torch.backends.cuda.matmul.allow_tf32 and not torch.backends.cudnn.allow_tf32
+        for precision in ('tf32', 'bf16'):
+            with pytest.raises(ValueError, match='requires FP32'):
+                enforce_fp32_for_fusion(SimpleNamespace(precision=precision), HORIZON_FUSION_ENV)
+    finally:
+        torch.set_float32_matmul_precision(saved[0])
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved[1:]
+
+
+def test_context_buckets_keep_short_histories_within_twice_their_width(torch):
+    from vtsfm.adapters.execution_batch import _width_bucket
+
+    # 16 and 17 sit on opposite sides of a power of two, so they never share a call.
+    assert _width_bucket(16, 8192) == 16 and _width_bucket(17, 8192) == 32
+    assert [_width_bucket(width, 8192) for width in (1, 2, 3, 5, 9, 33, 64, 65)] == [1, 2, 4, 8, 16, 64, 64, 128]
+    for width in range(1, 8193):
+        assert width <= _width_bucket(width, 8192) < 2 * width or width == 1
+    assert _width_bucket(5000, 7168) == 7168
