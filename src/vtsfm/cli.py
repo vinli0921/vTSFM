@@ -254,7 +254,8 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         # The adapter owns its CUDA graph; keep the pinned vLLM bridge synchronous.
         command += ['--no-async-scheduling', '--served-model-name', selected.model_id]
     if toto_graph_shape is not None:
-        environment[GRAPH_SHAPE_ENV] = 'fused' if toto_graph_shape == 'fused' else ','.join(map(str, toto_graph_shape))
+        environment[GRAPH_SHAPE_ENV] = (toto_graph_shape if isinstance(toto_graph_shape, str)
+                                        else ','.join(map(str, toto_graph_shape)))
         environment[UNIT_SCALING_ENV] = GRAPH_SCALING_MODE
     if moirai_forecast_graph or toto_graph_shape is not None:
         command += ['--no-async-scheduling']
@@ -384,7 +385,8 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--timesfm-eager-patch-stats', action='store_true',
                        help='Fuse TimesFM eager prefill statistics for selected H96 shapes on CUDA SM80')
     serve.add_argument('--toto-forecast-graph', nargs='+', metavar='SHAPE',
-                       help='Set ROWS CONTEXT HORIZON for one Toto CUDA graph or fused for 1–4 rows at C2048/H96')
+                       help='Set ROWS CONTEXT HORIZON for one Toto CUDA graph, fused for 1–4 rows at C2048/H96, '
+                            'or dynamic (experimental) to capture repeated call shapes while serving')
     serve.add_argument('--forecast-precision', choices=PRECISIONS,
                        help='Select FP32, TF32 matmuls, or native BF16')
     serve.add_argument('--forecast-execution', choices=EXECUTION_MODES,
@@ -408,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.toto_forecast_graph is not None:
             values = args.toto_forecast_graph
-            args.toto_forecast_graph = 'fused' if values == ['fused'] else tuple(map(int, values))
+            args.toto_forecast_graph = values[0] if values in (['fused'], ['dynamic']) else tuple(map(int, values))
         builder = build_native_command if args.backend == 'native' else build_vllm_command
         kwargs = {'host': args.host, 'port': args.port, 'benchmark': args.benchmark,
                   'adapter': args.adapter}

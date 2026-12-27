@@ -12,7 +12,7 @@ from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_c
 
 from .graph_config import (
     FUSED_GRAPH_ROWS, FUSED_GRAPH_SLOTS, GRAPH_SCALING_MODE, GRAPH_SHAPE_ENV,
-    parse_graph_shape, validate_graph_execution, validate_graph_shape,
+    dynamic_graph_limit, dynamic_graph_shape, parse_graph_shape, validate_graph_execution, validate_graph_shape,
 )
 from .runtime import TotoRuntime
 from .spec import BLOCK_GRAPH_ENV, FORECAST_SETTINGS, TOTO2, unit_scaling_mode
@@ -53,6 +53,12 @@ class VTSFMTotoForForecasting(ForecastModel):
                     or vllm_config.parallel_config.data_parallel_size != 1
                     or vllm_config.lora_config is not None or vllm_config.weight_transfer_config is not None):
                 raise ValueError('Toto CUDA graphs require synchronous V1 pooling with fixed weights and no sleep mode')
+            if shape == 'dynamic':
+                parallel = vllm_config.parallel_config
+                if (model_config.runner_type != 'pooling' or parallel.worker_cls != 'vtsfm.worker.ForecastWorker'
+                        or parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1
+                        or vllm_config.speculative_config is not None):
+                    raise ValueError('Toto dynamic CUDA graphs require ForecastWorker on one GPU')
             if shape == 'fused':
                 parallel = vllm_config.parallel_config
                 if (vllm_config.scheduler_config.max_num_seqs != FUSED_GRAPH_SLOTS
@@ -67,7 +73,18 @@ class VTSFMTotoForForecasting(ForecastModel):
             from .graph_serving import TotoForecastGraph
 
             validate_graph_shape(shape, self.forecast_limits)
-            self.runtime.fixed_forecast = TotoForecastGraph(shape)
+            dynamic_shape = None
+            if shape == 'dynamic':
+                from functools import partial
+                from vtsfm.adapters.execution_batch import context_fusion_enabled, horizon_fusion_enabled
+
+                dynamic_shape = partial(
+                    dynamic_graph_shape, limits=self.forecast_limits,
+                    fuse_contexts=context_fusion_enabled(TOTO2, os.environ),
+                    fuse_horizons=horizon_fusion_enabled(TOTO2, os.environ))
+            self.runtime.fixed_forecast = (
+                TotoForecastGraph(shape, dynamic_shape, dynamic_graph_limit(os.environ)) if shape == 'dynamic'
+                else TotoForecastGraph(shape))
         if continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
             from .stepping import TotoStepper
