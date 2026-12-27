@@ -2,6 +2,7 @@
 
 import os
 from contextlib import contextmanager
+from dataclasses import replace
 
 import torch
 import timesfm
@@ -23,6 +24,9 @@ class TimesFMRuntime:
     eager_patch_statistics = False
     flip_layout = 'split-linear'
     _split_linear_rows = None
+    # Set by the worker when VTSFM_FUSE_CONTEXTS=1: fused requests of any shape use
+    # the split-linear layout, not only the geometries in _SPLIT_LINEAR_SHAPES.
+    split_linear_any_shape = False
 
     def __init__(self, config):
         execution = execution_mode()
@@ -95,7 +99,7 @@ class TimesFMRuntime:
             raise ValueError('Batch key does not match the TimesFM checkpoint')
         capabilities = TIMESFM25.execution_capabilities
         capabilities.validate_key(key)
-        if batch.requests[0].capabilities != capabilities:
+        if batch.requests[0].capabilities not in (capabilities, replace(capabilities, supports_ragged_batching=True)):
             raise ValueError('Prepared batch must use the TimesFM execution capabilities')
         device = next(self.model.parameters()).device
         if batch.requests[0].context.device != device:
@@ -103,13 +107,17 @@ class TimesFMRuntime:
 
         # Extra padding changes normalization even when masked. Keep the
         # history width that each row would have in a separate forecast.
-        length = batch.requests[0].context_lengths[0]
-        if any(n != length for request in batch.requests for n in request.context_lengths):
-            raise ValueError('Prepared TimesFM batches require equal history lengths')
-        context = torch.cat([request.context[:, -length:] for request in batch.requests])
-        observed = torch.cat([request.observed_mask[:, -length:] for request in batch.requests])
-        if not (observed & torch.isfinite(context)).all():
-            raise ValueError('Prepared TimesFM histories must be finite and fully observed after left padding')
+        lengths = [n for request in batch.requests for n in request.context_lengths]
+        length = lengths[0]
+        if all(n == length for n in lengths):
+            context = torch.cat([request.context[:, -length:] for request in batch.requests])
+            observed = torch.cat([request.observed_mask[:, -length:] for request in batch.requests])
+            if not (observed & torch.isfinite(context)).all():
+                raise ValueError('Prepared TimesFM histories must be finite and fully observed after left padding')
+        else:
+            if getattr(self, 'fixed_forecast', None) is not None or getattr(self, 'positioned_forecast', None) is not None:
+                raise ValueError('TimesFM fixed or positioned forecasts require equal history lengths')
+            context, observed = self._patch_padded(batch, lengths)
         request_rows = tuple(request.context.shape[0] for request in batch.requests)
         policy = getattr(self, 'fixed_forecast', None)
         quantiles = None
@@ -120,6 +128,23 @@ class TimesFMRuntime:
         return ExecutionResult(batch, torch.stack([
             quantiles[:, FORECAST_SETTINGS.quantiles.index(level)] for level in key.quantile_levels
         ], dim=1))
+
+    def _patch_padded(self, batch, lengths):
+        # Unequal histories share a call only when each pads to the same number of
+        # patches alone. _normalize() then builds the same zero-padded values, mask
+        # and statistics for every row as a separate forecast would.
+        width = batch.requests[0].context.shape[1]
+        patch = self.model.p
+        if any(request.context.shape[1] != width for request in batch.requests) or any(
+                -(-n // patch) != -(-width // patch) for n in lengths):
+            raise ValueError('Prepared TimesFM histories of unequal length must pad to the same patch count')
+        context = torch.cat([request.context for request in batch.requests])
+        observed = torch.cat([request.observed_mask for request in batch.requests])
+        expected = (torch.arange(width, device=context.device)
+                    >= width - torch.tensor(lengths, device=context.device).unsqueeze(-1))
+        if not torch.equal(observed, expected) or not torch.isfinite(context[observed]).all():
+            raise ValueError('Prepared TimesFM histories must be finite and observed only after left padding')
+        return context, observed
 
     def _decode_quantiles(self, context, padding, horizon):
         if (self.eager_patch_statistics and self._split_linear_rows.get()
@@ -156,7 +181,9 @@ class TimesFMRuntime:
         if positioned is not None:
             return positioned.run(context, observed, horizon, request_rows=request_rows)
         rows = request_rows or (context.shape[0],)
-        if self.flip_layout == 'split-linear' and _supports_split_linear(context, observed, horizon, request_rows):
+        if self.flip_layout == 'split-linear' and (
+                (self.split_linear_any_shape and _supports_fused_any_shape(context, request_rows))
+                or _supports_split_linear(context, observed, horizon, request_rows)):
             with self.split_linear(rows):
                 return self._forecast_body(context, observed, horizon)
         # Unqualified inputs use the native two calls per independent request.
@@ -213,6 +240,23 @@ _SPLIT_LINEAR_SHAPES = frozenset({
     (1, 128, 17), (2, 128, 32), (7, 128, 32),
     (1, 2048, 1024), (16, 2048, 800), (16, 8192, 1024),
 })
+
+
+# GPUs allowed to run fused split-linear forecasts at any geometry. 8.0 (A100) is the
+# reference GPU this path was written for; its native trace-shape probe
+# (benchmarks/timesfm_trace_probe.py) is still pending in #155. 8.6 (RTX A6000) and
+# 8.9 (L40S) matched official TimesFM run one series at a time within 1e-4 on that
+# probe (Insomnia, max difference 3.8e-6 and 3.1e-6). Add a capability only after
+# the probe passes on it.
+FUSED_ANY_SHAPE_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
+
+
+def _supports_fused_any_shape(context, request_rows):
+    # Opt-in (VTSFM_FUSE_CONTEXTS=1): several fused requests at any geometry in FP32
+    # on a probed GPU. A lone request keeps the listed geometries below.
+    return (request_rows is not None and len(request_rows) > 1
+            and context.is_cuda and context.dtype == torch.float32
+            and torch.cuda.get_device_capability(context.device) in FUSED_ANY_SHAPE_CAPABILITIES)
 
 
 def _supports_split_linear(context, observed, horizon, request_rows=None):

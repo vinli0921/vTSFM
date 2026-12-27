@@ -102,7 +102,7 @@ and TF32 forecasts drift
 the worker also sets strict FP32 matmuls itself after loading the model, so it
 cannot inherit TF32 from the process.
 
-Experimental: `VTSFM_FUSE_CONTEXTS=1` (Toto only) lets requests whose
+Experimental: `VTSFM_FUSE_CONTEXTS=1` (Toto and TimesFM) lets requests whose
 history widths round up to the same power of two share a call, including
 requests with unequal lengths. Shorter histories get masked NaN padding on
 the left up to the widest member, the same treatment a single ragged
@@ -111,6 +111,18 @@ short members pay more compute per call. Admission still charges each
 request at its own width. The padded inputs stay within `max_forward_bytes`,
 because startup requires room for a maximum-size request in every slot.
 Like horizon fusion, this option requires FP32 with TF32 disabled.
+
+TimesFM (experimental; native probe passed on an Insomnia L40S and RTX A6000, A100 probe
+pending in [#155](https://github.com/vinli0921/vTSFM/issues/155)) shares a call only between
+histories that pad to the same number of 32-point input patches. TimesFM
+normalizes each history after left-padding it with masked zeros to the next
+patch, so a shorter member padded to the widest member gets the same values,
+mask and statistics as it would alone; wider buckets would change them. With
+this option, fused TimesFM requests use the split-linear layout at any
+geometry on the GPUs in `FUSED_ANY_SHAPE_CAPABILITIES` (the A100, and the L40S
+and RTX A6000 after their probes passed), not
+only the shapes listed in the runtime, so requests
+with different trace-sized shapes can share one decode.
 
 The fusion limit applies to the rows in a shared call. A request with
 unequal lengths or more rows than the fusion limit runs alone if it passes
