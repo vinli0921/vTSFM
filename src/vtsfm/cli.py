@@ -30,7 +30,7 @@ from vtsfm.adapters.toto2.spec import (
 )
 from vtsfm.adapters.timesfm25.graph_config import (
     DYNAMIC_FORECAST_MODE, FORECAST_GRAPH_SHAPE, FORECAST_MODE_ENV, FORECAST_MODES, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE,
-    resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
+    dynamic_graph_warm_layouts as timesfm_warm_layouts, resolve_fixed_forecast_shape, validate_fixed_forecast_admission, validate_fixed_forecast_execution,
 )
 from vtsfm.adapters.timesfm25.patch_statistics_config import EAGER_PATCH_STATS_ENV, validate_eager_patch_stats
 from vtsfm.adapters.toto2.graph_config import (
@@ -290,6 +290,9 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
         forecast_cost = resolve_cost(selected)
         if timesfm_forecast_mode is not None and not timesfm_dynamic:
             validate_fixed_forecast_admission(limits, fixed_shape)
+        if selected.name == 'timesfm25':
+            # An invalid startup capture list fails here, before vLLM starts.
+            timesfm_warm_layouts(limits, environment)
         limits.validate_launch(slots, forecast_cost(
             limits.max_request_rows, limits.max_context, limits.max_horizon))
         # Resolve a file once so frontend/worker see the exact same policy.

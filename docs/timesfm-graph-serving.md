@@ -104,6 +104,25 @@ owners, runs eagerly and is retried after the usual eager calls; only a
 capture that runs out of memory keeps its layout eager for the life of the
 server.
 
+To avoid capturing inside the first requests, `VTSFM_TIMESFM_FORECAST_GRAPH_WARM`
+lists layouts to capture before the worker is ready, for example
+`1x512x128,1+1x512x128,4x2048x256`: the rows of each request in the call joined
+by `+`, then the context on the 32-point patch grid (at most 8192) and the
+horizon on the 128-point block grid (at most 1024). The snapshot's
+`replays_by_layout` uses the same form, most used first, so the layouts of one
+run can seed the next launch. A layout has at most 16 rows, and one-row requests
+appear only in groups of 1, 2, 4, 8 or 16, because serving rounds other groups
+up and they would never replay. The list needs dense-dynamic mode, may not repeat
+a layout or exceed the graph limit, and the smallest request that maps to each
+layout (context 31 points and horizon 127 points shorter) must pass this
+server's admission limits; an invalid list fails at launch. Startup captures use
+the request capture path with a zero example and three warmups. Below 2 GiB
+free a layout is skipped and may be captured later; a capture that runs out of
+memory marks its layout failed; any other error releases every owner and fails
+the launch. The snapshot reports `startup_captures` and `startup_seconds`.
+Afterwards they are ordinary cache entries: the first listed layout is the
+least recently used.
+
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device
 headroom for owner setup. This is separate from numerical transport admission

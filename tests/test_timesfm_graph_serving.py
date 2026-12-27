@@ -97,8 +97,8 @@ def _dynamic_router(monkeypatch, limit, clock=None, free=8 * 1024**3):
 
     class Owner:
         def __init__(self, runtime, example, horizon, *, backend, capture, warmups, request_rows, stream=None):
-            assert (backend, capture, warmups) == ('dense', True, 1)
-            self.stream = stream
+            assert (backend, capture) == ('dense', True) and warmups in (1, 3)
+            self.stream, self.warmups = stream, warmups
             if example.shape[1] == 96:
                 raise torch.OutOfMemoryError('capture')
             assert torch.isfinite(example).all()
@@ -278,3 +278,94 @@ def test_dynamic_forecast_shares_owners_across_nearby_layouts(monkeypatch):
     router.try_forecast(context, 128, request_rows=(1, 1, 1), observed=observed)
     assert torch.isnan(seen[-1][1, :5]).all() and torch.isfinite(seen[-1][[0, 2, 3]]).all()
     torch.testing.assert_close(seen[-1][3], context[0])
+
+
+def _startup(router):
+    from types import SimpleNamespace
+
+    router._capture_startup_layouts(SimpleNamespace(device=torch.device('cpu'), dtype=torch.float32))
+
+
+def test_dynamic_forecast_captures_the_startup_list_before_the_first_call(monkeypatch):
+    from vtsfm.adapters.timesfm25.graph_serving import DynamicFixedForecast
+
+    router, built = _dynamic_router(monkeypatch, limit=3)
+    router.warm_layouts = (((1,), 512, 128), ((1, 1), 512, 128), ((3,), 64, 256))
+    _startup(router)
+    assert built == [((1,), 512, 128), ((1, 1), 512, 128), ((3,), 64, 256)]
+    assert all(owner.warmups == 3 for owner in router.owners.values())
+    # The first request on a listed layout replays: two one-row requests, and a shorter history and horizon.
+    assert router.try_forecast(torch.ones(2, 500), 100, request_rows=(1, 1)) is not None
+    assert router.try_forecast(torch.ones(3, 40), 200) is not None
+    snapshot = router.snapshot()
+    assert (snapshot['startup_captures'], snapshot['capture_attempts'], snapshot['graph_replays']) == (3, 3, 2)
+    assert list(snapshot['replays_by_layout'].items())[:2] == [('1+1x512x128', 1), ('3x64x256', 1)]
+    assert snapshot['replays_by_layout']['1x512x128'] == 0 and snapshot['startup_seconds'] >= 0
+    with pytest.raises(ValueError, match='exceed the graph limit 1'):
+        DynamicFixedForecast(1, warm_layouts=router.warm_layouts)
+
+
+def test_dynamic_forecast_startup_list_skips_low_memory_and_out_of_memory(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=4)
+    # Width 96 runs out of memory in the stub: that layout stays eager for good; the others are captured.
+    router.warm_layouts = (((1,), 64, 128), ((1,), 96, 128), ((1,), 128, 128))
+    _startup(router)
+    assert list(router.owners) == [((1,), 64, 128), ((1,), 128, 128)] and ((1,), 96, 128) in router.failed
+    assert len(router.created) == 2 and not router.free_streams
+    # The list order is the LRU order: the first listed layout is evicted first.
+    for width in (160, 192, 224):
+        for _ in range(3):
+            router.try_forecast(torch.ones(1, width), 128)
+    assert ((1,), 64, 128) not in router.owners and ((1,), 128, 128) in router.owners
+
+    low, built = _dynamic_router(monkeypatch, limit=2, free=1024**3)
+    low.warm_layouts = (((1,), 64, 128),)
+    _startup(low)
+    snapshot = low.snapshot()
+    assert not built and (snapshot['startup_captures'], snapshot['low_memory_skips'], snapshot['failed_captures']) == (0, 1, 0)
+
+
+def test_dynamic_forecast_startup_failure_releases_every_owner(monkeypatch):
+    router, built = _dynamic_router(monkeypatch, limit=3)
+    original = router.owner_type
+
+    def failing(runtime, example, horizon, **kwargs):
+        if example.shape[1] == 128:
+            raise RuntimeError('capture broke')
+        return original(runtime, example, horizon, **kwargs)
+
+    router.owner_type = failing
+    router.warm_layouts = (((1,), 64, 128), ((1,), 128, 128))
+    with pytest.raises(RuntimeError, match='capture broke'):
+        _startup(router)
+    assert not router.owners and router.runtime is None
+    assert sorted(map(id, router.free_streams)) == sorted(map(id, router.created))
+
+
+def test_dynamic_warm_layouts_are_checked_at_launch():
+    from dataclasses import replace
+    from vtsfm.adapters.timesfm25.admission import DEFAULT_LIMITS
+    from vtsfm.adapters.timesfm25.graph_config import dynamic_graph_warm_layouts
+
+    env = {'VTSFM_TIMESFM_FORECAST_MODE': 'dense-dynamic'}
+    parse = lambda value, limits=DEFAULT_LIMITS, **extra: dynamic_graph_warm_layouts(
+        limits, {**env, 'VTSFM_TIMESFM_FORECAST_GRAPH_WARM': value, **extra})
+    assert dynamic_graph_warm_layouts(DEFAULT_LIMITS, env) == ()
+    assert parse(' 1x512x128, 1+1x512x128,4x2048x256 ') == (
+        ((1,), 512, 128), ((1, 1), 512, 128), ((4,), 2048, 256))
+    for value, message in (('1x500x128', 'multiple of 32'), ('1x8224x128', 'at most 8192'),
+                           ('1x512x100', 'multiple of 128'), ('1x512x1152', 'at most 1024'),
+                           ('9+8x512x128', 'more than 16 rows'), ('1+1+1x512x128', 'groups of 1, 2, 4, 8 or 16'),
+                           ('1x512', 'ROWS'), ('0x512x128', 'ROWS'), ('1+x512x128', 'ROWS'),
+                           ('1x512x128,1x512x128', 'twice')):
+        with pytest.raises(ValueError, match=message):
+            parse(value)
+    with pytest.raises(ValueError, match='more than the graph limit 1'):
+        parse('1x512x128,2x512x128', VTSFM_TIMESFM_FORECAST_GRAPH_LIMIT='1')
+    with pytest.raises(ValueError, match='requires VTSFM_TIMESFM_FORECAST_MODE=dense-dynamic'):
+        dynamic_graph_warm_layouts(DEFAULT_LIMITS, {'VTSFM_TIMESFM_FORECAST_GRAPH_WARM': '1x512x128'})
+    # Admission uses the smallest request that maps to the layout: context 2049 and horizon 129 here.
+    tight = replace(DEFAULT_LIMITS, max_context=2049, max_horizon=129)
+    assert parse('1x2080x256', tight) == (((1,), 2080, 256),)
+    with pytest.raises(ValueError, match='admission limits'):
+        parse('1x2112x256', tight)

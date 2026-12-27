@@ -9,7 +9,7 @@ import torch
 from .graph_config import (
     DYNAMIC_FORECAST_MODE, DYNAMIC_GRAPH_BUSY_HITS, DYNAMIC_GRAPH_FREE_BYTES, DYNAMIC_GRAPH_HITS,
     DYNAMIC_GRAPH_IDLE_SECONDS, DYNAMIC_GRAPH_LIMIT, DYNAMIC_GRAPH_MAX_SHAPE, FORECAST_GRAPH_SHAPE,
-    FUSED_GRAPH_SHAPE,
+    FUSED_GRAPH_SHAPE, format_layout,
 )
 
 
@@ -152,8 +152,12 @@ class DynamicFixedForecast:
 
     dynamic = True
 
-    def __init__(self, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, owner_type=None):
+    def __init__(self, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, owner_type=None, warm_layouts=()):
         self.mode, self.shape, self.limit, self.clock = DYNAMIC_FORECAST_MODE, None, limit, clock
+        # Layouts to capture in warm(), in order, so the first listed is the least recently used.
+        self.warm_layouts = tuple(warm_layouts)
+        if len(self.warm_layouts) > limit:
+            raise ValueError(f'{len(self.warm_layouts)} startup layouts exceed the graph limit {limit}')
         # Tests replace the owner; the default imports the model package on first capture.
         self.owner_type = owner_type
         self.runtime = self.last_finished = None
@@ -163,14 +167,49 @@ class DynamicFixedForecast:
         self.owners, self.hits, self.failed = {}, {}, set()
         self.calls = self.fallbacks = self.capture_attempts = self.graph_replays = 0
         self.evictions = self.deferred = self.low_memory_skips = 0
-        self.capture_seconds = 0.
+        self.capture_seconds = self.startup_seconds = 0.
+        self.startup_captures = 0
+        # Replays per layout key, kept after eviction.
+        self.replays = {}
         self.lock = threading.Lock()
 
     @torch.inference_mode()
     def warm(self, runtime):
         with self.lock:
-            _prepare_fp32(runtime)
+            parameter = _prepare_fp32(runtime)
             self.runtime = runtime
+            if self.warm_layouts:
+                self._capture_startup_layouts(parameter)
+
+    def _capture_startup_layouts(self, parameter):
+        """Capture the listed layouts before the worker is ready; see DYNAMIC_GRAPH_WARM_ENV."""
+        started = perf_counter()
+        try:
+            for key in self.warm_layouts:
+                if torch.cuda.mem_get_info(parameter.device)[0] < DYNAMIC_GRAPH_FREE_BYTES:
+                    # Too little free memory: the layout runs eagerly and may be captured later.
+                    self.low_memory_skips += 1
+                    continue
+                partition, width, _ = key
+                example = torch.zeros((sum(partition), width), dtype=parameter.dtype, device=parameter.device)
+                # No eager call has settled this layout's allocations yet, so use three warmups.
+                owner = self._capture(key, example, warmups=3)
+                if owner is None:
+                    # The capture ran out of memory: keep this layout eager for good.
+                    self.failed.add(key)
+                    continue
+                self.owners[key] = owner
+                self.replays.setdefault(key, 0)
+                self.startup_captures += 1
+        except BaseException:
+            # Any other error fails the launch with nothing left resident.
+            owners, self.owners = self.owners, {}
+            for owner in owners.values():
+                self._close_owner(owner)
+            self.runtime = None
+            raise
+        finally:
+            self.startup_seconds = perf_counter() - started
 
     def _owner(self, key, context):
         """Return the owner for this layout, or None while it should run eagerly."""
@@ -206,7 +245,7 @@ class DynamicFixedForecast:
         self.owners[key] = owner
         return owner
 
-    def _capture(self, key, context):
+    def _capture(self, key, context, warmups=1):
         if self.owner_type is None:
             from .full_graph import FixedForecast
 
@@ -216,12 +255,12 @@ class DynamicFixedForecast:
         started = perf_counter()
         stream = self._take_stream(context.device)
         try:
-            # The layout already ran eagerly, so one pass on the capture stream
-            # settles its allocations, including this stream's cuBLAS workspace.
-            # The capture delays this request.
+            # A layout that already ran eagerly needs one pass on the capture stream to
+            # settle its allocations, including this stream's cuBLAS workspace.
+            # A capture while serving delays this request.
             # The owner needs a finite example; replays then carry the left padding as NaN.
             return self.owner_type(self.runtime, torch.nan_to_num(context), horizon, backend='dense',
-                                   capture=True, warmups=1, request_rows=partition, stream=stream)
+                                   capture=True, warmups=warmups, request_rows=partition, stream=stream)
         except torch.OutOfMemoryError:
             # Keep serving this layout eagerly instead of failing the request.
             # A failed owner has already synchronized and closed its partial setup.
@@ -281,13 +320,15 @@ class DynamicFixedForecast:
                 context = torch.cat((context, context[:1].expand(graph_rows - rows, -1)))
                 partition = (1,) * graph_rows
             context = context.contiguous()
-            owner = self._owner((partition, graph_width, graph_horizon), context)
+            key = (partition, graph_width, graph_horizon)
+            owner = self._owner(key, context)
             if owner is None:
                 self.fallbacks += 1
                 return None
             before = owner.replay_count
             output = owner.run(context, prevalidated=True)
             self.graph_replays += owner.replay_count - before
+            self.replays[key] = self.replays.get(key, 0) + owner.replay_count - before
             self.calls += 1
             self.last_finished = self.clock()
             if graph_rows > rows or graph_horizon > horizon:
@@ -303,11 +344,16 @@ class DynamicFixedForecast:
         with self.lock:
             return {'mode': self.mode, 'shape': None, 'calls': self.calls, 'fallbacks': self.fallbacks,
                     'graph_replays': self.graph_replays, 'capture_attempts': self.capture_attempts,
-                    'setup': {'capture_seconds': self.capture_seconds}, 'fixed_pool_bytes': 0,
+                    'setup': {'capture_seconds': self.capture_seconds, 'startup_seconds': self.startup_seconds},
+                    'fixed_pool_bytes': 0,
                     'leased_cache_bytes': 0, 'dynamic': True, 'resident_graphs': len(self.owners),
                     'evictions': self.evictions, 'failed_captures': len(self.failed),
                     'deferred_captures': self.deferred,
-                    'low_memory_skips': self.low_memory_skips, 'private_streams': self.streams_created}
+                    'low_memory_skips': self.low_memory_skips, 'private_streams': self.streams_created,
+                    'startup_captures': self.startup_captures, 'startup_seconds': self.startup_seconds,
+                    # Most used first, in the form VTSFM_TIMESFM_FORECAST_GRAPH_WARM accepts.
+                    'replays_by_layout': {format_layout(key): count for key, count in sorted(
+                        self.replays.items(), key=lambda item: -item[1])}}
 
     def close(self):
         with self.lock:

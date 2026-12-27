@@ -9,7 +9,7 @@ from .runtime import TimesFMRuntime
 from .spec import FORECAST_SETTINGS, TIMESFM25
 from .admission import forecast_cost
 from .graph_config import (
-    DYNAMIC_FORECAST_MODE, FORECAST_MODE_ENV, FORECAST_MODES, dynamic_graph_limit, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE, resolve_fixed_forecast_shape,
+    DYNAMIC_FORECAST_MODE, FORECAST_MODE_ENV, FORECAST_MODES, dynamic_graph_limit, dynamic_graph_warm_layouts, FORECAST_SHAPE_ENV, FUSED_GRAPH_SHAPE, resolve_fixed_forecast_shape,
     validate_fixed_forecast_admission,
 )
 from vtsfm.stepping import CONTINUOUS_ENV, validate_block_configuration
@@ -51,7 +51,9 @@ class VTSFMTimesFMForForecasting(ForecastModel):
             from .graph_serving import DynamicFixedForecast, ServingFixedForecast
 
             if dynamic:
-                self.runtime.fixed_forecast = DynamicFixedForecast(dynamic_graph_limit(os.environ))
+                self.runtime.fixed_forecast = DynamicFixedForecast(
+                    dynamic_graph_limit(os.environ),
+                    warm_layouts=dynamic_graph_warm_layouts(self.forecast_limits, os.environ))
             else:
                 if self.forecast_batch_rows and shape != FUSED_GRAPH_SHAPE:
                     raise ValueError('TimesFM forecast mode requires whole forecasts in one slot')

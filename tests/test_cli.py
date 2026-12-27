@@ -1036,6 +1036,22 @@ def test_moirai_fused_graph_admits_singletons_and_checks_full_call(monkeypatch, 
             build_vllm_command(adapter='moirai2', forecast_limits=policy)
 
 
+def test_timesfm_startup_graph_list_is_checked_before_vllm_starts(monkeypatch):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv('VTSFM_TIMESFM_FORECAST_GRAPH_WARM', '1x512x128,1+1x512x128')
+    command, environment = build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-dynamic',
+                                              max_num_seqs=4, forecast_batch_rows=4)
+    assert environment['VTSFM_TIMESFM_FORECAST_GRAPH_WARM'] == '1x512x128,1+1x512x128'
+    monkeypatch.setenv('VTSFM_TIMESFM_FORECAST_GRAPH_WARM', '1+1+1x512x128')
+    with pytest.raises(ValueError, match='groups of 1, 2, 4, 8 or 16'):
+        build_vllm_command(adapter='timesfm25', timesfm_forecast_mode='dense-dynamic',
+                           max_num_seqs=4, forecast_batch_rows=4)
+    monkeypatch.setenv('VTSFM_TIMESFM_FORECAST_GRAPH_WARM', '1x512x128')
+    with pytest.raises(ValueError, match='requires VTSFM_TIMESFM_FORECAST_MODE=dense-dynamic'):
+        build_vllm_command(adapter='timesfm25')
+
+
 def test_timesfm_dynamic_forecast_mode_keeps_slots_and_takes_no_shape():
     from vtsfm.cli import build_vllm_command
 
