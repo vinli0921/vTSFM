@@ -406,3 +406,20 @@ def test_bf16_attention_wrapper_is_instance_local_and_survives_deepcopy():
         candidate.variate.weight.fill_(3)
     assert candidate.variate(torch.tensor(1.)).item() == 7
     assert model.variate(torch.tensor(1.)).item() == 3
+
+
+def test_admission_evidence_labels_the_precision_the_server_actually_runs(monkeypatch):
+    from test_model_admission import _check_matching_precision, _precision_label
+
+    # TF32 requested for both sides: the label follows the server, not the parent's TF32 variable.
+    monkeypatch.delenv('NVIDIA_TF32_OVERRIDE', raising=False)
+    monkeypatch.setenv('VTSFM_TEST_PRECISION', 'tf32')
+    served = {'VTSFM_PRECISION': 'tf32', 'NVIDIA_TF32_OVERRIDE': '1'}
+    assert _precision_label(served) == 'eager TF32, TF32 enabled'
+    _check_matching_precision(served)
+    # The server would run TF32 while the native reference runs FP32.
+    monkeypatch.setenv('VTSFM_TEST_PRECISION', 'fp32')
+    with pytest.raises(AssertionError, match='native reference uses FP32'):
+        _check_matching_precision(served)
+    assert _precision_label({'NVIDIA_TF32_OVERRIDE': '0'}) == 'eager FP32, TF32 disabled'
+    _check_matching_precision({'NVIDIA_TF32_OVERRIDE': '0'})

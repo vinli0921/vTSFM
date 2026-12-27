@@ -81,7 +81,7 @@ work or row limit can also reject a request within the context and horizon limit
 ## Wider eager FP32 profile
 
 The wider profile applies to whole-forecast serving in eager FP32 with TF32
-disabled. Forecast-block scheduling, including CUDA Graph replay of blocks,
+disabled. [BF16 and TF32 did not qualify](#bf16-and-tf32-at-the-wider-limits--december-20-2026). Forecast-block scheduling, including CUDA Graph replay of blocks,
 uses each adapter's [default ceilings](#default-envelope). Block launches
 can tighten those limits with `--forecast-limits`.
 
@@ -505,6 +505,94 @@ routing passed at the existing tolerances.
 The benchmark sources, raw samples, GPU and package metadata, request
 traces and cleanup records were retained under `results/issue86/` on the
 reference A100 host.
+
+### BF16 and TF32 at the wider limits — December 20, 2026
+
+[#100](https://github.com/vinli0921/vTSFM/issues/100) asked whether the wider
+Toto and Moirai profile also holds in native BF16 or with TF32 matmuls. The runs
+used the same A100-SXM4-40GB, driver 595.91.07, vLLM 0.33.0 V1 and Torch
+2.14.0+cu130. No reduced precision qualified, so the wider ceiling stays eager
+FP32 only.
+
+The admission suite ran at the 16-slot limits. The gate is `rtol=atol=1e-4`
+between a fused forecast and the same request served alone.
+
+| Adapter | FP32 | TF32 | BF16 |
+| --- | --- | --- | --- |
+| Toto | passed | failed, 6.5e-4 at 16 fused rows | failed, 3.0e-2 at 2 fused rows |
+| Moirai | passed | passed | failed, 3.0e-3 at 2 fused rows |
+
+Toto fails in the same way at the default four-slot limits. The Moirai BF16
+failure comes from a test that always uses four slots.
+
+Moirai TF32 passed the synthetic suite but failed the replay of sensor data
+below. 1,822 of 3,000 single-series forecasts missed the native TF32 reference
+at four slots, and 1,822 of 3,000 missed it at sixteen. Requests served alone
+matched the reference exactly. The share of failures rose with the offered
+rate, from 11% at 10 req/s to over 99% at 160 req/s. Errors reached at least 8.9e-3. The
+comparison stops at the first value outside the gate, so the largest error may
+be higher.
+
+In the mixed replay, 528 of 2,400 forecasts missed the TF32 reference at four
+slots and 604 of 2,400 at sixteen, with errors of at least 1.7e-4. All of them
+were the two C512 shapes, which can fuse with each other.
+[#145](https://github.com/vinli0921/vTSFM/issues/145) tracks the drift.
+
+Peak memory at 16 slots matched the November 24 values. Each entry is the same
+across three waves of 16 maximum-shape requests.
+
+| Adapter / precision | Torch allocated (GiB) | Torch reserved (GiB) | NVML device (GiB) |
+| --- | ---: | ---: | ---: |
+| Toto / FP32 | 2.472 | 3.012 | 4.040 |
+| Moirai / FP32 | 3.602 | 4.105 | 5.133 |
+| Moirai / TF32 | 3.602 | 4.105 | 5.133 |
+
+#### Moirai FP32 offered load
+
+This replay sent 200 open-loop Poisson arrivals per rate in each of three
+rounds, with upstream attention and alternating server order. Single-series
+traffic used four Chiller 6 B1/C2048/H96 windows. Mixed traffic used the
+[#53](https://github.com/vinli0921/vTSFM/issues/53) request shapes on MetroPT
+data. All 10,800 forecasts matched the native reference. The table shows the mean
+served rate and the worst round's p99, measured from scheduled arrival.
+
+| Workload | Offered req/s | Four slots req/s | Sixteen slots req/s | Four slots p99 (ms) | Sixteen slots p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single series | 10 | 9.66 | 9.66 | 92 | 92 |
+| Single series | 20 | 19.26 | 19.26 | 95 | 93 |
+| Single series | 40 | 38.20 | 38.25 | 111 | 104 |
+| Single series | 80 | 74.88 | 75.51 | 162 | 115 |
+| Single series | 160 | 89.01 | 144.65 | 994 | 181 |
+| Mixed | 10 | 9.63 | 9.63 | 188 | 186 |
+| Mixed | 20 | 19.08 | 19.09 | 399 | 449 |
+| Mixed | 30 | 24.81 | 25.73 | 1,550 | 1,709 |
+| Mixed | 40 | 24.78 | 25.82 | 3,171 | 3,110 |
+
+At 160 req/s of single-series traffic, only sixteen slots met p99 ≤ 500 ms.
+Mixed traffic gained little, and both settings missed that target from
+30 req/s.
+
+To reproduce the FP32 replay, use the Moirai environment on an idle GPU.
+`$fixture` is the prepared AssetOpsBench directory. Drop `--mixed-w3` and use
+`--rates 10 20 40 80 160` for the single-series workload.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/tests:$PWD"
+python=.venv-moirai2/bin/python
+"$python" -m benchmarks.engines.workloads --adapter moirai2 --mixed-w3 \
+  --chiller-file "$fixture/source/chiller_6.json" --data-dir "$fixture" \
+  --out results/issue100-cases-mixed.json
+"$python" -m benchmarks.engines.run --adapter moirai2 \
+  --cases results/issue100-cases-mixed.json --output results/issue100-mixed-fp32 \
+  --engines vtsfm-whole vtsfm-whole-wide --workloads w3 \
+  --rates 10 20 30 40 --rounds 3 --requests 200
+```
+
+The launcher rejects the wider limits in BF16 and TF32. The reduced-precision
+admission runs used commit `1cfb4d2` and the TF32 replay used `7657ef8`, which
+allowed them. On this revision, the default slots reproduce the TF32 drift with
+`--engines vtsfm-whole --precision tf32`. Raw records are under
+`~/loop100/runs/` on the reference A100 host.
 
 ### TimesFM whole-forecast slot qualification — November 24, 2026
 

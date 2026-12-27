@@ -132,3 +132,18 @@ def test_every_mode_is_checked_before_output_or_servers(monkeypatch, tmp_path, c
     assert checked == ['single', 'whole', 'continuous']
     assert 'continuous mode rejects these settings' in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_replay_cases_are_checked_against_custom_limits_before_output(monkeypatch, tmp_path, capsys):
+    import benchmarks.continuous as continuous
+
+    monkeypatch.setattr(continuous, '_cases', lambda *args: pytest.fail('cases built before validation'))
+    limits = tmp_path / 'limits.json'
+    limits.write_text('{"max_horizon": 512}')
+    output = tmp_path / 'out'
+    with pytest.raises(SystemExit):
+        continuous.main(['--adapter', 'toto2', '--data-dir', str(tmp_path), '--output', str(output),
+                         '--modes', 'single', '--forecast-limits', str(limits)])
+    error = capsys.readouterr().err
+    assert 'single mode rejects replay case b2-c128-h513' in error and 'horizon 513 exceeds limit 512' in error
+    assert not output.exists()
