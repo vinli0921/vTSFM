@@ -49,6 +49,26 @@ def adapter():
     return SELECTED
 
 
+def _effective_precision(environment):
+    """Return (precision, TF32 enabled) as a process started with this environment runs."""
+    precision = environment.get('VTSFM_PRECISION') or 'fp32'
+    return precision, precision == 'tf32' or environment.get('NVIDIA_TF32_OVERRIDE') == '1'
+
+
+def _precision_label(environment):
+    precision, tf32 = _effective_precision(environment)
+    return f'eager {precision.upper()}, TF32 {"enabled" if tf32 else "disabled"}'
+
+
+def _check_matching_precision(environment):
+    # The native reference runs at VTSFM_TEST_PRECISION in a child_environment().
+    native = os.environ.get('VTSFM_TEST_PRECISION') or 'fp32'
+    served = _effective_precision(environment)
+    if served != (native, native == 'tf32'):
+        raise AssertionError(f'Serving runs as {_precision_label(environment)} but the native reference '
+                             f'uses {native.upper()}; set VTSFM_PRECISION and VTSFM_TEST_PRECISION together')
+
+
 def _policy(adapter):
     from vtsfm.adapters import get_adapter
     from vtsfm.admission import resolve_adapter_limits, resolve_cost
@@ -205,12 +225,13 @@ def _server(directory, monitor, adapter, *, limits=None):
                 'OMP_NUM_THREADS', 'PYTHONUNBUFFERED', 'PYTHONPATH'):
         environment[key] = child_env[key]
     environment['VTSFM_FORECAST_BATCH_TRACE'] = str(execution_trace)
+    _check_matching_precision(environment)
     selected = get_adapter(adapter)
     save_json(directory / 'launch.json', {
         'command': command, 'adapter': adapter,
         'limits': json.loads(environment['VTSFM_FORECAST_LIMITS']),
         'model_id': selected.model_id, 'model_revision': selected.model_revision,
-        'precision': 'eager FP32, TF32 disabled',
+        'precision': _precision_label(environment),
         'attention': os.environ.get('VTSFM_MOIRAI_ATTENTION', 'upstream'),
     })
     label = f'{adapter}-admission-server'
@@ -222,7 +243,7 @@ def _server(directory, monitor, adapter, *, limits=None):
         worker_config = _rpc(control, url, 'bench_memory_config')
         ensure_worker_gpu(worker_config, monitor.uuid)
         save_json(directory / 'worker-config.json', worker_config)
-        yield {'url': url, 'control': control, 'child': child,
+        yield {'url': url, 'control': control, 'child': child, 'precision': _precision_label(environment),
                'log': directory / f'{label}.log', 'model': selected.model_id,
                'execution_trace': execution_trace, 'worker_trace': worker_trace}
     monitor.wait_idle()
@@ -401,7 +422,7 @@ def test_real_model_default_envelope_repeated_maximum_memory(adapter, gpu, tmp_p
         'packages': {name: importlib.metadata.version(name) for name in packages},
         'source_sha256': {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in sources},
-        'precision': 'eager FP32, TF32 disabled',
+        'precision': None,  # Set from the launched server's environment below.
         'attention': os.environ.get('VTSFM_MOIRAI_ATTENTION', 'upstream'),
         'nvml_interval_seconds': .02, 'status': 'failed', 'profiles': [],
         'notes': ['NVML samples may miss brief peaks; allocator and device memory differ.',
@@ -418,6 +439,7 @@ def test_real_model_default_envelope_repeated_maximum_memory(adapter, gpu, tmp_p
         native = _native(tmp_path / 'native-fused-maximum', gpu, adapter, {'fused-maximum': fused})
         record['fused_native_reference'] = 'native-fused-maximum/native.json'
         with _server(tmp_path / 'default', gpu, adapter) as server:
+            record['precision'] = server['precision']
             url, model = server['url'], server['model']
             _post(url, model, 'warmup', small)
             expected, profile = _measure(server, gpu, lambda: _post(url, model, 'small-measured', small))
