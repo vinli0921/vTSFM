@@ -46,6 +46,8 @@ The frontend then selects each client's quantiles.
 ## Compatibility and capabilities
 
 `plan_batches()` groups consecutive requests with the same `BatchKey`.
+The serving worker first collects each step's requests by key, so
+interleaved shapes still reach the same plan.
 The key contains the adapter, checkpoint and revision, padded context length,
 horizon, quantiles, dtype and execution options. Each option has a unique
 name and a string value. The key sorts the pairs by name. For example,

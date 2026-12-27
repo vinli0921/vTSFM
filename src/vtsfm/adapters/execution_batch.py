@@ -13,8 +13,9 @@ from vtsfm.execution import PreparedBatch, PreparedRequest
 def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, limits=None, cost_for_shape=None):
     """Yield one [series, native quantiles, horizon] tensor per worker slot.
 
-    Only consecutive requests with full histories can share a call.
-    Keep a request separate if it exceeds the fusion limit.
+    Requests with full histories and the same shape can share a call, even
+    when other shapes are scheduled between them. Keep a request separate if
+    it exceeds the fusion limit. Ragged requests run alone, in slot order.
     """
     capabilities = spec.execution_capabilities
 
@@ -42,45 +43,52 @@ def execute_scheduled(runtime, spec, requests, max_rows, trace_path=None, *, lim
         trace('single', (request,))
         return values
 
-    for can_batch, run in groupby(requests, key=eligible):
-        if not can_batch:
-            for request in run:
-                yield single(request)
+    # Group compatible requests across the whole step, not only adjacent
+    # ones, so mixed traffic such as A B A B can share two calls instead of
+    # four. Each output still returns in worker slot order.
+    results = {}
+    by_id = {}
+    groups = {}
+    for request in requests:
+        if not eligible(request):
             continue
+        by_id[request.request_id] = request
+        # Use all native quantiles in the key. Each client can request a subset.
+        key = BatchKey(spec.name, spec.model_id, spec.model_revision,
+                       request.context.shape[1], request.horizon, capabilities.quantiles,
+                       execution_options=capabilities.execution_options)
+        groups.setdefault(key, []).append(
+            BatchRequest(request.request_id, key, (1,) * len(request.item_ids)))
 
-        by_id = {}
-        metadata = []
-        for request in run:
-            by_id[request.request_id] = request
-            # Use all native quantiles in the key. Each client can request a subset.
-            key = BatchKey(spec.name, spec.model_id, spec.model_revision,
-                           request.context.shape[1], request.horizon, capabilities.quantiles,
-                           execution_options=capabilities.execution_options)
-            metadata.append(BatchRequest(request.request_id, key, (1,) * len(request.item_ids)))
-
-        for key, compatible in groupby(metadata, key=lambda request: request.key):
-            row_cap = max_rows
-            if limits is not None:
-                cost = cost_for_shape(1, key.context_length, key.prediction_length)
-                row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))
-            for fits, group in groupby(compatible, key=lambda request: request.row_count <= row_cap):
-                if not fits:
-                    for request in group:
-                        yield single(by_id[request.request_id])
+    for key, compatible in groups.items():
+        row_cap = max_rows
+        if limits is not None:
+            cost = cost_for_shape(1, key.context_length, key.prediction_length)
+            row_cap = min(row_cap, limits.execution_row_cap(cost.work_units))
+        for fits, group in groupby(compatible, key=lambda request: request.row_count <= row_cap):
+            if not fits:
+                for request in group:
+                    results[request.request_id] = single(by_id[request.request_id])
+                continue
+            # The scheduler already limits requests per step. A second cap would
+            # split batches that fit the row and work limits (#75).
+            for plan in plan_batches(group, max_rows=row_cap, max_requests=len(requests)):
+                members = tuple(by_id[part.request_id] for part in plan.request_slices)
+                if len(members) == 1:
+                    results[members[0].request_id] = single(members[0])
                     continue
-                # The scheduler already limits requests per step. A second cap would
-                # split batches that fit the row and work limits (#75).
-                for plan in plan_batches(group, max_rows=row_cap, max_requests=len(requests)):
-                    members = tuple(by_id[part.request_id] for part in plan.request_slices)
-                    if len(members) == 1:
-                        yield single(members[0])
-                        continue
-                    prepared = tuple(PreparedRequest(
-                        BatchRequest(request.request_id, plan.key, (1,) * len(request.item_ids)),
-                        request.context, request.context_lengths,
-                        torch.ones_like(request.context, dtype=torch.bool), request.item_ids, capabilities,
-                    ) for request in members)
-                    outputs = runtime.execute(PreparedBatch(plan, prepared)).split()
-                    trace('batch', members)
-                    for request in members:
-                        yield outputs[request.request_id].values
+                prepared = tuple(PreparedRequest(
+                    BatchRequest(request.request_id, plan.key, (1,) * len(request.item_ids)),
+                    request.context, request.context_lengths,
+                    torch.ones_like(request.context, dtype=torch.bool), request.item_ids, capabilities,
+                ) for request in members)
+                outputs = runtime.execute(PreparedBatch(plan, prepared)).split()
+                trace('batch', members)
+                for request in members:
+                    results[request.request_id] = outputs[request.request_id].values
+
+    for request in requests:
+        if request.request_id in results:
+            yield results.pop(request.request_id)
+        else:
+            yield single(request)
