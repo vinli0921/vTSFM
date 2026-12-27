@@ -73,9 +73,10 @@ up to eight rows, run this command.
 ./scripts/serve.sh --adapter timesfm25 --max-num-seqs 4 --forecast-batch-rows 8 --port 8001
 ```
 
-All three adapters support whole-forecast batching. The worker looks for
-consecutive requests with the same context width, horizon and execution
-settings. Every row must fill the context width. Clients can request
+All three adapters support whole-forecast batching. The worker groups the
+scheduled requests that share a context width, horizon and execution
+settings, even when other shapes are scheduled between them, and returns
+each output in slot order. Every row must fill the context width. Clients can request
 different quantiles because the model computes all native channels.
 
 The fusion limit applies to the rows in a shared call. A request with

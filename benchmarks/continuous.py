@@ -302,6 +302,10 @@ def _drain_requests(url, path, timeout=30.):
         path.write_text(json.dumps(record, indent=2) + '\n')
 
 
+# Context, horizon and series of the four replay cases.
+CASE_SHAPES = ((128, 128, 1), (128, 513, 2), (512, 129, 1), (512, 1024, 2))
+
+
 def _cases(data_dir, count):
     # The fixture lacks complete future observations for 513 and 1,024 steps.
     # These cases measure serving performance only. They need no future labels.
@@ -311,8 +315,7 @@ def _cases(data_dir, count):
     series, observed, timestamps, provenance = _assetops_data(data_dir)
     origin = series.shape[1] - 1024
     cases = []
-    for index, (context, horizon, rows) in enumerate(((128, 128, 1), (128, 513, 2),
-                                                   (512, 129, 1), (512, 1024, 2))):
+    for index, (context, horizon, rows) in enumerate(CASE_SHAPES):
         if origin < context:
             raise ValueError('The prepared fixture is too short for replay contexts')
         inputs = [{'item_id': f'mp_1/{COLUMNS[row][0]}/origin-{origin}/row-{row}',
@@ -399,11 +402,22 @@ def main(argv=None):
             parser.error(str(error))
     # Check every selected mode before writing output or starting a server, so a
     # setting that only a later mode rejects cannot waste the earlier replays.
+    from vtsfm.adapters import get_adapter
+    from vtsfm.admission import resolve_adapter_limits, resolve_cost
+
+    spec = get_adapter(args.adapter)
     for mode in modes:
         try:
-            _launch_command(args, mode)
+            _, launch_environment = _launch_command(args, mode)
         except ValueError as error:
             parser.error(f'{mode} mode rejects these settings: {error}')
+        # Warmups send every case, so each must fit the limits that this server resolves.
+        limits = resolve_adapter_limits(spec, launch_environment)
+        for context, horizon, rows in CASE_SHAPES if limits is not None else ():
+            try:
+                limits.validate_request(resolve_cost(spec)(rows, context, horizon))
+            except ValueError as error:
+                parser.error(f'{mode} mode rejects replay case b{rows}-c{context}-h{horizon}: {error}')
     args.output = args.output.resolve()
     args.data_dir = args.data_dir.resolve()
     cases = _cases(args.data_dir, 4)
