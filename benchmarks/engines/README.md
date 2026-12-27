@@ -17,6 +17,7 @@ contains qualified results, replay settings, and evidence checksums.
 | W3 | W1 windows with fixed-count, seeded Poisson offers at 5, 10, 20, 40, 80 and 160 requests/s. Every repeat must complete all requests at p99 ≤500 ms to pass the SLO |
 | W4 | MetroPT B2/C512/H1024 offered 1 ms apart for TimesFM and Moirai. The in-process reference uses sequential calls |
 | W5 | MetroPT context 512, 2048 and 7168 at the W2 row limit, H96, for TimesFM and Moirai. The largest context repeats the prepared timeline |
+| W6 | Mixed MetroPT sizes for all three models. 16 requests every 250 ms without waiting for replies, in the fixed case order of the [continuous batching benchmark](../continuous.py) |
 
 Tuned HTTP controls use one GPU replica. Triton 2.59 and Ray Serve 2.60
 batch up to four requests with a 2 ms wait and each adapter's numerical row
@@ -36,7 +37,8 @@ adapter environment for the driver and official native reference. Prepare the
 [pinned AssetOpsBench fixture](../prepare_data.py) in an ignored output
 directory. To build W1–W3, point to the pinned Chiller 6 JSON named in
 `workloads.py`. Include `--data-dir` with the prepared MetroPT fixture to add
-W4/W5 for TimesFM and Moirai.
+W6 for every model and W4/W5 for TimesFM and Moirai. A manifest built without
+the fixture lists the omitted workloads and the reason.
 
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/tests:$PWD"
@@ -94,6 +96,30 @@ revision="$(git rev-parse HEAD)"
 "$python" -m benchmarks.engines.report results/engine-runs/{timesfm25,toto2,moirai2} \
   --revision "$revision" --json results/engine-report.json --markdown results/engine-report.md
 ```
+
+W6 measures short forecasts that arrive with long ones. Each burst repeats
+cases `3, 0, 3, 1, 2, 1, 2, 0` twice and a final partial burst is kept, so a
+100-request trace has six full bursts and four requests at 1.50 s.
+
+| Case | Series per request (B) | History (C) | Horizon (H) |
+| --- | ---: | ---: | ---: |
+| 0 | 1 | 128 | 128 |
+| 1 | 2 | 128 | 513 |
+| 2 | 1 | 512 | 129 |
+| 3 | 2 | 512 | 1024 |
+
+Every HTTP engine replays the same cases, item IDs and offsets, and warms each
+size once before timing. The independent native arm runs the same case order
+one call at a time, so its W6 rows are model-call times, not queueing latency.
+The report adds W6 only for source runs that schedule it. It checks every
+history against the pinned sizes, the equal offsets inside each burst, the
+offer each HTTP sample recorded, and the exact case order. It then reports
+requests/s, series/s and scheduled-offer-to-reply p50/p95/p99 overall and for
+each size. A size's rates divide its completed requests and series by the
+same pooled wall time as the overall rates, so the sizes add up to them. A
+size whose offers were all rejected stays listed with zero completions and
+zero rates.
+Select it with `--workloads w6`. Fixed-shape Triton exports do not apply.
 
 For attribution, use a separate matched run with `--diagnostic` and
 `--nsys PATH`, one workload and the two affected engines. Choose a single

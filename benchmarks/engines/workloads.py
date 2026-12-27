@@ -15,6 +15,9 @@ CHILLER_SHA256 = '8073af23ea71fc401aee97fd40b47678a80ad0549eb4153b1eb0ab8dc9b246
 ADAPTERS = ('timesfm25', 'toto2', 'moirai2')
 LONG_WORKLOAD_ADAPTERS = ('timesfm25', 'moirai2')
 CONTEXT = 2048
+# W6 replays the mixed bursts of benchmarks.continuous: 16 offers every 250 ms.
+W6_BURST_SIZE = 16
+W6_BURST_INTERVAL_S = .25
 
 
 def _geometry(case, policy):
@@ -71,17 +74,37 @@ def chiller_cases(adapter, path, batch_cap):
     return batch1, one(f'chiller6-b{batch_cap}-c2048', batch_cap), provenance
 
 
+def metropt_burst_cases(data_dir):
+    """Return the four mixed-size cases of the continuous batching benchmark in case order."""
+    from benchmarks.continuous import _cases as continuous_cases
+
+    cases = continuous_cases(data_dir, 4)
+    for case in cases:
+        inputs = case['data']['inputs']
+        shape = (len(inputs), len(inputs[0]['target']), case['data']['parameters']['prediction_length'])
+        case.update(name='metropt-b{}-c{}-h{}'.format(*shape), source='metropt',
+                    provenance={**case['provenance'], 'uses_tiled_source': False,
+                                'window_builder': 'benchmarks.continuous._cases, B{}/C{}/H{} case'.format(*shape)})
+    return cases
+
+
+def mixed_burst_schedule(count, names):
+    """Return W6 offer times in seconds and case names, fixed before any timing."""
+    from benchmarks.continuous import arrival_offsets, case_indices
+
+    if len(names) != 4 or len(set(names)) != 4:
+        raise ValueError('W6 needs the four distinct mixed MetroPT cases')
+    offsets = arrival_offsets(count, 'bursty', burst_size=W6_BURST_SIZE, burst_interval=W6_BURST_INTERVAL_S)
+    return offsets, [names[index] for index in case_indices(count, 'bursty', len(names))]
+
+
 def metropt_long_cases(data_dir, batch_cap):
     import numpy as np
 
-    from benchmarks.continuous import _cases as continuous_cases
     from benchmarks.model_evaluation import _assetops_data
     from benchmarks.prepare_data import COLUMNS
 
-    long_horizon = continuous_cases(data_dir, 4)[-1]
-    long_horizon.update(name='metropt-b2-c512-h1024', source='metropt',
-                        provenance={**long_horizon['provenance'], 'uses_tiled_source': False,
-                                    'window_builder': 'benchmarks.continuous._cases, B2/C512/H1024 case'})
+    long_horizon = metropt_burst_cases(data_dir)[-1]
     histories, observed, timestamps, provenance = _assetops_data(data_dir)
     sweep = []
     for context in (512, 2048, 7168):
@@ -162,13 +185,25 @@ def build_manifest(adapter, chiller_path, data_dir=None):
     workloads = {'w1': same_batch1_names, 'w2': [large['name']], 'w3': same_batch1_names}
     sources = {'chiller6': provenance}
     omitted = {}
-    if adapter in LONG_WORKLOAD_ADAPTERS and data_dir is not None:
-        long_horizon, sweep, sources['metropt'] = metropt_long_cases(data_dir, batch_cap)
-        cases.extend([long_horizon, *sweep])
-        workloads['w4'] = [long_horizon['name']]
-        workloads['w5'] = [case['name'] for case in sweep]
-    elif adapter in LONG_WORKLOAD_ADAPTERS:
-        omitted = {key: 'Prepared MetroPT fixture not supplied' for key in ('w4', 'w5')}
+    long_workloads = ('w4', 'w5') if adapter in LONG_WORKLOAD_ADAPTERS else ()
+    if data_dir is not None:
+        from benchmarks.model_evaluation import _assetops_data
+
+        mixed = metropt_burst_cases(data_dir)
+        sources['metropt'] = _assetops_data(data_dir)[3]
+        if long_workloads:
+            long_horizon, sweep, sources['metropt'] = metropt_long_cases(data_dir, batch_cap)
+            cases.extend([long_horizon, *sweep])
+            workloads['w4'] = [long_horizon['name']]
+            workloads['w5'] = [case['name'] for case in sweep]
+            # W4 and W6 share the B2/C512/H1024 case. Keep one copy in the manifest.
+            mixed[-1] = long_horizon
+            cases.extend(mixed[:-1])
+        else:
+            cases.extend(mixed)
+        workloads['w6'] = [case['name'] for case in mixed]
+    else:
+        omitted = {key: 'Prepared MetroPT fixture not supplied' for key in (*long_workloads, 'w6')}
 
     for case in cases:
         case['geometry'] = _geometry(case, policy)
@@ -184,6 +219,8 @@ def build_manifest(adapter, chiller_path, data_dir=None):
             'w3': 'Use the same four input cases as W1 with a common seeded open-loop arrival schedule.',
             'w4': 'Long-horizon HTTP comparison. B2/C512/H1024 as in the TimesFM continuous benchmark.',
             'w5': f'Memory sweep at admitted {batch_cap} rows per request. C7168 inputs reuse the prepared timeline.',
+            'w6': (f'Mixed sizes. {W6_BURST_SIZE} offers every {W6_BURST_INTERVAL_S * 1000:g} ms without waiting '
+                   'for replies, in the case order of the bursty schedule in benchmarks.continuous.'),
             'metrics': 'Serving workload only. No future labels or forecast accuracy are scored.',
         },
     }
@@ -198,7 +235,8 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--chiller-file', type=Path, help='Pinned AssetOpsBench chiller_6.json')
     source.add_argument('--assetops-root', type=Path, help='AssetOpsBench checkout (default AOB_ROOT)')
-    parser.add_argument('--data-dir', type=Path, help='Prepared MetroPT fixture for TimesFM/Moirai W4/W5')
+    parser.add_argument('--data-dir', type=Path,
+                        help='Prepared MetroPT fixture for W6 and the TimesFM/Moirai W4/W5 cases')
     args = parser.parse_args()
     path = args.chiller_file or (args.assetops_root / CHILLER_PATH if args.assetops_root else workload.data_path())
     manifest = build_manifest(args.adapter, path, args.data_dir)

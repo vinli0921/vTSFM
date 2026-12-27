@@ -26,7 +26,7 @@ from benchmarks.run import GpuMonitor, OwnedProcesses, Sampler, ensure_port_free
 from vtsfm.adapters import get_adapter
 from vtsfm.stepping import PREFILL_GROUP_STEPS_ENV
 from benchmarks.engines import triton
-from benchmarks.engines.workloads import ADAPTERS
+from benchmarks.engines.workloads import ADAPTERS, mixed_burst_schedule
 
 
 sys.path.insert(0, str(ROOT / 'tests'))
@@ -163,8 +163,9 @@ def configurations(workloads, native=False, *, rates=RATES):
             for name in names:
                 yield dict(workload=group, case_group=name, names=[name], rate=None, load='sequential')
         else:
-            yield dict(workload=group, case_group=group, names=names, rate=None,
-                       load='burst' if workload == 'w4' and not native else 'sequential')
+            # The independent native arm has no HTTP queue. It runs the same cases one call at a time.
+            load = 'sequential' if native else {'w4': 'burst', 'w6': 'mixed-burst'}.get(workload, 'sequential')
+            yield dict(workload=group, case_group=group, names=names, rate=None, load=load)
 
 
 def trace(point, cases, model, requests_count, round_index, seed, *, payload_form='json'):
@@ -172,13 +173,17 @@ def trace(point, cases, model, requests_count, round_index, seed, *, payload_for
     names = point['names']
     rng = random.Random(seed + 1_000_003 * round_index)
     offset = 0.
+    # W6 fixes the mixed case order for every engine, including sequential native calls.
+    bursts, mixed = mixed_burst_schedule(requests_count, names) if point['case_group'] == 'W6' else (None, None)
     arrivals, payload_cases = [], []
     for index in range(requests_count):
         if index and point['load'] == 'poisson':
             offset += rng.expovariate(point['rate'])
         elif point['load'] == 'burst':
             offset = index / 1000
-        name = names[index % len(names)]
+        elif point['load'] == 'mixed-burst':
+            offset = bursts[index]
+        name = mixed[index] if mixed else names[index % len(names)]
         case = deepcopy(cases[name])
         for item in case['data']['inputs']:
             item['item_id'] += f'/r{round_index}/{point["case_group"]}/{index}'
@@ -275,7 +280,11 @@ def measure(directory, point, cases, model, args, round_index, monitor, memory, 
             raise ValueError('HTTP returned the wrong row count')
 
     try:
-        for index, case in enumerate(payloads[:3]):
+        # Warm every W6 shape once. Other workloads keep their first three requests.
+        first = {case['name']: index for index, case in reversed(list(enumerate(payloads)))}
+        warmups = sorted(first.values()) if point['case_group'] == 'W6' else range(min(3, len(payloads)))
+        for index in warmups:
+            case = payloads[index]
             if native is not None:
                 native_comparison(native.predict_array(case['data']), reference[case['name']], case)
             else:
@@ -708,7 +717,7 @@ def main():
     parser.add_argument('--triton-overlay', type=Path, action='append', default=[])
     parser.add_argument('--triton-stub', type=Path, help='Optional per-model Python backend stub matching --triton-python')
     parser.add_argument('--export-directory', type=Path, help='Parity-gated B1/C2048/H96 TorchScript artifact')
-    parser.add_argument('--workloads', nargs='+', choices=('w1', 'w2', 'w3', 'w4', 'w5'))
+    parser.add_argument('--workloads', nargs='+', choices=('w1', 'w2', 'w3', 'w4', 'w5', 'w6'))
     parser.add_argument('--rates', nargs='+', type=float, default=RATES)
     parser.add_argument('--diagnostic', action='store_true', help='Write model traces only in a separate smoke run')
     parser.add_argument('--nsys', type=Path, help='Profile the HTTP engine in a separate diagnostic run')
