@@ -238,8 +238,8 @@ than 2 GiB free, a shape is skipped and may be captured later in serving; a
 capture that runs out of memory marks that shape failed (it then runs
 eagerly). Either way the rest are still captured; any other error fails the launch. The snapshot counts them
 as `startup_captures`, and the startup time is in `setup.seconds`. Afterwards
-they are ordinary cache entries: the first listed shape is the least recently
-used, and an evicted one needs the usual eager calls before it is captured
+they are ordinary cache entries. List the most used shapes first: the last
+listed shape is evicted first, and an evicted one needs the usual eager calls before it is captured
 again.
 
 Calls in the same patch counts share a graph: a shape is the rows, the

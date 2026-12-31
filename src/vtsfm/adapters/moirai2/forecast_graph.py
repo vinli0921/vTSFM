@@ -144,7 +144,7 @@ class MoiraiForecastGraph:
         self.mode = mode
         self.dynamic = mode == 'dynamic'
         self.limit, self.clock = limit, clock
-        # Dynamic mode only: shapes to capture at startup, in this order (the first is evicted first).
+        # Dynamic mode only: shapes to capture at startup, most useful first (the last is evicted first).
         if warm_shapes and mode != 'dynamic':
             raise ValueError('Moirai startup graph shapes require the dynamic graph mode')
         if len(warm_shapes) > limit:
@@ -299,7 +299,7 @@ class MoiraiForecastGraph:
             return snapshot
 
     def _capture_startup_shapes(self):
-        """Capture the listed shapes before the worker is ready, in order, so the first is evicted first."""
+        """Capture the listed shapes before the worker is ready, in order; the last listed is evicted first."""
         started = perf_counter()
         try:
             for shape in self.warm_shapes:
@@ -313,6 +313,8 @@ class MoiraiForecastGraph:
                 if capture is not None:
                     self.captures[shape] = capture
                     self.startup_captures += 1
+            # Eviction takes the first entry, so reverse: the head of the list stays longest.
+            self.captures = dict(reversed(self.captures.items()))
         except BaseException:
             # Any other error fails the launch with nothing left resident.
             self._release()

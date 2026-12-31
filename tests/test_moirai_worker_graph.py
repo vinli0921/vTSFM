@@ -367,17 +367,17 @@ def test_dynamic_graph_startup_list_is_lru_ordered_and_skips_out_of_memory(monke
     # Width 96 runs out of memory in the stub: that shape stays eager, the others are captured.
     owner, built, torch = _dynamic_graph(monkeypatch, limit=3, warm_shapes=((1, 64, 16), (1, 96, 16), (1, 128, 16)))
     owner._capture_startup_shapes()
-    assert list(owner.captures) == [(1, 64, 16), (1, 128, 16)] and (1, 96, 16) in owner.failed
+    assert list(owner.captures) == [(1, 128, 16), (1, 64, 16)] and (1, 96, 16) in owner.failed
     # The failed shape's stream went back to the free list and the next listed shape reused it.
     assert owner.snapshot()['failed_captures'] == 1 and len(owner.created) == 2 and not owner.free_streams
-    # The list order is the LRU order: once the cache is full, a new shape on its ninth call evicts the first listed one.
+    # Once the cache is full, a new shape on its ninth call evicts the last listed one.
     for _ in range(3):
         owner.try_forecast(torch.ones(1, 160), [160], 16)
     for _ in range(9):
         owner.try_forecast(torch.ones(1, 192), [192], 16)
-    assert set(owner.captures) == {(1, 128, 16), (1, 160, 16), (1, 192, 16)} and owner.evictions == 1
+    assert set(owner.captures) == {(1, 64, 16), (1, 160, 16), (1, 192, 16)} and owner.evictions == 1
     # The evicted startup shape needs the usual eager hits before it is captured again.
-    assert owner.try_forecast(torch.ones(1, 64), [64], 16) is None
+    assert owner.try_forecast(torch.ones(1, 128), [128], 16) is None
 
 
 def test_dynamic_graph_startup_list_skips_without_failing_while_memory_is_short(monkeypatch):
