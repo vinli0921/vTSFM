@@ -10,7 +10,8 @@ from vtsfm.precision import PRECISION_ENV, TF32_OVERRIDE_ENV
 from vtsfm.stepping import CONTINUOUS_ENV, block_graph_enabled, validate_block_configuration
 from .runtime import MoiraiRuntime
 from .spec import (
-    BLOCK_GRAPH_ENV, FORECAST_SETTINGS, BATCHED_GRAPH_SLOTS, MOIRAI2, dynamic_graph_limit, forecast_graph_mode,
+    BLOCK_GRAPH_ENV, FORECAST_SETTINGS, BATCHED_GRAPH_SLOTS, MOIRAI2, dynamic_graph_limit, dynamic_graph_warm_shapes,
+    forecast_graph_mode,
     resolve_attention_config, validate_forecast_graph_admission,
 )
 from .admission import forecast_cost
@@ -62,7 +63,10 @@ class VTSFMMoiraiForForecasting(ForecastModel):
             from .forecast_graph import MoiraiForecastGraph
 
             validate_forecast_graph_admission(self.forecast_limits, mode=graph)
-            options = {'limit': dynamic_graph_limit()} if graph == 'dynamic' else {}
+            options = {}
+            if graph == 'dynamic':
+                options = {'limit': dynamic_graph_limit(),
+                           'warm_shapes': dynamic_graph_warm_shapes(self.forecast_limits)}
             self.runtime.fixed_forecast = MoiraiForecastGraph(mode=graph, **options)
         elif continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler

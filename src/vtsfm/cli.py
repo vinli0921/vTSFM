@@ -18,7 +18,7 @@ from vtsfm.adapters import get_adapter, list_adapters
 from vtsfm.adapters.moirai2.spec import (
     BLOCK_GRAPH_ENV as MOIRAI_BLOCK_GRAPH_ENV, FORECAST_GRAPH_ENV as MOIRAI_FORECAST_GRAPH_ENV,
     BATCHED_GRAPH_ROWS, BATCHED_GRAPH_SLOTS, MOIRAI_ATTENTION_ENV, forecast_graph_mode as moirai_graph_mode,
-    resolve_attention_config, validate_forecast_graph_admission,
+    dynamic_graph_warm_shapes as moirai_warm_shapes, resolve_attention_config, validate_forecast_graph_admission,
 )
 from vtsfm.adapters.timesfm25.spec import (
     COMPILE_SCOPE_ENV as TIMESFM_COMPILE_SCOPE_ENV, FLIP_LAYOUT_ENV as TIMESFM_FLIP_LAYOUT_ENV,
@@ -286,6 +286,9 @@ def build_vllm_command(backend: str = 'vtsfm', host: str = '127.0.0.1',
             validate_graph_shape(toto_graph_shape, limits)
         if moirai_forecast_graph:
             validate_forecast_graph_admission(limits, moirai_forecast_graph)
+        if selected.name == 'moirai2':
+            # An invalid startup capture list fails here, before vLLM starts.
+            moirai_warm_shapes(limits, environment)
         slots = int(command[command.index('--max-num-seqs') + 1])
         # The adapter owns this cost; its descriptor imports no model runtime.
         forecast_cost = resolve_cost(selected)
