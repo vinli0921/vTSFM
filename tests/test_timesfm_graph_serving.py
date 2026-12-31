@@ -310,13 +310,13 @@ def test_dynamic_forecast_startup_list_skips_low_memory_and_out_of_memory(monkey
     # Width 96 runs out of memory in the stub: that layout stays eager for good; the others are captured.
     router.warm_layouts = (((1,), 64, 128), ((1,), 96, 128), ((1,), 128, 128))
     _startup(router)
-    assert list(router.owners) == [((1,), 64, 128), ((1,), 128, 128)] and ((1,), 96, 128) in router.failed
+    assert list(router.owners) == [((1,), 128, 128), ((1,), 64, 128)] and ((1,), 96, 128) in router.failed
     assert len(router.created) == 2 and not router.free_streams
-    # The list order is the LRU order: the first listed layout is evicted first.
+    # The last listed layout is evicted first.
     for width in (160, 192, 224):
         for _ in range(3):
             router.try_forecast(torch.ones(1, width), 128)
-    assert ((1,), 64, 128) not in router.owners and ((1,), 128, 128) in router.owners
+    assert ((1,), 128, 128) not in router.owners and ((1,), 64, 128) in router.owners
 
     low, built = _dynamic_router(monkeypatch, limit=2, free=1024**3)
     low.warm_layouts = (((1,), 64, 128),)

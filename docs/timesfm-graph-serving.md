@@ -120,8 +120,8 @@ the request capture path with a zero example and three warmups. Below 2 GiB
 free a layout is skipped and may be captured later; a capture that runs out of
 memory marks its layout failed; any other error releases every owner and fails
 the launch. The snapshot reports `startup_captures` and `startup_seconds`.
-Afterwards they are ordinary cache entries: the first listed layout is the
-least recently used.
+Afterwards they are ordinary cache entries. List the most used layouts first:
+the last listed layout is evicted first.
 
 The worker builds and warms one fixed owner after model loading
 and before readiness. A startup check requires at least 512 MiB of device

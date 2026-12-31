@@ -154,7 +154,7 @@ class DynamicFixedForecast:
 
     def __init__(self, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, owner_type=None, warm_layouts=()):
         self.mode, self.shape, self.limit, self.clock = DYNAMIC_FORECAST_MODE, None, limit, clock
-        # Layouts to capture in warm(), in order, so the first listed is the least recently used.
+        # Layouts to capture in warm(), most useful first: the last listed is evicted first.
         self.warm_layouts = tuple(warm_layouts)
         if len(self.warm_layouts) > limit:
             raise ValueError(f'{len(self.warm_layouts)} startup layouts exceed the graph limit {limit}')
@@ -201,6 +201,8 @@ class DynamicFixedForecast:
                 self.owners[key] = owner
                 self.replays.setdefault(key, 0)
                 self.startup_captures += 1
+            # Eviction takes the first entry, so reverse: the head of the list stays longest.
+            self.owners = dict(reversed(self.owners.items()))
         except BaseException:
             # Any other error fails the launch with nothing left resident.
             owners, self.owners = self.owners, {}
