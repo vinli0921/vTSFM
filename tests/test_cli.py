@@ -1019,3 +1019,18 @@ def test_moirai_fused_graph_admits_singletons_and_checks_full_call(monkeypatch, 
         policy.write_text(json.dumps(limits | reduction))
         with pytest.raises(ValueError, match=reason):
             build_vllm_command(adapter='moirai2', forecast_limits=policy)
+
+
+def test_toto_startup_graph_list_is_checked_before_vllm_starts(monkeypatch):
+    from vtsfm.cli import build_vllm_command
+
+    monkeypatch.setenv('VTSFM_FUSE_HORIZONS', '1')
+    monkeypatch.setenv('VTSFM_TOTO_FORECAST_GRAPH_WARM', '1x512x128,4x1024x128')
+    _, environment = build_vllm_command(adapter='toto2', toto_forecast_graph='dynamic', forecast_precision='fp32')
+    assert environment['VTSFM_TOTO_FORECAST_GRAPH_WARM'] == '1x512x128,4x1024x128'
+    # Horizon fusion rounds 96 up to 128, so a 96-step graph would never replay.
+    monkeypatch.setenv('VTSFM_TOTO_FORECAST_GRAPH_WARM', '1x512x96')
+    with pytest.raises(ValueError, match='never produced'):
+        build_vllm_command(adapter='toto2', toto_forecast_graph='dynamic', forecast_precision='fp32')
+    with pytest.raises(ValueError, match='requires VTSFM_TOTO_FORECAST_GRAPH_SHAPE=dynamic'):
+        build_vllm_command(adapter='toto2')
