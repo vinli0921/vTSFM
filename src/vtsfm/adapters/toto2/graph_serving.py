@@ -122,7 +122,7 @@ class TotoForecastGraph:
 
     def __init__(self, shape, dynamic_shape=None, limit=DYNAMIC_GRAPH_LIMIT, clock=perf_counter, warm_shapes=()):
         self.limit = limit
-        # Dynamic shapes to capture in warm(), in order, so the first listed is the least recently used.
+        # Dynamic shapes to capture in warm(), most useful first: the last listed is evicted first.
         self.warm_shapes = tuple(warm_shapes)
         if self.warm_shapes and shape != 'dynamic':
             raise ValueError('A Toto startup graph list requires the dynamic graph mode')
@@ -237,6 +237,8 @@ class TotoForecastGraph:
                 if capture is not None:
                     self.captures[shape] = capture
                     self.startup_captures += 1
+            # Eviction takes the first entry, so reverse: the head of the list stays longest.
+            self.captures = dict(reversed(self.captures.items()))
         except BaseException:
             # Any other error fails the launch with nothing left resident.
             captures, self.captures = self.captures, {}

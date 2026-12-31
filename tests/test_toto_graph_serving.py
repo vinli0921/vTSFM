@@ -499,8 +499,8 @@ def test_toto_dynamic_graph_captures_the_startup_list(monkeypatch):
 
     graph = owner(((1, 64, 96), (9, 64, 96), (2, 64, 96)))
     graph.warm(runtime)
-    # The out-of-memory shape stays eager; the others are captured in order with three warmups.
-    assert list(graph.captures) == [(1, 64, 96), (2, 64, 96)] and (9, 64, 96) in graph.failed
+    # The out-of-memory shape stays eager; the others are captured with three warmups, and the last listed is evicted first.
+    assert list(graph.captures) == [(2, 64, 96), (1, 64, 96)] and (9, 64, 96) in graph.failed
     assert all(capture.warmups == 3 for capture in graph.captures.values())
     assert graph.try_forecast(torch.zeros(2, 64), torch.ones(2, 64, dtype=torch.bool), 96) is not None
     snapshot = graph.snapshot()

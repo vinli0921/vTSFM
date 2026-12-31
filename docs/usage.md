@@ -272,7 +272,8 @@ launch. Each shape must be one that the dynamic rounding produces for an
 admissible request under this server's limits and `VTSFM_FUSE_CONTEXTS` /
 `VTSFM_FUSE_HORIZONS` settings; with horizon fusion, for example, a 96-step
 graph never replays because 96 rounds up to 128. The list may not repeat a shape
-or exceed the graph limit; an invalid list fails at launch. Startup captures use
+or exceed the graph limit; an invalid list fails at launch. List the most used
+shapes first, because the last listed shape is evicted first. Startup captures use
 three warmups; below 2 GiB free a shape is skipped, a capture that runs out of
 memory leaves its shape eager, and any other error fails the launch. The
 snapshot counts them as `startup_captures`. Each live graph captures and replays on a CUDA stream of its own,
