@@ -28,8 +28,13 @@ DYNAMIC_GRAPH_IDLE_SECONDS = 0.02
 DYNAMIC_GRAPH_BUSY_HITS = 8
 # Skip a capture that would leave less than this much free GPU memory.
 DYNAMIC_GRAPH_FREE_BYTES = 2 * 1024**3
+# Experimental pass mode: capture a decoder pass once its earlier uses and the remaining passes of
+# the current forecast reach this many, and keep at most this many graphs.
+PASS_GRAPH_USES = 2
+PASS_GRAPH_LIMIT = 128
 GRAPH_SHAPES = {
     'dynamic': (),
+    'pass': (),
     'fixed': (FORECAST_GRAPH_SHAPE,),
     'mixed': tuple((rows, 512, MIXED_GRAPH_HORIZON) for rows in (2, 4, 6, 8)),
     'fused': tuple((rows, 2048, 96) for rows in range(1, BATCHED_GRAPH_SLOTS + 1)),
@@ -77,8 +82,8 @@ MOIRAI_ATTENTION_MODES = ('upstream', 'univariate')
 
 def forecast_graph_mode(environ=None):
     value = (os.environ if environ is None else environ).get(FORECAST_GRAPH_ENV, '0')
-    if value not in ('0', '1', 'mixed', 'fused', 'dynamic'):
-        raise ValueError(f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed or fused or dynamic')
+    if value not in ('0', '1', 'mixed', 'fused', 'dynamic', 'pass'):
+        raise ValueError(f'{FORECAST_GRAPH_ENV} must be 0 or 1 or mixed or fused or dynamic or pass')
     return {'0': None, '1': 'fixed'}.get(value, value)
 
 
@@ -96,8 +101,8 @@ def validate_forecast_graph_admission(limits, mode):
     for field in fields(DEFAULT_LIMITS):
         if getattr(limits, field.name) > getattr(DEFAULT_LIMITS, field.name):
             raise ValueError(f'Moirai CUDA graphs require the default numerical admission ceiling ({field.name})')
-    if mode == 'dynamic':
-        # Dynamic graphs capture only calls that already passed admission.
+    if mode in ('dynamic', 'pass'):
+        # These graphs capture only calls that already passed admission.
         return
     rows, width, horizon = GRAPH_SHAPES[mode][-1]
     if mode == 'fused':
@@ -128,9 +133,9 @@ def resolve_attention_config(execution: str, precision: str | None, environ=None
     attention = resolve_attention_mode(environ, default='univariate' if eligible else 'upstream')
     graph = forecast_graph_mode(environ)
     rows = environ.get(FORECAST_BATCH_ROWS_ENV, '0')
-    if graph == 'dynamic':
+    if graph in ('dynamic', 'pass'):
         if not eligible:
-            raise ValueError('Moirai dynamic CUDA graphs require eager FP32 whole forecasts')
+            raise ValueError(f'Moirai {graph} CUDA graphs require eager FP32 whole forecasts')
         precision = 'fp32'
     elif graph in ('mixed', 'fused'):
         if not eligible or rows != str(BATCHED_GRAPH_ROWS):
