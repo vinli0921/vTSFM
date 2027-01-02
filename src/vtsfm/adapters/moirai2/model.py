@@ -25,7 +25,7 @@ def _validate_graph_worker(config, continuous, *, mode):
     model = config.model_config
     parallel = config.parallel_config
     # Dynamic graphs follow whatever the scheduler groups into one call.
-    slots = scheduler.max_num_seqs if mode == 'dynamic' else 1 if mode == 'fixed' else BATCHED_GRAPH_SLOTS
+    slots = scheduler.max_num_seqs if mode in ('dynamic', 'pass') else 1 if mode == 'fixed' else BATCHED_GRAPH_SLOTS
     if (scheduler.max_num_seqs != slots or scheduler.async_scheduling or config.use_v2_model_runner
             or not model.enforce_eager or model.runner_type != 'pooling' or model.enable_sleep_mode
             or parallel.worker_cls != 'vtsfm.worker.ForecastWorker'
@@ -59,11 +59,16 @@ class VTSFMMoiraiForForecasting(ForecastModel):
                 raise ValueError('Moirai block CUDA graphs require fixed weights and no sleep mode')
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if graph:
-            from .forecast_graph import MoiraiForecastGraph
-
             validate_forecast_graph_admission(self.forecast_limits, mode=graph)
-            options = {'limit': dynamic_graph_limit()} if graph == 'dynamic' else {}
-            self.runtime.fixed_forecast = MoiraiForecastGraph(mode=graph, **options)
+            if graph == 'pass':
+                from .pass_graph import MoiraiPassGraph
+
+                self.runtime.fixed_forecast = MoiraiPassGraph()
+            else:
+                from .forecast_graph import MoiraiForecastGraph
+
+                options = {'limit': dynamic_graph_limit()} if graph == 'dynamic' else {}
+                self.runtime.fixed_forecast = MoiraiForecastGraph(mode=graph, **options)
         elif continuous:
             from vtsfm.block_pooling import BlockExecutor, BlockForecastPooler
             from .stepping import MoiraiStepper
